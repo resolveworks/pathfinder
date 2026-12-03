@@ -85,7 +85,10 @@ import works.resolve.pathfinder.ai.utils.sanitizeSurrogates
 import works.resolve.pathfinder.ai.utils.shortHash
 import works.resolve.pathfinder.ai.utils.str
 import works.resolve.pathfinder.ai.utils.strOrNull
+import works.resolve.pathfinder.ai.utils.strictBooleanOrNull
+import works.resolve.pathfinder.ai.utils.strictDoubleOrNull
 import works.resolve.pathfinder.ai.utils.string
+import works.resolve.pathfinder.ai.utils.stringOrNull
 import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 import works.resolve.pathfinder.ai.utils.truthyString
 import works.resolve.pathfinder.ai.utils.withCauseDetail
@@ -345,6 +348,7 @@ class OpenAiCompletionsApi(
                 "Malformed SSE JSON payload: ${error.message ?: error::class.simpleName}"
             )
         }
+        checkOpenAiSseError(event.name, chunk)
         if (chunk !is JsonObject) {
             // pi skips null and non-object chunks (some OpenAI-compatible
             // providers send `data: null` keep-alives); only unparseable
@@ -449,34 +453,69 @@ class OpenAiCompletionsApi(
     }
 
     private fun formatProviderError(error: Exception): String = when (error) {
-        is ProviderHttpException -> buildString {
-            append(formatProviderError(normalizeProviderError(error)))
-            // Some providers via OpenRouter put additional information in
-            // error.error.metadata.raw; append it only when the formatted body
-            // has not already surfaced it, to avoid double-printing.
-            openRouterRawMetadata(error.body)?.let { raw ->
-                if (!contains(raw)) append("\n").append(raw)
-            }
-        }
+        is ProviderHttpException -> withOpenRouterRawMetadata(
+            formatProviderError(normalizeProviderError(error)),
+            parseHttpErrorBody(error.body)?.obj("error")
+        )
 
-        // pi's safeJsonStringify fallback for non-Error throws is moot in Kotlin.
+        is OpenAiSseApiException -> withOpenRouterRawMetadata(
+            error.message,
+            error.body as? JsonObject
+        )
+
         is ProviderStreamException -> error.message ?: "Provider stream error"
 
         else -> withCauseDetail(error)
     }
 
-    private fun openRouterRawMetadata(body: String): String? {
-        val parsed = try {
-            lenientJson.parseToJsonElement(body)
-        } catch (_: Exception) {
-            return null
-        }
-        return (parsed as? JsonObject)?.obj("error")?.obj("metadata")?.get("raw").strOrNull()
+    private fun parseHttpErrorBody(body: String): JsonObject? = try {
+        lenientJson.parseToJsonElement(body) as? JsonObject
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun withOpenRouterRawMetadata(message: String, errorBody: JsonObject?): String {
+        // The HTTP formatter may already have included the raw metadata in the body.
+        val raw = errorBody?.obj("metadata")?.get("raw").strOrNull()
+        return if (!raw.isNullOrEmpty() && raw !in message) "$message\n$raw" else message
     }
 
     private companion object {
         const val DONE = "[DONE]"
     }
+}
+
+private class OpenAiSseApiException(override val message: String, val body: JsonElement) :
+    Exception(message)
+
+/** The SDK's legacy SSE decoder raises API errors before dispatching JSON events to pi. */
+internal fun checkOpenAiSseError(eventName: String?, data: JsonElement) {
+    if (eventName?.startsWith("thread.") == true) return
+    val nestedError = (data as? JsonObject)?.get("error")
+    val body = if (eventName == "error") {
+        nestedError?.takeUnless { it is JsonNull } ?: data
+    } else {
+        nestedError?.takeIf { it.isTruthyErrorValue() } ?: return
+    }
+    val detail = (body as? JsonObject)?.get("message")
+    val message = when {
+        detail != null && detail.isTruthyErrorValue() -> detail.stringOrNull() ?: detail.toString()
+        body.isTruthyErrorValue() -> body.toString()
+        else -> "(no status code or body)"
+    }
+    throw OpenAiSseApiException(message, body)
+}
+
+private fun JsonElement.isTruthyErrorValue(): Boolean = when (this) {
+    JsonNull -> false
+
+    is JsonPrimitive -> if (isString) {
+        content.isNotEmpty()
+    } else {
+        strictBooleanOrNull() ?: (strictDoubleOrNull()?.let { it != 0.0 && !it.isNaN() } == true)
+    }
+
+    else -> true
 }
 
 private fun sessionAffinityHeaders(model: Model, cacheSessionId: String?): Map<String, String> {

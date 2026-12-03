@@ -3,7 +3,7 @@ package works.resolve.pathfinder.ai.api
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -249,9 +249,7 @@ class AzureOpenAiResponsesApi(
             )
 
             emit(AssistantMessageEvent.Start(current.partialSnapshot()))
-            response.events.collect { event ->
-                processSseEvent(event, current)?.forEach { emit(it) }
-            }
+            emitAll(response.events.processOpenAiResponsesSse(current))
             current.assertTerminalEvent()
             if (current.stopReason == StopReason.PENDING) {
                 throw ProviderStreamException(

@@ -3,8 +3,9 @@ package works.resolve.pathfinder.ai.api
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -410,11 +411,7 @@ class OpenAiResponsesApi(
 
             emit(AssistantMessageEvent.Start(current.partialSnapshot()))
 
-            // No early break: like pi, the SDK stream is consumed to its
-            // end; finish() validates the terminal state afterwards.
-            response.events.collect { event ->
-                processSseEvent(event, current)?.forEach { emit(it) }
-            }
+            emitAll(response.events.processOpenAiResponsesSse(current))
             finish(current)
             emit(
                 AssistantMessageEvent.Done(
@@ -672,18 +669,37 @@ internal fun mapResponsesToolChoice(choice: ToolChoice): String = when (choice) 
 
 internal val responsesJson: Json = lenientJson
 
+// The SDK owns the SSE boundary for OpenAI and Azure, not for Codex.
+internal fun Flow<SseEvent>.processOpenAiResponsesSse(
+    state: OpenAiResponsesShared.ResponsesStreamState
+): Flow<AssistantMessageEvent> = transformWhile { event ->
+    if (event.data == "[DONE]") return@transformWhile false
+    val parsed = parseResponsesSseData(event.data)
+    checkOpenAiSseError(event.name, parsed)
+    processResponsesSseData(parsed, state).forEach { emit(it) }
+    true
+}
+
 internal fun processSseEvent(
     event: SseEvent,
     state: OpenAiResponsesShared.ResponsesStreamState
 ): List<AssistantMessageEvent>? {
     if (event.data.trim() == "[DONE]") return null
-    val parsed = try {
-        responsesJson.parseToJsonElement(event.data)
-    } catch (error: Exception) {
-        throw ProviderStreamException(
-            "Malformed SSE JSON payload: ${error.message ?: error::class.simpleName}"
-        )
-    }
+    return processResponsesSseData(parseResponsesSseData(event.data), state)
+}
+
+private fun parseResponsesSseData(data: String): JsonElement = try {
+    responsesJson.parseToJsonElement(data)
+} catch (error: Exception) {
+    throw ProviderStreamException(
+        "Malformed SSE JSON payload: ${error.message ?: error::class.simpleName}"
+    )
+}
+
+private fun processResponsesSseData(
+    parsed: JsonElement,
+    state: OpenAiResponsesShared.ResponsesStreamState
+): List<AssistantMessageEvent> {
     if (parsed !is JsonObject) {
         throw ProviderStreamException("Malformed SSE JSON payload: expected a JSON object")
     }

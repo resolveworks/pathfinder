@@ -50,8 +50,10 @@ import works.resolve.pathfinder.ai.transport.TransportResponse
 import works.resolve.pathfinder.ai.utils.ClientAttributionSetting
 import works.resolve.pathfinder.ai.utils.ClientIdentity
 import works.resolve.pathfinder.ai.utils.PATHFINDER_ATTRIBUTION
+import works.resolve.pathfinder.ai.utils.Retry
 import works.resolve.pathfinder.ai.utils.UserAgentMode
 import works.resolve.pathfinder.ai.utils.formatUserAgent
+import works.resolve.pathfinder.ai.utils.isContextOverflow
 import works.resolve.pathfinder.ai.utils.normalizeContext
 
 class OpenAiCompletionsStreamTest {
@@ -895,42 +897,55 @@ class OpenAiCompletionsStreamTest {
     }
 
     @Test
-    fun `error chunks are skipped mid-stream and a later finish reason completes`() = runTest {
-        // pi has no chunk.error handling in the stream loop: the error event
-        // is just another chunk without choices.
+    fun `named error event fails before a later finish reason`() = runTest {
         val transport = FakeTransport()
-        transport.enqueueResponse(
-            sse(
-                """{"choices":[{"delta":{"content":"partial"}}]}""",
-                """{"error":{"message":"upstream overloaded","type":"server_error"}}""",
-                """{"choices":[{"delta":{"content":"!"},"finish_reason":"stop"}]}""",
-                "[DONE]"
-            )
+        transport.enqueueNamedResponse(
+            null to """{"choices":[{"delta":{"content":"partial"}}]}""",
+            "error" to """{"message":"upstream overloaded","code":"server_error"}""",
+            null to """{"choices":[{"delta":{"content":"!"},"finish_reason":"stop"}]}""",
+            null to "[DONE]"
         )
-        val events = api(
-            transport
-        ).stream(model, context, OpenAiCompletionsOptions(apiKey = "test-key")).toList()
-        val done = assertIs<AssistantMessageEvent.Done>(events.last())
-        assertEquals(StopReason.STOP, done.reason)
-        assertEquals("partial!", assertIs<TextContent>(done.message.content.single()).text)
+        val events = api(transport)
+            .stream(model, context, OpenAiCompletionsOptions(apiKey = "test-key")).toList()
+        assertIs<AssistantMessageEvent.Start>(events.first())
+        val error = assertIs<AssistantMessageEvent.Error>(events.last())
+        assertEquals(StopReason.ERROR, error.reason)
+        assertEquals("upstream overloaded", error.error.errorMessage)
+        assertEquals("partial", assertIs<TextContent>(error.error.content.single()).text)
+        assertTrue(Retry().isRetryableAssistantError(error.error))
+        assertEquals(1, transport.requests.size)
     }
 
     @Test
-    fun `stream ending after an error chunk fails without finish reason`() = runTest {
+    fun `unnamed error envelope preserves the message for overflow classification`() = runTest {
         val transport = FakeTransport()
+        val message = "Your input exceeds the context window of this model"
         transport.enqueueResponse(
             sse(
                 """{"choices":[{"delta":{"content":"partial"}}]}""",
-                """{"error":{"message":"upstream overloaded","type":"server_error"}}"""
+                """{"error":{"message":"$message","code":"context_length_exceeded"}}"""
             )
         )
-        val events = api(
-            transport
-        ).stream(model, context, OpenAiCompletionsOptions(apiKey = "test-key")).toList()
+        val events = api(transport)
+            .stream(model, context, OpenAiCompletionsOptions(apiKey = "test-key")).toList()
         val error = assertIs<AssistantMessageEvent.Error>(events.last())
         assertEquals(StopReason.ERROR, error.reason)
-        assertEquals("Stream ended without finish_reason", error.error.errorMessage)
+        assertEquals(message, error.error.errorMessage)
         assertEquals("partial", assertIs<TextContent>(error.error.content.single()).text)
+        assertTrue(isContextOverflow(error.error))
+    }
+
+    @Test
+    fun `stream error metadata is appended to the SDK error message`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueNamedResponse(
+            "error" to
+                """{"error":{"message":"Provider returned error","metadata":{"raw":"upstream failed"}}}"""
+        )
+        val events = api(transport)
+            .stream(model, context, OpenAiCompletionsOptions(apiKey = "test-key")).toList()
+        val error = assertIs<AssistantMessageEvent.Error>(events.last())
+        assertEquals("Provider returned error\nupstream failed", error.error.errorMessage)
     }
 
     @Test

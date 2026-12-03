@@ -15,6 +15,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -375,6 +376,40 @@ class OpenAiResponsesApiTest {
             "OpenAI Responses stream ended before a terminal response event",
             error.error.errorMessage
         )
+    }
+
+    @Test
+    fun `done marker stops collection even when the response body stays open`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueHangingResponse(
+            *completedChunk().toTypedArray(),
+            """{"type":"error","message":"after the sentinel"}"""
+        )
+        val events = withTimeoutOrNull(1_000) {
+            api(
+                transport
+            ).stream(model, context, OpenAiResponsesOptions(apiKey = "sk-test")).toList()
+        }
+        val done = assertIs<AssistantMessageEvent.Done>(events?.last())
+        assertEquals("ok", assertIs<TextContent>(done.message.content.single()).text)
+        assertTrue(transport.cancelled.value)
+    }
+
+    @Test
+    fun `named error before the done marker still fails a completed response`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueNamedResponse(
+            completedChunk().dropLast(1).map { null to it } + listOf(
+                "error" to
+                    """{"type":"error","code":"server_error","message":"upstream overloaded"}""",
+                null to "[DONE]"
+            )
+        )
+        val events = api(transport)
+            .stream(model, context, OpenAiResponsesOptions(apiKey = "sk-test")).toList()
+        val error = assertIs<AssistantMessageEvent.Error>(events.last())
+        assertEquals("upstream overloaded", error.error.errorMessage)
+        assertEquals("ok", assertIs<TextContent>(error.error.content.single()).text)
     }
 
     @Test

@@ -12,6 +12,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -340,15 +341,34 @@ class AzureOpenAiResponsesApiTest {
     }
 
     @Test
-    fun `terminal event completes the stream`() = runTest {
+    fun `done marker stops collection even when the response body stays open`() = runTest {
         val transport = FakeTransport()
-        transport.enqueueResponse(sse(*completed().toTypedArray()))
-        val events = api(
-            transport
-        ).stream(model, context, AzureOpenAiResponsesOptions(apiKey = "k")).toList()
-        val done = assertIs<AssistantMessageEvent.Done>(events.last())
+        transport.enqueueHangingResponse(*completed().toTypedArray())
+        val events = withTimeoutOrNull(1_000) {
+            api(
+                transport
+            ).stream(model, context, AzureOpenAiResponsesOptions(apiKey = "k")).toList()
+        }
+        val done = assertIs<AssistantMessageEvent.Done>(events?.last())
         assertEquals("r1", done.message.responseId)
         assertEquals(10, done.message.usage.input)
+        assertTrue(transport.cancelled.value)
+    }
+
+    @Test
+    fun `unnamed error envelope fails with the provider message`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueResponse(
+            sse(
+                """{"error":{"message":"upstream overloaded","code":"server_error"}}""",
+                *completed().toTypedArray()
+            )
+        )
+        val events = api(transport)
+            .stream(model, context, AzureOpenAiResponsesOptions(apiKey = "k")).toList()
+        assertIs<AssistantMessageEvent.Start>(events.first())
+        val error = assertIs<AssistantMessageEvent.Error>(events.last())
+        assertEquals("upstream overloaded", error.error.errorMessage)
     }
 
     @Test
