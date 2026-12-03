@@ -4,15 +4,18 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.io.path.createTempDirectory
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import works.resolve.pathfinder.agent.Agent
 import works.resolve.pathfinder.agent.AgentEvent
@@ -31,6 +34,7 @@ import works.resolve.pathfinder.ai.auth.ModelAuth
 import works.resolve.pathfinder.ai.testing.FauxProvider
 import works.resolve.pathfinder.ai.testing.testApiKeyAuth
 import works.resolve.pathfinder.ai.testing.testProviderAuth
+import works.resolve.pathfinder.ai.utils.contentText
 
 class AgentSessionPromptTest {
 
@@ -176,6 +180,69 @@ class AgentSessionPromptTest {
             fastCollector.cancelAndJoin()
             assertEquals(fast.map { it::class.simpleName }, slow.map { it::class.simpleName })
             assertFalse(fast.isEmpty())
+        }
+
+    @Test
+    fun `prompt finishing auth during a run queues into it or rejects without a queue mode`() =
+        runTest {
+            for (streamingBehavior in listOf(StreamingBehavior.FOLLOW_UP, null)) {
+                val faux = FauxProvider()
+                val bothCheckingAuth = CompletableDeferred<Unit>()
+                val releaseAuth = CompletableDeferred<Unit>()
+                val releaseReply = CompletableDeferred<Unit>()
+                var authChecks = 0
+                var requests = 0
+                val session = AgentSession(
+                    agent = Agent(
+                        faux.model,
+                        streamFn = StreamFn { _, _, _ ->
+                            flow {
+                                if (++requests == 1) releaseReply.await()
+                                emit(AssistantMessageEvent.Done(StopReason.STOP, fauxAssistant()))
+                            }
+                        }
+                    ),
+                    manager = SessionManager.create(
+                        createTempDirectory("prompt-test").toFile(),
+                        ioDispatcher = Dispatchers.Unconfined
+                    ),
+                    settingsManager = SettingsManager.inMemory(),
+                    models = faux.models,
+                    hasConfiguredAuth = {
+                        if (++authChecks == 2) bothCheckingAuth.complete(Unit)
+                        releaseAuth.await()
+                        true
+                    },
+                    loopDispatcher = StandardTestDispatcher(testScheduler)
+                )
+                val first = async { session.prompt("first") }
+                // Catch inside this coroutine so rejection cannot cancel the winning run.
+                val second = async { runCatching { session.prompt("second", streamingBehavior) } }
+                bothCheckingAuth.await()
+                releaseAuth.complete(Unit)
+                val submitted = second.await()
+                if (streamingBehavior == null) {
+                    val error = submitted.exceptionOrNull()
+                    assertTrue(error is IllegalStateException)
+                    assertEquals(
+                        "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+                        error?.message
+                    )
+                } else {
+                    submitted.getOrThrow()
+                    assertEquals(listOf("second"), session.getFollowUpMessages())
+                }
+                releaseReply.complete(Unit)
+                first.await()
+
+                val users = session.state.value.messages.filterIsInstance<UserMessage>()
+                assertEquals(
+                    if (streamingBehavior == null) listOf("first") else listOf("first", "second"),
+                    users.map { contentText(it.content) }
+                )
+                assertEquals(users.size, requests)
+                assertTrue(session.isIdle)
+            }
         }
 
     private fun fauxAssistant() = AssistantMessage(

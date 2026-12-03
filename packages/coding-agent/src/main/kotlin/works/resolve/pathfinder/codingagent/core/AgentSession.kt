@@ -41,7 +41,6 @@ import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.SystemMessage
-import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.UserMessage
@@ -171,9 +170,8 @@ class AgentSession(
     private var agentRunActive = false
 
     /**
-     * pi's _promptPreflightCount: prompts between their auth check and their
-     * run claim. Tree navigation is rejected while one is in flight, so a
-     * prompt cannot race a model/compaction preflight. Guarded by [lock].
+     * Tree navigation cannot start while a prompt is checking auth and has yet to claim
+     * the run slot. Guarded by [lock].
      */
     private var promptPreflightCount = 0
 
@@ -502,16 +500,14 @@ class AgentSession(
      * [streamingBehavior] the text is queued as steering (delivered before
      * the next provider request) or as a follow-up (delivered once the run
      * settles, via the post-run continuation); without it, the submit is
-     * rejected. Like pi, a queued submit runs no model/auth preflight. A
-     * message queued exactly as the cycle settles is delivered by the next
-     * prompt's initial steering poll — pi's race, ported as-is.
+     * rejected. A submit skips auth if the session is already running and
+     * rechecks the run slot after auth. A message queued as the cycle settles
+     * can be left for the next run's queue polls.
      *
      * Guards, in pi's order: manual compaction or branch summarization in
-     * progress, then the active prompt cycle. The preflight (auth, pre-prompt
-     * compaction, message build) is reserved against tree navigation through
-     * [promptPreflightCount]; the run slot is claimed before the pre-prompt
-     * compaction (pi's `_startRun` before `_prepareRun`), so an abort
-     * requested while it runs stops the run at its first `agent_start`.
+     * progress, then the active prompt cycle. Auth reserves the context against
+     * tree navigation via [promptPreflightCount]. The run slot is claimed before
+     * pre-prompt compaction, so an abort there stops the run at its first `agent_start`.
      *
      * A prompt submitted while [AgentEvent.AgentSettled] is being emitted is
      * deferred and run once the settlement finishes (pi's
@@ -527,91 +523,66 @@ class AgentSession(
      *   `agent_start` (see [runPrePromptCompaction]).
      */
     suspend fun prompt(text: String, streamingBehavior: StreamingBehavior? = null) {
-        val deferred = synchronized(lock) {
+        val needsAuthCheck = synchronized(lock) {
             if (isEmittingAgentSettled) {
                 deferredSettledActions.add { prompt(text, streamingBehavior) }
-                true
-            } else {
-                false
+                return
             }
-        }
-        if (deferred) return
-
-        synchronized(lock) {
             if (manualCompactionJob != null || branchSummaryJob != null) {
                 throw IllegalStateException(COMPACTION_IN_PROGRESS)
             }
+            if (agentRunActive) {
+                false
+            } else {
+                promptPreflightCount++
+                true
+            }
         }
+        val started = if (needsAuthCheck) {
+            try {
+                validateModelAndAuth()
+                // Auth can suspend. Recheck and claim together so only one prompt prepares the run.
+                synchronized(lock) {
+                    if (agentRunActive) {
+                        false
+                    } else {
+                        agentRunAbortRequested = false
+                        agentRunActive = true
+                        _isStreaming.value = true
+                        true
+                    }
+                }
+            } finally {
+                synchronized(lock) { promptPreflightCount-- }
+            }
+        } else {
+            false
+        }
+        if (!started) {
+            when (streamingBehavior) {
+                StreamingBehavior.FOLLOW_UP -> queueFollowUp(text)
 
-        if (agentRunActive) {
-            if (streamingBehavior == null) {
-                throw IllegalStateException(
+                StreamingBehavior.STEER -> queueSteer(text)
+
+                null -> throw IllegalStateException(
                     "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
                 )
-            }
-            if (streamingBehavior == StreamingBehavior.FOLLOW_UP) {
-                queueFollowUp(text)
-            } else {
-                queueSteer(text)
             }
             return
         }
 
-        synchronized(lock) { promptPreflightCount++ }
-        val promptMessages: List<Message>
-        try {
-            // Preflight (pi's prompt ordering: model/auth validation before
-            // the compaction check, before any message is built). The model
-            // is non-null by construction, so only auth is checked; sessions
-            // without a provider stack (no [models]) have no auth seam and
-            // are not validated. The `/login` re-authentication hint pi
-            // appends has no pathfinder equivalent (the app owns login UX)
-            // and is dropped from both messages, as in [Messages.kt].
-            models?.let { stack ->
-                val configured = hasConfiguredAuth(model.provider)
-                val check = if (configured) null else stack.checkAuth(model.provider)
-                if (!configured && check == null) {
-                    val message =
-                        if (stack.isUsingOAuth(model.provider)) {
-                            "Authentication failed for \"${model.provider}\". " +
-                                "Credentials may have expired or network is unavailable."
-                        } else {
-                            formatNoApiKeyFoundMessage(model.provider)
-                        }
-                    throw SessionError(SessionErrorCode.AUTH, message)
-                }
-            }
+        val promptMessages = try {
+            // Aborted responses may still need compaction before the next prompt.
+            findLastAssistantMessage()?.let { runPrePromptCompaction(it) }
+            recordThinkingLevel()
 
-            synchronized(lock) {
-                agentRunAbortRequested = false
-                agentRunActive = true
-            }
-            _isStreaming.value = true
-            try {
-                // Check if we need to compact before sending (catches aborted
-                // responses the post-run check skips). The user's new prompt is
-                // sent below, so do not continue the agent here (pi: the result
-                // is likewise unused).
-                findLastAssistantMessage()?.let { lastAssistant ->
-                    runPrePromptCompaction(lastAssistant)
-                }
-                recordThinkingLevel()
-
-                val promptMessage = UserMessage.ofText(text, clock.now().toEpochMilliseconds())
-                // pi's before_agent_start block, minus the extension producers:
-                // the live loadout is authoritative, so apply the prompt/tool
-                // loadout and record the desired prompt as a system message
-                // ahead of the user message (pi's unshift).
-                val updateMessage =
-                    preparePromptAndToolLoadout(getActiveToolNames(), agent.state.value.messages)
-                promptMessages = listOfNotNull(updateMessage, promptMessage)
-            } catch (e: Throwable) {
-                releaseRunSlot()
-                resolveIdleWaitIfIdle()
-                throw e
-            }
-        } finally {
-            synchronized(lock) { promptPreflightCount-- }
+            val promptMessage = UserMessage.ofText(text, clock.now().toEpochMilliseconds())
+            val updateMessage = preparePromptAndToolLoadout(getActiveToolNames())
+            listOfNotNull(updateMessage, promptMessage)
+        } catch (e: Throwable) {
+            releaseRunSlot()
+            resolveIdleWaitIfIdle()
+            throw e
         }
 
         var aborted = false
@@ -652,10 +623,24 @@ class AgentSession(
         if (aborted) throw CancellationException("Prompt aborted")
     }
 
-    /** pi's _startRun failure path: the run slot is free again. */
+    private suspend fun validateModelAndAuth() {
+        // The model is non-null by construction. Sessions without a provider stack have no auth seam.
+        val stack = models ?: return
+        if (hasConfiguredAuth(model.provider) || stack.checkAuth(model.provider) != null) return
+        val message = if (stack.isUsingOAuth(model.provider)) {
+            "Authentication failed for \"${model.provider}\". " +
+                "Credentials may have expired or network is unavailable."
+        } else {
+            formatNoApiKeyFoundMessage(model.provider)
+        }
+        throw SessionError(SessionErrorCode.AUTH, message)
+    }
+
     private fun releaseRunSlot() {
-        synchronized(lock) { agentRunActive = false }
-        _isStreaming.value = false
+        synchronized(lock) {
+            agentRunActive = false
+            _isStreaming.value = false
+        }
     }
 
     /**
@@ -807,7 +792,7 @@ class AgentSession(
     /**
      * pi's _runAgentPrompt: the prompt cycle — one agent run plus the
      * post-run continuation loop (retries, auto-compaction). The run slot is
-     * already claimed by [prompt] before its preflight, so [isStreaming]
+     * already claimed by [prompt] before pre-prompt compaction, so [isStreaming]
      * stays busy across retry backoff and inter-continuation compaction, and
      * the cycle settles ([AgentEvent.AgentSettled]) in the finally even when
      * aborted.
