@@ -211,7 +211,7 @@ class AgentSession(
     /** Stateful classifier for transient provider errors. */
     private val retryClassifier = Retry()
 
-    /** Message object → source entry id, including projected copies. Guarded by [lock]. */
+    /** Provenance for the installed projection and messages appended since. Guarded by [lock]. */
     private val entryIdsByMessage = IdentityHashMap<Message, String>()
 
     /**
@@ -1103,7 +1103,7 @@ class AgentSession(
             manager.branch(newLeafId)
         }
 
-        agent.replaceTranscript(manager.buildSessionContext().messages)
+        refreshFinalizedContext(agent::replaceTranscript)
         // pi's _restoreToolsFromTranscript: the target's transcript
         // declares the loadout at that point in the tree.
         restoreToolsFromTranscript()
@@ -1279,18 +1279,14 @@ class AgentSession(
             if (entry is MessageEntry && entry.message === message) return entry.id
         }
 
-        val messageIndex = agent.state.value.messages.indexOfFirst { it === message }
+        var messageIndex = agent.state.value.messages.indexOfFirst { it === message }
         if (messageIndex < 0) return null
-        val projection = manager.buildSessionProjection()
-        var projectedIndex = 0
-        for (entry in projection.entries) {
-            for (projected in entry.messages) {
-                if (projectedIndex == messageIndex) {
-                    synchronized(lock) { entryIdsByMessage[projected] = entry.sourceEntry.id }
-                    return entry.sourceEntry.id
-                }
-                projectedIndex++
+        for (entry in manager.buildSessionProjection().entries) {
+            if (messageIndex < entry.messages.size) {
+                synchronized(lock) { entryIdsByMessage[message] = entry.sourceEntry.id }
+                return entry.sourceEntry.id
             }
+            messageIndex -= entry.messages.size
         }
         return null
     }
@@ -1339,16 +1335,21 @@ class AgentSession(
     }
 
     /** Rebuild agent state from the canonical session projection. */
-    private fun refreshFinalizedContext(): SessionProjection {
+    private fun refreshFinalizedContext(
+        replaceMessages: (List<Message>) -> Unit = agent::setMessages
+    ): SessionProjection {
         val projection = manager.buildSessionProjection()
+        replaceMessages(projection.messages)
+        // StateFlow can retain the previous instances when the transcript compares equal.
+        val messages = agent.state.value.messages.iterator()
         synchronized(lock) {
+            entryIdsByMessage.clear()
             for (entry in projection.entries) {
-                for (message in entry.messages) {
-                    entryIdsByMessage[message] = entry.sourceEntry.id
+                repeat(entry.messages.size) {
+                    entryIdsByMessage[messages.next()] = entry.sourceEntry.id
                 }
             }
         }
-        agent.setMessages(projection.messages)
         return projection
     }
 

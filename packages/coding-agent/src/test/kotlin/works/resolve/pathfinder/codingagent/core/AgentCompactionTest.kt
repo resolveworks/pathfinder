@@ -659,6 +659,67 @@ class AgentCompactionTest {
     }
 
     @Test
+    fun `recovery omits the edited tool pair on the selected branch even when projections compare equal`() =
+        runTest {
+            val (api, models) = fauxModels()
+            val manager = SessionManager.create(
+                createTempDirectory("recovery-branch-test").toFile(),
+                ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined
+            )
+            val userId = manager.appendMessage(UserMessage.ofText(longPrompt))
+            val truncated = assistant(
+                "",
+                stopReason = StopReason.LENGTH,
+                usage = Usage(input = 100, output = 16)
+            ).copy(content = listOf(ToolCall("call_truncated", "bash", JsonObject(emptyMap()))))
+            val result = ToolResultMessage(
+                toolCallId = "call_truncated",
+                toolName = "bash",
+                content = listOf(TextContent("Not executed: output token limit reached.")),
+                isError = true,
+                timestamp = truncated.timestamp
+            )
+            suspend fun appendAttempt(attempt: AssistantMessage): Pair<String, String> {
+                val attemptId = manager.appendMessage(attempt)
+                val resultId = manager.appendMessage(result.copy())
+                // Content edits create distinct projected objects without changing their values.
+                manager.appendContextEdit(
+                    attemptId,
+                    ContextEditReplacement(ContextEditableContent.Blocks(attempt.content))
+                )
+                manager.appendContextEdit(
+                    resultId,
+                    ContextEditReplacement(ContextEditableContent.Blocks(result.content))
+                )
+                return attemptId to resultId
+            }
+            appendAttempt(truncated.copy())
+            val oldLeafId = checkNotNull(manager.getLeafId())
+            manager.branch(userId)
+            val (attemptId, resultId) = appendAttempt(truncated)
+            val targetLeafId = checkNotNull(manager.getLeafId())
+            val session = sessionWithManager(
+                manager,
+                models,
+                ScriptedStreams(),
+                CompactionSettings(enabled = true, reserveTokens = 0, keepRecentTokens = 1)
+            )
+            session.navigateTree(oldLeafId)
+            val previousMessages = session.state.value.messages
+            session.navigateTree(targetLeafId)
+            assertEquals(previousMessages, session.state.value.messages)
+            api.responses.add(assistant("SUMMARY"))
+
+            // Post-run recovery can still hold the raw assistant object after a projection refresh.
+            session.checkCompaction(truncated)
+
+            val omissions = manager.getBranch().filterIsInstance<ContextEditEntry>()
+                .filter { it.replacement == null }
+            assertEquals(listOf(attemptId, resultId), omissions.map { it.targetId })
+            assertFalse(session.state.value.messages.any { it is ToolResultMessage })
+        }
+
+    @Test
     fun `recovery omission persists as context edits and stays out after a reload`() = runTest {
         val dir = createTempDirectory("recovery-reload-test").toFile()
         val manager = SessionManager.create(
