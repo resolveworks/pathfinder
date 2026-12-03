@@ -58,8 +58,6 @@ import works.resolve.pathfinder.ai.utils.decodeJwtPayload
 import works.resolve.pathfinder.ai.utils.formatProviderError
 import works.resolve.pathfinder.ai.utils.getDeclaredTools
 import works.resolve.pathfinder.ai.utils.getIdentityHeaders
-import works.resolve.pathfinder.ai.utils.getInitialSystemMessage
-import works.resolve.pathfinder.ai.utils.getSystemMessageText
 import works.resolve.pathfinder.ai.utils.jsParseNumberOrNull
 import works.resolve.pathfinder.ai.utils.normalizeContext
 import works.resolve.pathfinder.ai.utils.normalizeProviderError
@@ -67,7 +65,6 @@ import works.resolve.pathfinder.ai.utils.obj
 import works.resolve.pathfinder.ai.utils.optionsToString
 import works.resolve.pathfinder.ai.utils.redactedSecret
 import works.resolve.pathfinder.ai.utils.resolveTranscript
-import works.resolve.pathfinder.ai.utils.resolveTranscriptTools
 import works.resolve.pathfinder.ai.utils.str
 import works.resolve.pathfinder.ai.utils.strictBoolean
 import works.resolve.pathfinder.ai.utils.strictDouble
@@ -299,8 +296,9 @@ class OpenAICodexResponsesApi(
         options: OpenAICodexResponsesOptions = OpenAICodexResponsesOptions()
     ): Flow<AssistantMessageEvent> = flow {
         val startedAtMs = nowMs()
+        val configurationUpdateEffort = getConfigurationUpdateEffort(model, options)
         val normalizedContext =
-            resolveTranscript(context, model.compat?.supportsMidConvoSystemMessages)
+            resolveTranscript(context, model.responsesCompat?.supportsMidConvoSystemMessages)
         val grammarToolInputProperties = createGrammarToolInputProperties(
             getDeclaredTools(normalizedContext.messages),
             model.responsesCompat?.supportsOpenAIGrammarTools ?: false
@@ -315,7 +313,9 @@ class OpenAICodexResponsesApi(
                 applyServiceTierPricing = { usage, tier ->
                     applyCodexServiceTierPricing(usage, tier, model.id)
                 }
-            )
+            ),
+            configurationUpdateEffort,
+            clock
         )
         var endTurn: Boolean? = null
 
@@ -358,7 +358,8 @@ class OpenAICodexResponsesApi(
                     normalizedContext,
                     options,
                     codexSessionId,
-                    grammarToolInputProperties
+                    grammarToolInputProperties,
+                    configurationUpdateEffort
                 )
             options.onPayload?.let { hook -> hook(bodyObj, model)?.let { bodyObj = it } }
             val bodyJson = bodyObj.toString()
@@ -529,8 +530,8 @@ class OpenAICodexResponsesApi(
 
         val clamped = options.reasoning?.let {
             works.resolve.pathfinder.ai.clampThinkingLevel(model, it.toModelThinkingLevel())
-        }
-        val reasoningEffort = if (clamped == ModelThinkingLevel.OFF) null else clamped
+        } ?: ModelThinkingLevel.OFF
+        val reasoningEffort = clamped.takeIf { it != ModelThinkingLevel.OFF || model.reasoning }
         return stream(
             model,
             context,
@@ -695,7 +696,6 @@ class OpenAICodexResponsesApi(
                             normalizeContext(Context(messages = listOf(state.partialSnapshot()))),
                             OpenAiResponsesShared.BASE_TOOL_CALL_PROVIDERS,
                             OpenAiResponsesShared.ConvertResponsesMessagesOptions(
-                                includeSystemPrompt = false,
                                 grammarToolInputProperties = grammarToolInputProperties
                             )
                         ).filter {
@@ -851,6 +851,22 @@ internal fun formatCodexError(error: Exception): String = when (error) {
     else -> withCauseDetail(error)
 }
 
+private fun getConfigurationUpdateEffort(
+    model: Model,
+    options: OpenAICodexResponsesOptions?
+): String? {
+    if (model.responsesCompat?.supportsMidConvoEffort != true) return null
+    return options?.reasoningEffort?.let { resolveCodexReasoningEffort(model, it) }
+}
+
+private fun resolveCodexReasoningEffort(model: Model, level: ModelThinkingLevel): String? {
+    val map = model.thinkingLevelMap
+    if (level == ModelThinkingLevel.OFF) {
+        return if (map?.isSpecified(level) == true) map.forLevel(level) else "none"
+    }
+    return map?.forLevel(level) ?: level.name.lowercase()
+}
+
 internal fun buildCodexRequestBody(
     model: Model,
     context: TranscriptContext,
@@ -859,55 +875,42 @@ internal fun buildCodexRequestBody(
     grammarToolInputProperties: Map<String, String> = createGrammarToolInputProperties(
         getDeclaredTools(context.messages),
         model.responsesCompat?.supportsOpenAIGrammarTools ?: false
-    )
+    ),
+    configurationUpdateEffort: String? = getConfigurationUpdateEffort(model, options)
 ): JsonObject {
     val supportsStrictMode = model.responsesCompat?.supportsStrictMode ?: true
     val supportsOpenAIGrammarTools = model.responsesCompat?.supportsOpenAIGrammarTools ?: false
     val supportsAdditionalTools = model.responsesCompat?.supportsAdditionalTools ?: false
     val supportsToolSearch = model.responsesCompat?.supportsToolSearch ?: false
-    val transcriptTools = resolveTranscriptTools(
-        context.messages,
-        OpenAiResponsesShared.getResponsesToolSupport(
-            model.responsesCompat?.supportsMidConvoSystemMessages ?: false,
-            supportsAdditionalTools,
-            supportsToolSearch
-        )
-    )
-    val messages = OpenAiResponsesShared.convertResponsesMessages(
+    // A leading system/developer item stays in the cached prefix. GPT-6.2+ appends
+    // top-level instructions after input, which breaks cache reuse across turns.
+    // Codex can reason less at medium + a high update than at request-level high:
+    // pin the initial effort instead of the public Responses API's fixed medium.
+    val (input, requestTools, requestEffortBaseline) = OpenAiResponsesShared.prepareResponsesPrompt(
         model,
         context,
         OpenAiResponsesShared.BASE_TOOL_CALL_PROVIDERS,
         OpenAiResponsesShared.ConvertResponsesMessagesOptions(
-            includeSystemPrompt = false,
             grammarToolInputProperties = grammarToolInputProperties,
-            supportsMidConvoSystemMessages = model.compat?.supportsMidConvoSystemMessages ?: false,
+            supportsMidConvoSystemMessages =
+                model.responsesCompat?.supportsMidConvoSystemMessages ?: false,
             supportsAdditionalTools = supportsAdditionalTools,
             supportsToolSearch = supportsToolSearch,
             toolOptions = OpenAiResponsesShared.ConvertResponsesToolsOptions(
                 strict = null,
                 supportsStrictMode = supportsStrictMode,
                 supportsOpenAIGrammarTools = supportsOpenAIGrammarTools
-            )
-        )
+            ),
+            configurationUpdateEffort = configurationUpdateEffort
+        ),
+        useInitialEffortBaseline = true
     )
 
-    val initialSystemMessage = getInitialSystemMessage(context.messages)
-    val instructions = if (initialSystemMessage !=
-        null
-    ) {
-        getSystemMessageText(initialSystemMessage)
-    } else {
-        ""
-    }
     return buildJsonObject {
         put("model", model.id)
         put("store", false)
         put("stream", true)
-        put(
-            "instructions",
-            instructions.takeIf { it.isNotEmpty() } ?: "You are a helpful assistant."
-        )
-        put("input", JsonArray(messages))
+        put("input", JsonArray(input))
         put(
             "text",
             buildJsonObject {
@@ -919,38 +922,18 @@ internal fun buildCodexRequestBody(
         put("tool_choice", options?.toolChoice ?: "auto")
         put("parallel_tool_calls", true)
 
+        val maxTokens = options?.maxTokens
+        if (maxTokens != null && maxTokens != 0 &&
+            model.responsesCompat?.supportsMaxOutputTokens != false
+        ) {
+            put("max_output_tokens", maxOf(maxTokens, OPENAI_RESPONSES_MIN_OUTPUT_TOKENS))
+        }
         options?.temperature?.let { put("temperature", it) }
         options?.serviceTier?.let { put("service_tier", it) }
-        if (transcriptTools.requestTools.isNotEmpty()) {
-            put(
-                "tools",
-                JsonArray(
-                    OpenAiResponsesShared.convertResponsesTools(
-                        transcriptTools.requestTools,
-                        OpenAiResponsesShared.ConvertResponsesToolsOptions(
-                            strict = null,
-                            supportsStrictMode = supportsStrictMode,
-                            supportsOpenAIGrammarTools = supportsOpenAIGrammarTools
-                        )
-                    )
-                )
-            )
-        }
+        if (requestTools.isNotEmpty()) put("tools", JsonArray(requestTools))
         if (options?.reasoningEffort != null) {
-            val effort = if (options.reasoningEffort == ModelThinkingLevel.OFF) {
-                val map = model.thinkingLevelMap
-                if (map == null || !map.isSpecified(ModelThinkingLevel.OFF)) {
-                    "none"
-                } else {
-                    map.forLevel(ModelThinkingLevel.OFF)
-                }
-            } else {
-                OpenAiResponsesShared.resolveReasoningEffort(
-                    model,
-                    options.reasoningEffort,
-                    "medium"
-                )
-            }
+            val effort =
+                requestEffortBaseline ?: resolveCodexReasoningEffort(model, options.reasoningEffort)
             if (effort != null) {
                 put(
                     "reasoning",
@@ -1144,7 +1127,8 @@ class OpenAICodexWebSocketSessions(val clock: Clock = Clock.System) {
     companion object {
         const val SESSION_WEBSOCKET_CACHE_TTL_MS: Long = 5 * 60 * 1000
 
-        const val SESSION_WEBSOCKET_MAX_AGE_MS: Long = 55 * 60 * 1000
+        // The server closes sockets after 60 minutes, even during a response.
+        const val SESSION_WEBSOCKET_MAX_AGE_MS: Long = 45 * 60 * 1000
 
         const val OPENAI_BETA_RESPONSES_WEBSOCKETS = "responses_websockets=2026-02-06"
     }
@@ -1413,9 +1397,13 @@ data class OpenAICodexWebSocketDebugStats(
     var lastWebSocketError: String? = null
 )
 
+// max_output_tokens only limits the new response. Its context-window clamp
+// can change as the input grows, including on a continued request.
 internal fun requestBodyWithoutInput(body: JsonObject): JsonObject = buildJsonObject {
     body.forEach { (key, value) ->
-        if (key != "input" && key != "previous_response_id") put(key, value)
+        if (key != "input" && key != "previous_response_id" && key != "max_output_tokens") {
+            put(key, value)
+        }
     }
 }
 

@@ -171,7 +171,7 @@ class OpenAiCodexResponsesApiTest {
     )
 
     @Test
-    fun `requests carry codex headers instructions and body defaults`() = runTest {
+    fun `requests carry codex headers and start with a developer item`() = runTest {
         val transport = FakeTransport()
         transport.enqueueResponse(sse(*doneEvents().toTypedArray()))
         val events = api(transport).stream(
@@ -195,7 +195,11 @@ class OpenAiCodexResponsesApiTest {
         assertEquals("gpt-5.1-codex", body["model"]!!.jsonPrimitive.content)
         assertEquals(false, body["store"]!!.jsonPrimitive.content.toBoolean())
         assertEquals(true, body["stream"]!!.jsonPrimitive.content.toBoolean())
-        assertEquals("You are Codex.", body["instructions"]!!.jsonPrimitive.content)
+        assertNull(body["instructions"])
+        assertEquals(
+            responsesJson.parseToJsonElement("""{"role":"developer","content":"You are Codex."}"""),
+            body["input"]!!.jsonArray.first()
+        )
         assertEquals("low", body["text"]!!.jsonObject["verbosity"]!!.jsonPrimitive.content)
         assertEquals("auto", body["tool_choice"]!!.jsonPrimitive.content)
         assertEquals(true, body["parallel_tool_calls"]!!.jsonPrimitive.content.toBoolean())
@@ -327,7 +331,7 @@ class OpenAiCodexResponsesApiTest {
     }
 
     @Test
-    fun `default instructions apply when no system prompt`() = runTest {
+    fun `omits instructions when there is no system prompt`() = runTest {
         val transport = FakeTransport()
         transport.enqueueResponse(sse(*doneEvents().toTypedArray()))
         api(transport).stream(
@@ -335,9 +339,11 @@ class OpenAiCodexResponsesApiTest {
             normalizeContext(Context(messages = listOf(UserMessage.ofText("hi")))),
             OpenAICodexResponsesOptions(apiKey = apiKey)
         ).toList()
+        val body = bodyOf(transport)
+        assertNull(body["instructions"])
         assertEquals(
-            "You are a helpful assistant.",
-            bodyOf(transport)["instructions"]!!.jsonPrimitive.content
+            "user",
+            body["input"]!!.jsonArray.single().jsonObject["role"]!!.jsonPrimitive.content
         )
     }
 
@@ -345,7 +351,7 @@ class OpenAiCodexResponsesApiTest {
     fun `reasoning effort maps through the codex thinking level map`() = runTest {
         val transport = FakeTransport()
         transport.enqueueResponse(sse(*doneEvents().toTypedArray()))
-        api(transport).stream(
+        val events = api(transport).stream(
             model,
             context,
             OpenAICodexResponsesOptions(
@@ -356,6 +362,53 @@ class OpenAiCodexResponsesApiTest {
         val body = bodyOf(transport)
         assertEquals("high", body["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
         assertEquals("auto", body["reasoning"]!!.jsonObject["summary"]!!.jsonPrimitive.content)
+        assertNull(
+            assertIs<AssistantMessageEvent.Done>(events.last()).message.providerThinkingLevel
+        )
+    }
+
+    @Test
+    fun `simple requests record the provider mapping for omitted reasoning`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueResponse(sse(*doneEvents().toTypedArray()))
+        val offModel = model.copy(
+            responsesCompat = OpenAiResponsesCompat(supportsMidConvoEffort = true),
+            thinkingLevelMap = ThinkingLevelMap.of(ModelThinkingLevel.OFF to "minimal")
+        )
+        val events = api(transport).streamSimple(
+            offModel,
+            context,
+            SimpleStreamOptions(apiKey = apiKey)
+        ).toList()
+        val message = assertIs<AssistantMessageEvent.Done>(events.last()).message
+        val body = bodyOf(transport)
+        assertEquals("minimal", message.providerThinkingLevel)
+        assertEquals("minimal", body["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
+        assertEquals(2, body["input"]!!.jsonArray.size)
+    }
+
+    @Test
+    fun `sets output token limit with a floor unless the model opts out`() {
+        val options = OpenAICodexResponsesOptions(maxTokens = 5000)
+        fun outputLimit(target: Model, opts: OpenAICodexResponsesOptions) = buildCodexRequestBody(
+            target,
+            context,
+            opts,
+            null
+        )["max_output_tokens"]?.jsonPrimitive?.content
+
+        assertEquals("5000", outputLimit(model, options))
+        assertEquals("16", outputLimit(model, options.copy(maxTokens = 5)))
+        assertNull(outputLimit(model, options.copy(maxTokens = 0)))
+        assertNull(outputLimit(model, options.copy(maxTokens = null)))
+        assertNull(
+            outputLimit(
+                model.copy(
+                    responsesCompat = OpenAiResponsesCompat(supportsMaxOutputTokens = false)
+                ),
+                options
+            )
+        )
     }
 
     @Test
@@ -384,6 +437,28 @@ class OpenAiCodexResponsesApiTest {
         assertEquals("answer", (done.message.content.single() as TextContent).text)
         assertEquals(10, done.message.usage.input)
         assertEquals(5, done.message.usage.output)
+    }
+
+    @Test
+    fun `response done carries reasoning removal diagnostics`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueResponse(
+            sse(
+                """{"type":"response.done","response":{"id":"resp_1","status":"completed",
+                    "input_transformations":[{"type":"reasoning","action":"removed",
+                    "id":"rs_1","reason":"prefix_mismatch"}]}}"""
+            )
+        )
+        val events = api(transport).stream(
+            model,
+            context,
+            OpenAICodexResponsesOptions(apiKey = apiKey)
+        ).toList()
+        val message = assertIs<AssistantMessageEvent.Done>(events.last()).message
+        val diagnostic = message.diagnostics.single()
+        assertEquals("openai_input_transformations", diagnostic.type)
+        val removal = diagnostic.details!!["transformations"]!!.jsonArray.single().jsonObject
+        assertEquals("rs_1", removal["id"]!!.jsonPrimitive.content)
     }
 
     @Test

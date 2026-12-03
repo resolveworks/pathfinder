@@ -1,5 +1,6 @@
 package works.resolve.pathfinder.ai.api
 
+import kotlin.time.Clock
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -25,8 +26,10 @@ import works.resolve.pathfinder.ai.TranscriptContext
 import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.calculateCost
+import works.resolve.pathfinder.ai.utils.AssistantMessageDiagnostic
 import works.resolve.pathfinder.ai.utils.ToolCallArgumentsStream
 import works.resolve.pathfinder.ai.utils.TranscriptToolSupport
+import works.resolve.pathfinder.ai.utils.arr
 import works.resolve.pathfinder.ai.utils.getSystemMessageText
 import works.resolve.pathfinder.ai.utils.int
 import works.resolve.pathfinder.ai.utils.lenientJson
@@ -54,6 +57,9 @@ import works.resolve.pathfinder.ai.utils.truthyString
  *   `custom_tool_call` items and streamed through [GrammarToolInputJsonBuffer]
  *   input deltas.
  */
+// Responses rejects max_output_tokens below 16.
+internal const val OPENAI_RESPONSES_MIN_OUTPUT_TOKENS = 16
+
 object OpenAiResponsesShared {
 
     val BASE_TOOL_CALL_PROVIDERS = setOf("openai", "openai-codex", "opencode")
@@ -95,7 +101,6 @@ object OpenAiResponsesShared {
     )
 
     data class ConvertResponsesMessagesOptions(
-        val includeSystemPrompt: Boolean = true,
         val grammarToolInputProperties: Map<String, String> = emptyMap(),
         /**
          * Whether later system messages are sent in place; otherwise they are folded into the
@@ -127,7 +132,7 @@ object OpenAiResponsesShared {
      * at the head of the input, and removals are announced as text. Synthetic tool search can only
      * add tools. Without mid-conversation system messages there is nothing to anchor.
      */
-    fun getResponsesToolSupport(
+    private fun getResponsesToolSupport(
         supportsMidConvoSystemMessages: Boolean = false,
         supportsAdditionalTools: Boolean = false,
         supportsToolSearch: Boolean = false
@@ -170,7 +175,49 @@ object OpenAiResponsesShared {
         context: TranscriptContext,
         allowedToolCallProviders: Set<String>,
         options: ConvertResponsesMessagesOptions = ConvertResponsesMessagesOptions()
-    ): List<JsonObject> {
+    ): List<JsonObject> =
+        renderResponsesTranscript(model, context, allowedToolCallProviders, options).input
+
+    internal data class ResponsesPrompt(
+        val input: List<JsonObject>,
+        val requestTools: List<JsonObject>,
+        val requestEffortBaseline: String?
+    )
+
+    internal fun prepareResponsesPrompt(
+        model: Model,
+        context: TranscriptContext,
+        allowedToolCallProviders: Set<String>,
+        options: ConvertResponsesMessagesOptions,
+        useInitialEffortBaseline: Boolean = false
+    ): ResponsesPrompt {
+        val (input, requestTools, requestEffortBaseline) = renderResponsesTranscript(
+            model,
+            context,
+            allowedToolCallProviders,
+            options,
+            useInitialEffortBaseline
+        )
+        return ResponsesPrompt(
+            input,
+            convertResponsesTools(requestTools, options.toolOptions),
+            requestEffortBaseline
+        )
+    }
+
+    private data class RenderedResponsesTranscript(
+        val input: List<JsonObject>,
+        val requestTools: List<Tool>,
+        val requestEffortBaseline: String?
+    )
+
+    private fun renderResponsesTranscript(
+        model: Model,
+        context: TranscriptContext,
+        allowedToolCallProviders: Set<String>,
+        options: ConvertResponsesMessagesOptions,
+        useInitialEffortBaseline: Boolean = false
+    ): RenderedResponsesTranscript {
         val normalizedContext = resolveTranscript(context, options.supportsMidConvoSystemMessages)
         val messages = mutableListOf<JsonObject>()
 
@@ -289,8 +336,17 @@ object OpenAiResponsesShared {
             )
         }
 
-        val includeInitialSystemMessage = options.includeSystemPrompt
+        var requestEffortBaseline: String? = null
+        var previousEffort: String? = null
         fun pushConfigurationUpdate(effort: String) {
+            if (useInitialEffortBaseline) {
+                if (previousEffort == effort) return
+                previousEffort = effort
+                if (requestEffortBaseline == null) {
+                    requestEffortBaseline = effort
+                    return
+                }
+            }
             messages.add(
                 buildJsonObject {
                     put("type", "configuration_update")
@@ -310,34 +366,32 @@ object OpenAiResponsesShared {
                     val anchorsToolChanges =
                         systemIndex++ >= transcriptTools.foldedSystemMessages
                     if (anchorsToolChanges) appendSystemToolAdditions(msg, "system:$msgIndex")
-                    if (!isLeadingSystemMessage || includeInitialSystemMessage) {
-                        val parts = mutableListOf(
-                            if (isLeadingSystemMessage) {
-                                getSystemMessageText(msg)
-                            } else {
-                                renderSystemMessageUpdate(msg)
+                    val parts = mutableListOf(
+                        if (isLeadingSystemMessage) {
+                            getSystemMessageText(msg)
+                        } else {
+                            renderSystemMessageUpdate(msg)
+                        }
+                    )
+                    if (anchorsToolChanges) {
+                        // A redefinition is a removal plus an addition of the same name;
+                        // only true removals are announced.
+                        val added = msg.toolsAdded.orEmpty().map { it.name }.toSet()
+                        val removed = msg.toolsRemoved.orEmpty().map { it.name }
+                            .filter { it !in added }
+                        if (removed.isNotEmpty()) parts.add(renderToolRemovalNotice(removed))
+                        // Recorded after this message's additions, whose notice precedes this
+                        // removal notice.
+                        unavailableTools.addAll(removed)
+                    }
+                    val text = parts.filter { it.isNotEmpty() }.joinToString("\n\n")
+                    if (text.isNotEmpty()) {
+                        messages.add(
+                            buildJsonObject {
+                                put("role", instructionRole)
+                                put("content", sanitizeSurrogates(text))
                             }
                         )
-                        if (anchorsToolChanges) {
-                            // A redefinition is a removal plus an addition of the same name;
-                            // only true removals are announced.
-                            val added = msg.toolsAdded.orEmpty().map { it.name }.toSet()
-                            val removed = msg.toolsRemoved.orEmpty().map { it.name }
-                                .filter { it !in added }
-                            if (removed.isNotEmpty()) parts.add(renderToolRemovalNotice(removed))
-                            // Recorded after this message's additions, whose notice precedes this
-                            // removal notice.
-                            unavailableTools.addAll(removed)
-                        }
-                        val text = parts.filter { it.isNotEmpty() }.joinToString("\n\n")
-                        if (text.isNotEmpty()) {
-                            messages.add(
-                                buildJsonObject {
-                                    put("role", instructionRole)
-                                    put("content", sanitizeSurrogates(text))
-                                }
-                            )
-                        }
                     }
                 }
 
@@ -451,14 +505,29 @@ object OpenAiResponsesShared {
                                 if (isDifferentModel || itemId?.startsWith(itemIdPrefix) != true) {
                                     itemId = null
                                 }
-                                val canReplayNamespace = isSameModel
-                                if (customInputProperty != null) {
-                                    output.add(
-                                        buildJsonObject {
-                                            put("type", "custom_tool_call")
-                                            itemId?.let { put("id", it) }
-                                            put("call_id", callId)
-                                            put("name", block.name)
+                                // Match the server's completed items when replaying a full
+                                // history after a WebSocket reconnect. Otherwise later encrypted
+                                // reasoning can be rejected with prefix_mismatch.
+                                output.add(
+                                    buildJsonObject {
+                                        put(
+                                            "type",
+                                            if (customInputProperty !=
+                                                null
+                                            ) {
+                                                "custom_tool_call"
+                                            } else {
+                                                "function_call"
+                                            }
+                                        )
+                                        itemId?.let { put("id", it) }
+                                        put("call_id", callId)
+                                        put("name", block.name)
+                                        put("status", "completed")
+                                        if (isSameModel && block.namespace != null) {
+                                            put("namespace", block.namespace)
+                                        }
+                                        if (customInputProperty != null) {
                                             put(
                                                 "input",
                                                 sanitizeSurrogates(
@@ -469,28 +538,11 @@ object OpenAiResponsesShared {
                                                     )
                                                 )
                                             )
-                                            if (canReplayNamespace && block.namespace != null) {
-                                                put("namespace", block.namespace)
-                                            }
+                                        } else {
+                                            put("arguments", block.arguments.toString())
                                         }
-                                    )
-                                } else {
-                                    output.add(
-                                        buildJsonObject {
-                                            put("type", "function_call")
-                                            itemId?.let { put("id", it) }
-                                            put("call_id", callId)
-                                            put("name", block.name)
-                                            put(
-                                                "arguments",
-                                                JsonPrimitive(block.arguments.toString())
-                                            )
-                                            if (canReplayNamespace && block.namespace != null) {
-                                                put("namespace", block.namespace)
-                                            }
-                                        }
-                                    )
-                                }
+                                    }
+                                )
                             }
 
                             else -> {}
@@ -531,7 +583,11 @@ object OpenAiResponsesShared {
             pushConfigurationUpdate(options.configurationUpdateEffort)
         }
 
-        return messages
+        return RenderedResponsesTranscript(
+            messages,
+            transcriptTools.requestTools,
+            requestEffortBaseline
+        )
     }
 
     private fun convertToolResultOutput(model: Model, content: List<Content>): JsonElement {
@@ -725,9 +781,11 @@ object OpenAiResponsesShared {
         private val model: Model,
         private val timestampMs: Long,
         private val options: StreamProcessingOptions = StreamProcessingOptions(),
-        private val providerThinkingLevel: String? = null
+        private val providerThinkingLevel: String? = null,
+        private val clock: Clock = Clock.System
     ) {
         private val blocks = mutableListOf<Block>()
+        private val diagnostics = mutableListOf<AssistantMessageDiagnostic>()
 
         // output_index -> live block. JS Map accepts undefined, so index-less
         // events all share the null key instead of being dropped.
@@ -781,6 +839,7 @@ object OpenAiResponsesShared {
             rawStopReason = rawStopReason,
             responseId = responseId,
             providerThinkingLevel = providerThinkingLevel,
+            diagnostics = diagnostics.toList(),
             timestamp = timestampMs
         )
 
@@ -1071,9 +1130,34 @@ object OpenAiResponsesShared {
             }
         }
 
+        private fun appendReasoningRemovals(transformations: JsonArray?) {
+            // Older models report routine turn-boundary removals on every request.
+            // Persisting those would grow the session quadratically.
+            val removals = transformations?.mapNotNull { element ->
+                val item = element as? JsonObject ?: return@mapNotNull null
+                if (item.string("type") != "reasoning" || item.string("action") != "removed" ||
+                    item.string("reason") == "turn_boundary"
+                ) {
+                    return@mapNotNull null
+                }
+                buildJsonObject {
+                    for (key in listOf("type", "id", "action", "reason")) {
+                        item[key]?.let { put(key, it) }
+                    }
+                }
+            } ?: return
+            if (removals.isEmpty()) return
+            diagnostics += AssistantMessageDiagnostic(
+                type = "openai_input_transformations",
+                timestamp = clock.now().toEpochMilliseconds(),
+                details = buildJsonObject { put("transformations", JsonArray(removals)) }
+            )
+        }
+
         private fun finalizeResponse(response: JsonObject?) {
             sawTerminalResponseEvent = true
-            backfillReasoningSignatures(response?.get("output") as? JsonArray)
+            backfillReasoningSignatures(response.arr("output"))
+            appendReasoningRemovals(response.arr("input_transformations"))
             response.string("id")?.let { responseId = it }
             response?.obj("usage")?.let { rawUsage ->
                 val inputDetails = rawUsage.obj("input_tokens_details")

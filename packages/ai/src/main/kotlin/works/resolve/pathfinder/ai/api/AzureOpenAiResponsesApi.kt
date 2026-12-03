@@ -35,7 +35,6 @@ import works.resolve.pathfinder.ai.utils.optionsToString
 import works.resolve.pathfinder.ai.utils.redactedSecret
 import works.resolve.pathfinder.ai.utils.resolveSamplingParams
 import works.resolve.pathfinder.ai.utils.resolveTranscript
-import works.resolve.pathfinder.ai.utils.resolveTranscriptTools
 import works.resolve.pathfinder.telemetry.TelemetryContext
 
 /**
@@ -48,9 +47,6 @@ import works.resolve.pathfinder.telemetry.TelemetryContext
 
 private val AZURE_TOOL_CALL_PROVIDERS =
     OpenAiResponsesShared.BASE_TOOL_CALL_PROVIDERS + "azure"
-
-// OpenAI Responses rejects max_output_tokens below 16.
-private const val OPENAI_RESPONSES_MIN_OUTPUT_TOKENS = 16
 
 /**
  * The SDK appends `/responses` to the base path and merges `api-version` into
@@ -210,7 +206,8 @@ class AzureOpenAiResponsesApi(
                 startedAtMs,
                 OpenAiResponsesShared.StreamProcessingOptions(
                     grammarToolInputProperties = grammarToolInputProperties
-                )
+                ),
+                clock = clock
             )
             state = current
             val apiKey = options.apiKey
@@ -305,15 +302,7 @@ internal fun buildAzureParams(
 ): JsonObject {
     val supportsAdditionalTools = model.responsesCompat?.supportsAdditionalTools ?: false
     val supportsToolSearch = model.responsesCompat?.supportsToolSearch ?: false
-    val transcriptTools = resolveTranscriptTools(
-        context.messages,
-        OpenAiResponsesShared.getResponsesToolSupport(
-            model.responsesCompat?.supportsMidConvoSystemMessages ?: false,
-            supportsAdditionalTools,
-            supportsToolSearch
-        )
-    )
-    val messages = OpenAiResponsesShared.convertResponsesMessages(
+    val (input, requestTools) = OpenAiResponsesShared.prepareResponsesPrompt(
         model,
         context,
         AZURE_TOOL_CALL_PROVIDERS,
@@ -333,7 +322,7 @@ internal fun buildAzureParams(
 
     var params = buildJsonObject {
         put("model", deploymentName)
-        put("input", kotlinx.serialization.json.JsonArray(messages))
+        put("input", kotlinx.serialization.json.JsonArray(input))
         put("stream", true)
         if (model.responsesCompat?.promptCacheKeyMode != PromptCacheKeyMode.DISABLED) {
             clampOpenAIPromptCacheKey(options?.sessionId)?.let {
@@ -346,23 +335,8 @@ internal fun buildAzureParams(
             put("max_output_tokens", maxOf(it, OPENAI_RESPONSES_MIN_OUTPUT_TOKENS))
         }
         options?.temperature?.let { put("temperature", it) }
-        if (transcriptTools.requestTools.isNotEmpty()) {
-            // Defaults to true here, unlike openai-responses' getCompat (false).
-            val supportsStrictMode = model.responsesCompat?.supportsStrictMode ?: true
-            put(
-                "tools",
-                kotlinx.serialization.json.JsonArray(
-                    OpenAiResponsesShared.convertResponsesTools(
-                        transcriptTools.requestTools,
-                        OpenAiResponsesShared.ConvertResponsesToolsOptions(
-                            supportsStrictMode = supportsStrictMode,
-                            supportsOpenAIGrammarTools =
-                                model.responsesCompat?.supportsOpenAIGrammarTools
-                                    ?: false
-                        )
-                    )
-                )
-            )
+        if (requestTools.isNotEmpty()) {
+            put("tools", kotlinx.serialization.json.JsonArray(requestTools))
         }
         options?.toolChoice?.let { put("tool_choice", it) }
 

@@ -46,7 +46,6 @@ import works.resolve.pathfinder.ai.utils.optionsToString
 import works.resolve.pathfinder.ai.utils.redactedSecret
 import works.resolve.pathfinder.ai.utils.resolveSamplingParams
 import works.resolve.pathfinder.ai.utils.resolveTranscript
-import works.resolve.pathfinder.ai.utils.resolveTranscriptTools
 import works.resolve.pathfinder.ai.utils.withCauseDetail
 import works.resolve.pathfinder.telemetry.TelemetryContext
 
@@ -58,8 +57,6 @@ import works.resolve.pathfinder.telemetry.TelemetryContext
  * (see OpenAiCompletionsApi).
  */
 
-// OpenAI Responses rejects max_output_tokens below 16.
-private const val OPENAI_RESPONSES_MIN_OUTPUT_TOKENS = 16
 private const val CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage"
 private const val CHATGPT_WORKSPACE_LIMIT_HINT =
     "You've reached your ChatGPT workspace's usage limit. " +
@@ -350,7 +347,8 @@ class OpenAiResponsesApi(
                         applyServiceTierPricing(usage, tier, model.id)
                     }
                 ),
-                configurationUpdateEffort
+                configurationUpdateEffort,
+                clock
             )
             state = current
             val apiKey = getClientApiKey(
@@ -505,15 +503,7 @@ internal fun buildParams(
     ),
     configurationUpdateEffort: String? = null
 ): JsonObject {
-    val transcriptTools = resolveTranscriptTools(
-        context.messages,
-        OpenAiResponsesShared.getResponsesToolSupport(
-            compat.supportsMidConvoSystemMessages,
-            compat.supportsAdditionalTools,
-            compat.supportsToolSearch
-        )
-    )
-    val messages = OpenAiResponsesShared.convertResponsesMessages(
+    val (input, requestTools) = OpenAiResponsesShared.prepareResponsesPrompt(
         model,
         context,
         OpenAiResponsesShared.BASE_TOOL_CALL_PROVIDERS,
@@ -536,7 +526,7 @@ internal fun buildParams(
         ?: if (options?.reasoningSummary != null) ModelThinkingLevel.MEDIUM else null
     var params = buildJsonObject {
         put("model", model.id)
-        put("input", kotlinx.serialization.json.JsonArray(messages))
+        put("input", kotlinx.serialization.json.JsonArray(input))
         put("stream", true)
         if (cacheRetention != CacheRetention.NONE &&
             compat.promptCacheKeyMode != PromptCacheKeyMode.DISABLED
@@ -568,19 +558,8 @@ internal fun buildParams(
             options?.temperature?.let { put("temperature", it) }
         }
         options?.serviceTier?.let { put("service_tier", it) }
-        if (transcriptTools.requestTools.isNotEmpty()) {
-            put(
-                "tools",
-                kotlinx.serialization.json.JsonArray(
-                    OpenAiResponsesShared.convertResponsesTools(
-                        transcriptTools.requestTools,
-                        OpenAiResponsesShared.ConvertResponsesToolsOptions(
-                            supportsStrictMode = compat.supportsStrictMode,
-                            supportsOpenAIGrammarTools = compat.supportsOpenAIGrammarTools
-                        )
-                    )
-                )
-            )
+        if (requestTools.isNotEmpty()) {
+            put("tools", kotlinx.serialization.json.JsonArray(requestTools))
         }
         options?.toolChoice?.let { put("tool_choice", it) }
 

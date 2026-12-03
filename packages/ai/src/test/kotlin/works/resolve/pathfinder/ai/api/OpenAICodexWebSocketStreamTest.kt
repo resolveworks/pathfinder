@@ -21,7 +21,9 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import works.resolve.pathfinder.ai.AssistantMessage
@@ -31,6 +33,7 @@ import works.resolve.pathfinder.ai.ChatApi
 import works.resolve.pathfinder.ai.Context
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.ModelCost
+import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.OpenAiResponsesCompat
 import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.StopReason
@@ -487,6 +490,90 @@ class OpenAICodexWebSocketStreamTest {
     }
 
     @Test
+    fun `keeps websocket continuation across effort and token limit changes`() = runTest {
+        val sessions = cleanSlate()
+        val ws = FakeWebSocketTransport()
+        val http = FakeTransport()
+        val api = api(http, ws, sessions)
+        val effortModel = model.copy(
+            responsesCompat = OpenAiResponsesCompat(supportsMidConvoEffort = true)
+        )
+        var responseCount = 0
+        ws.onConnect = { connection ->
+            connection.onSend = { _ -> connection.serverAll(textEvents("resp_${++responseCount}")) }
+        }
+        var messages = normalizeContext(
+            Context(systemPrompt = "Be terse.", messages = emptyList())
+        ).messages
+        val efforts =
+            listOf(
+                ModelThinkingLevel.HIGH,
+                ModelThinkingLevel.LOW,
+                ModelThinkingLevel.LOW,
+                ModelThinkingLevel.OFF
+            )
+        val limits = listOf(400, 300, 200, 100)
+        for ((i, effort) in efforts.withIndex()) {
+            messages = messages + UserMessage.ofText("Question ${i + 1}")
+            val events = api.stream(
+                effortModel,
+                normalizeContext(Context(messages = messages)),
+                OpenAICodexResponsesOptions(
+                    apiKey = jwt("a"),
+                    sessionId = "effort-changes",
+                    transport = Transport.WEBSOCKET_CACHED,
+                    reasoningEffort = effort,
+                    maxTokens = limits[i]
+                )
+            ).toList()
+            val reply = assertIs<AssistantMessageEvent.Done>(events.last()).message
+            assertEquals(
+                if (effort ==
+                    ModelThinkingLevel.OFF
+                ) {
+                    "none"
+                } else {
+                    effort.name.lowercase()
+                },
+                reply.providerThinkingLevel
+            )
+            messages = messages + reply
+        }
+
+        val connection = ws.connections.single()
+        val frames = efforts.indices.map { frameOf(connection, it) }
+        val input = frames.map { it["input"]!!.jsonArray }
+        assertEquals(listOf(2, 2, 1, 2), input.map { it.size })
+        assertEquals(
+            listOf(null, "resp_1", "resp_2", "resp_3"),
+            frames.map {
+                it["previous_response_id"]?.jsonPrimitive?.content
+            }
+        )
+        assertEquals(
+            limits.map(Int::toString),
+            frames.map {
+                it["max_output_tokens"]!!.jsonPrimitive.content
+            }
+        )
+        assertEquals(
+            List(4) {
+                "high"
+            },
+            frames.map { it["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content }
+        )
+        val lowUpdate = responsesJson.parseToJsonElement(
+            """{"type":"configuration_update","reasoning":{"effort":"low"}}"""
+        )
+        val offUpdate = responsesJson.parseToJsonElement(
+            """{"type":"configuration_update","reasoning":{"effort":"none"}}"""
+        )
+        assertEquals(lowUpdate, input[1].last())
+        assertEquals(offUpdate, input[3].last())
+        sessions.closeOpenAICodexWebSocketSessions()
+    }
+
+    @Test
     fun `cached websockets are scoped to the authenticated account`() = runTest {
         val sessions = cleanSlate()
         val ws = FakeWebSocketTransport()
@@ -753,7 +840,7 @@ class OpenAICodexWebSocketStreamTest {
                 transport = Transport.WEBSOCKET_CACHED
             )
         ).toList()
-        clock.advanceMillis(56 * 60 * 1000)
+        clock.advanceMillis(46 * 60 * 1000)
         val secondContext = normalizeContext(
             Context(messages = firstContext.messages + UserMessage.ofText("Now finish"))
         )
@@ -874,7 +961,7 @@ class OpenAICodexWebSocketStreamTest {
         )
         assertNull(frameOf(ws.connections[1], 0)["previous_response_id"])
         val retryInput = frameOf(ws.connections[1], 0)["input"] as JsonArray
-        assertEquals(3, retryInput.size)
+        assertEquals(4, retryInput.size)
         assertTrue(http.requests.isEmpty())
         val stats = sessions.getOpenAICodexWebSocketDebugStats("missing")!!
         assertEquals(3, stats.requests)

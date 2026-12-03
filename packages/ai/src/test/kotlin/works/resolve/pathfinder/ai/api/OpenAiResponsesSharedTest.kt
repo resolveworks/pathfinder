@@ -41,6 +41,7 @@ import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.TranscriptContext
 import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.UserMessage
+import works.resolve.pathfinder.ai.testing.FakeClock
 import works.resolve.pathfinder.ai.utils.lenientJson
 import works.resolve.pathfinder.ai.utils.normalizeContext
 import works.resolve.pathfinder.ai.utils.sanitizeSurrogates
@@ -303,6 +304,7 @@ class OpenAiResponsesSharedTest {
         assertEquals("function_call", item["type"]!!.jsonPrimitive.content)
         assertEquals("call_1", item["call_id"]!!.jsonPrimitive.content)
         assertEquals("fc_2", item["id"]!!.jsonPrimitive.content)
+        assertEquals("completed", item["status"]!!.jsonPrimitive.content)
         assertEquals("""{"a":1}""", item["arguments"]!!.jsonPrimitive.content)
     }
 
@@ -628,6 +630,68 @@ class OpenAiResponsesSharedTest {
         assertEquals(27, s.usage.totalTokens)
         // cost = 15*1 + 7*2 + 2*0.25 + 3*0.5 per million
         assertEquals(0.000031, s.usage.cost.total, 1e-9)
+    }
+
+    @Test
+    fun `reasoning removal diagnostics retain provider reasons but exclude routine turn boundaries`() {
+        val clock = FakeClock(1)
+        val removals = """[
+            {"type":"reasoning","id":"rs_prefix","action":"removed","reason":"prefix_mismatch","extra":"ignored"},
+            {"type":"reasoning","id":"rs_old","action":"removed","reason":"turn_boundary"},
+            {"type":"reasoning","id":"rs_future","action":"removed","reason":"future_reason"},
+            {"type":"reasoning","action":"changed"},
+            {"type":"message","action":"removed"},
+            null, false, "bad report"
+        ]"""
+        for (status in listOf("completed", "incomplete")) {
+            val state = OpenAiResponsesShared.ResponsesStreamState(model(), 1, clock = clock)
+            clock.advanceMillis(100)
+            state.onEvent(
+                json.parseToJsonElement(
+                    """{"type":"response.$status","response":{
+                "status":"$status","incomplete_details":{"reason":"max_output_tokens"},
+                "input_transformations":$removals}}"""
+                ).jsonObject
+            )
+            val message = state.partialSnapshot()
+            assertEquals(
+                if (status ==
+                    "completed"
+                ) {
+                    StopReason.STOP
+                } else {
+                    StopReason.LENGTH
+                },
+                message.stopReason
+            )
+            val diagnostic = message.diagnostics.single()
+            assertEquals("openai_input_transformations", diagnostic.type)
+            assertEquals(clock.now().toEpochMilliseconds(), diagnostic.timestamp)
+            assertEquals(
+                json.parseToJsonElement(
+                    """{"transformations":[
+                {"type":"reasoning","id":"rs_prefix","action":"removed","reason":"prefix_mismatch"},
+                {"type":"reasoning","id":"rs_future","action":"removed","reason":"future_reason"}]}
+            """
+                ).jsonObject,
+                diagnostic.details
+            )
+        }
+        for (report in listOf(
+            "null",
+            "{}",
+            "[]",
+            """[{"type":"reasoning","action":"removed","reason":"turn_boundary"}]"""
+        )) {
+            val state = OpenAiResponsesShared.ResponsesStreamState(model(), 1)
+            state.onEvent(
+                json.parseToJsonElement(
+                    """{"type":"response.completed","response":{
+                "status":"completed","input_transformations":$report}}"""
+                ).jsonObject
+            )
+            assertTrue(state.partialSnapshot().diagnostics.isEmpty())
+        }
     }
 
     @Test
@@ -1424,6 +1488,7 @@ class OpenAiResponsesSharedTest {
         )
         val call = messages.first()
         assertEquals("custom_tool_call", call["type"]!!.jsonPrimitive.content)
+        assertEquals("completed", call["status"]!!.jsonPrimitive.content)
         // Custom-tool ctc_* item ids survive replay (only function_call needs fc_*).
         assertEquals("ctc_1", call["id"]!!.jsonPrimitive.content)
         assertEquals("call_1", call["call_id"]!!.jsonPrimitive.content)
