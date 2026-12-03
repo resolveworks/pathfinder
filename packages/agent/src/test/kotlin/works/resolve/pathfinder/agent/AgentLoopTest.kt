@@ -1339,6 +1339,94 @@ class AgentLoopTest {
         }
 
     @Test
+    fun `aborted sequential and parallel batches answer every call in source order`() = runTest {
+        for (mode in ToolExecutionMode.entries) {
+            val paused = CompletableDeferred<Unit>()
+            val releaseStart = CompletableDeferred<Unit>()
+            val prepared = mutableListOf<String>()
+            val tool = FakeTool(
+                executionMode = mode,
+                prepare = { args ->
+                    prepared.add((args["id"] as JsonPrimitive).content)
+                    args
+                },
+                executeImpl = { id, _, _ ->
+                    if (id == "c2") {
+                        paused.complete(Unit)
+                        awaitCancellation()
+                    }
+                    AgentToolResult(listOf(TextContent("ok")), terminate = true)
+                }
+            )
+            val ids = listOf("c1", "c2", "c3")
+            val calls = ids.map { id ->
+                ToolCall(id, tool.definition.name, buildJsonObject { put("id", id) })
+            }
+            val response = toolCallAssistant(*calls.toTypedArray())
+            val events = mutableListOf<AgentEvent>()
+            var rethrown = false
+            val job = launch {
+                try {
+                    runAgentLoop(
+                        listOf(UserMessage.ofText("q")),
+                        toolContext(tool),
+                        AgentLoopConfig(model, streamFn = scriptedStream(response))
+                    ) { event ->
+                        events.add(event)
+                        if (mode == ToolExecutionMode.PARALLEL &&
+                            event is AgentEvent.ToolExecutionStart && event.toolCallId == "c2"
+                        ) {
+                            paused.complete(Unit)
+                            releaseStart.await()
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    rethrown = true
+                }
+            }
+            paused.await()
+            job.cancel()
+            releaseStart.complete(Unit)
+            job.join()
+
+            assertTrue(rethrown)
+            val starts = events.filterIsInstance<AgentEvent.ToolExecutionStart>().map {
+                it.toolCallId
+            }
+            assertEquals(ids, starts)
+            val ends = events.filterIsInstance<AgentEvent.ToolExecutionEnd>().map { it.toolCallId }
+            val agentEnd = events.last() as AgentEvent.AgentEnd
+            val results = agentEnd.messages.filterIsInstance<ToolResultMessage>()
+            assertEquals(ids, results.map { it.toolCallId })
+            val messageEnds = events.filterIsInstance<AgentEvent.MessageEnd>().map { it.message }
+            assertEquals(results, messageEnds.filterIsInstance<ToolResultMessage>())
+            val turns = events.filterIsInstance<AgentEvent.TurnEnd>()
+            assertEquals(results, turns.first().toolResults)
+            assertEquals(StopReason.ABORTED, turns.last().message.stopReason)
+            val texts = results.map { (it.content.single() as TextContent).text }
+            if (mode == ToolExecutionMode.SEQUENTIAL) {
+                assertEquals(ids, ends)
+                assertEquals(listOf("c1", "c2"), prepared)
+                assertEquals(listOf("c1", "c2"), tool.executedCalls.map { it.first })
+                assertEquals(listOf("ok", "Operation aborted", "Operation aborted"), texts)
+                assertFalse(results.first().isError)
+            } else {
+                assertEquals(listOf("c2", "c3", "c1"), ends)
+                assertEquals(listOf("c1"), prepared)
+                assertTrue(tool.executedCalls.isEmpty())
+                assertEquals(List(3) { "Operation aborted" }, texts)
+                assertTrue(results.first().isError)
+                val lastEnd = events.indexOfLast { it is AgentEvent.ToolExecutionEnd }
+                val firstResult = events.indexOfFirst {
+                    it is AgentEvent.MessageStart && it.message is ToolResultMessage
+                }
+                assertTrue(lastEnd < firstResult)
+            }
+            assertTrue(results.drop(1).all { it.isError })
+        }
+    }
+
+    @Test
     fun `stream completing without a terminal event finalizes the materialized partial`() =
         runTest {
             val streamFn = StreamFn { _, _, _ ->

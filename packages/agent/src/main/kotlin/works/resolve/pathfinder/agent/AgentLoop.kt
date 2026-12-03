@@ -66,13 +66,8 @@ val DEFAULT_AGENT_IDENTITY: ClientIdentity = ClientIdentity(
  * tool declarations ride its system messages, never a separate context
  * field, so executor objects are never exposed to provider serialization.
  *
- * Divergence: pi's `prompt()` resolves normally after an abort; coroutine
- * cancellation cannot be swallowed without corrupting structured concurrency,
- * so the loop first terminates exactly like pi — partial assistant output
- * finalized with stopReason ABORTED, started tool calls finalized with error
- * results, the aborted batch's follow-up turn with its abort-finalized
- * assistant message, turn_end/agent_end emitted — and then rethrows the
- * [CancellationException] to the caller.
+ * Cancellation propagates only after the terminal state is committed, including
+ * a result for every call in a committed tool batch.
  */
 suspend fun runAgentLoop(
     prompts: List<Message>,
@@ -223,30 +218,40 @@ private suspend fun runLoop(
             hasMoreToolCalls = false
             if (toolCalls.isNotEmpty()) {
                 val progress = ToolBatchProgress()
+                val truncated = message.stopReason == StopReason.LENGTH
+                val mode = if (truncated) {
+                    ToolExecutionMode.SEQUENTIAL
+                } else {
+                    toolExecutionMode(context, toolCalls, config)
+                }
                 try {
-                    // A "length" stop means the output was cut off by the token
-                    // limit, so every tool call in the message may carry truncated
-                    // arguments — fail them all rather than execute potentially
-                    // broken calls.
-                    val executedToolBatch =
-                        if (message.stopReason == StopReason.LENGTH) {
-                            failToolCallsFromTruncatedMessage(toolCalls, config, emit, progress)
-                        } else {
-                            executeToolCalls(context, toolCalls, config, emit, progress)
-                        }
-                    toolResults.addAll(executedToolBatch.messages)
-                    hasMoreToolCalls = !executedToolBatch.terminate
+                    val batch = when {
+                        truncated -> failToolCallsFromTruncatedMessage(
+                            toolCalls,
+                            config,
+                            emit,
+                            progress
+                        )
+
+                        mode == ToolExecutionMode.SEQUENTIAL ->
+                            executeToolCallsSequential(context, toolCalls, config, emit, progress)
+
+                        else -> executeToolCallsParallel(context, toolCalls, config, emit, progress)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    toolResults.addAll(batch.messages)
+                    hasMoreToolCalls = !batch.terminate
                 } catch (cancellation: CancellationException) {
-                    // pi on abort: every started call finalizes — completed results
-                    // are kept, in-flight and queued ones become "Operation aborted"
-                    // error results — and the turn still ends with turn_end carrying
-                    // whatever settled. pi then runs one more loop iteration whose
-                    // provider request fails immediately on the aborted signal; see
-                    // [emitAbortedFinalTurn].
-                    val recoveredBatch =
-                        withContext(NonCancellable) {
-                            recoverAbortedToolBatch(toolCalls, progress, config, emit)
-                        }
+                    val recoveredBatch = withContext(NonCancellable) {
+                        recoverAbortedToolBatch(
+                            toolCalls,
+                            progress,
+                            config,
+                            emit,
+                            mode,
+                            if (truncated) ::truncatedToolCall else ::abortedToolCall
+                        )
+                    }
                     toolResults.addAll(recoveredBatch.messages)
                     for (result in toolResults) {
                         llmMessages.add(result)
@@ -560,12 +565,19 @@ private suspend fun streamAssistantResponse(
     val message = (finalMessage ?: fold.materialize() ?: config.emptyAssistantMessage()).copy(
         thinkingLevel = config.requestedThinkingLevel()
     )
-    if (!started) {
-        // Setup/auth failures can arrive before any Start event; the message
-        // still needs a message_start before message_end.
-        emit(AgentEvent.MessageStart(message))
+    suspend fun emitFinalMessage() {
+        if (!started) emit(AgentEvent.MessageStart(message))
+        emit(AgentEvent.MessageEnd(message))
     }
-    emit(AgentEvent.MessageEnd(message))
+
+    if (message.stopReason != StopReason.ERROR && message.stopReason != StopReason.ABORTED &&
+        message.content.any { it is ToolCall }
+    ) {
+        // A committed tool call must reach batch finalization even if message delivery suspends.
+        withContext(NonCancellable) { emitFinalMessage() }
+    } else {
+        emitFinalMessage()
+    }
     return message
 }
 
@@ -641,22 +653,19 @@ private class AssistantStreamFold {
     }
 }
 
-/**
- * Progress of one tool batch, shared with the run loop so an aborted batch
- * can be finalized the way pi's abort path does: calls that never started
- * get nothing, completed results are kept, and started-but-unsettled calls
- * become "Operation aborted" error results. Accessed from concurrent
- * parallel entries.
- */
+/** Tracks what was already delivered so cancellation can answer every call without duplicates. */
 private class ToolBatchProgress {
     private val lock = Any()
 
-    private val startedIds = LinkedHashSet<String>()
+    private val startedIds = HashSet<String>()
+    private val preparedIds = HashSet<String>()
     private val outcomes = HashMap<String, FinalizedToolCallOutcome>()
     private val endedIds = HashSet<String>()
     private val resultMessages = HashMap<String, ToolResultMessage>()
 
     fun recordStarted(toolCallId: String) = synchronized(lock) { startedIds.add(toolCallId) }
+
+    fun recordPrepared(toolCallId: String) = synchronized(lock) { preparedIds.add(toolCallId) }
 
     fun recordOutcome(finalized: FinalizedToolCallOutcome) = synchronized(lock) {
         outcomes[finalized.toolCall.id] = finalized
@@ -668,9 +677,9 @@ private class ToolBatchProgress {
         resultMessages[message.toolCallId] = message
     }
 
-    fun startedToolCalls(toolCalls: List<ToolCall>): List<ToolCall> = synchronized(lock) {
-        toolCalls.filter { it.id in startedIds }
-    }
+    fun isStarted(toolCallId: String): Boolean = synchronized(lock) { toolCallId in startedIds }
+
+    fun isPrepared(toolCallId: String): Boolean = synchronized(lock) { toolCallId in preparedIds }
 
     fun outcome(toolCallId: String): FinalizedToolCallOutcome? = synchronized(lock) {
         outcomes[toolCallId]
@@ -683,42 +692,46 @@ private class ToolBatchProgress {
     }
 }
 
-/**
- * Finalizes an aborted tool batch: emits the missing tool_execution_end events
- * ("Operation aborted" for calls that never settled) and the tool-result
- * message pairs in source order, returning the settled results for the
- * terminal turn_end together with the batch's terminate verdict — pi's
- * post-abort batch still ends the run when every settled result terminates.
- */
+/** Complete the batch without running argument preparation or tools in a cancelled run. */
 private suspend fun recoverAbortedToolBatch(
     toolCalls: List<ToolCall>,
     progress: ToolBatchProgress,
     config: AgentLoopConfig,
-    emit: suspend (AgentEvent) -> Unit
+    emit: suspend (AgentEvent) -> Unit,
+    mode: ToolExecutionMode,
+    failure: (ToolCall) -> FinalizedToolCallOutcome
 ): ExecutedToolCallBatch {
-    val messages = mutableListOf<ToolResultMessage>()
-    val finalizedCalls = mutableListOf<FinalizedToolCallOutcome>()
-    for (toolCall in progress.startedToolCalls(toolCalls)) {
-        val outcome = progress.outcome(toolCall.id)
-            ?: FinalizedToolCallOutcome(
-                toolCall = toolCall,
-                result = createErrorToolResult(OPERATION_ABORTED),
-                isError = true
-            )
-        finalizedCalls.add(outcome)
-        if (!progress.isEnded(toolCall.id)) {
-            emitToolExecutionEnd(outcome, emit, progress)
-        }
-        val toolResultMessage = progress.resultMessage(toolCall.id)
+    suspend fun finish(toolCall: ToolCall): FinalizedToolCallOutcome {
+        val outcome = progress.outcome(toolCall.id) ?: failure(toolCall)
+        if (!progress.isEnded(toolCall.id)) emitToolExecutionEnd(outcome, emit, progress)
+        return outcome
+    }
+
+    suspend fun result(outcome: FinalizedToolCallOutcome): ToolResultMessage =
+        progress.resultMessage(outcome.toolCall.id)
             ?: createToolResultMessage(outcome, config.clock).also {
                 emitToolResultMessage(it, emit, progress)
             }
-        messages.add(toolResultMessage)
+
+    val finalizedCalls = mutableListOf<FinalizedToolCallOutcome>()
+    val messages = if (mode == ToolExecutionMode.PARALLEL) {
+        // Preflight's immediate failures end before execution, and all execution ends
+        // precede the source-ordered result messages.
+        for (toolCall in toolCalls) {
+            if (!progress.isStarted(toolCall.id)) emitToolExecutionStart(toolCall, emit, progress)
+            if (!progress.isPrepared(toolCall.id)) finish(toolCall)
+        }
+        for (toolCall in toolCalls) finalizedCalls.add(finish(toolCall))
+        finalizedCalls.map { result(it) }
+    } else {
+        toolCalls.map { toolCall ->
+            if (!progress.isStarted(toolCall.id)) emitToolExecutionStart(toolCall, emit, progress)
+            val outcome = finish(toolCall)
+            finalizedCalls.add(outcome)
+            result(outcome)
+        }
     }
-    return ExecutedToolCallBatch(
-        messages = messages,
-        terminate = shouldTerminateToolBatch(finalizedCalls)
-    )
+    return ExecutedToolCallBatch(messages, shouldTerminateToolBatch(finalizedCalls))
 }
 
 /**
@@ -734,16 +747,9 @@ private suspend fun failToolCallsFromTruncatedMessage(
 ): ExecutedToolCallBatch {
     val messages = mutableListOf<ToolResultMessage>()
     for (toolCall in toolCalls) {
+        currentCoroutineContext().ensureActive()
         emitToolExecutionStart(toolCall, emit, progress)
-        val finalized = FinalizedToolCallOutcome(
-            toolCall = toolCall,
-            result = createErrorToolResult(
-                "Tool call \"${toolCall.name}\" was not executed: the response hit the " +
-                    "output token limit, so its arguments may be truncated. Re-issue the tool " +
-                    "call with complete arguments."
-            ),
-            isError = true
-        )
+        val finalized = truncatedToolCall(toolCall)
         emitToolExecutionEnd(finalized, emit, progress)
         val toolResultMessage = createToolResultMessage(finalized, config.clock)
         emitToolResultMessage(toolResultMessage, emit, progress)
@@ -752,38 +758,39 @@ private suspend fun failToolCallsFromTruncatedMessage(
     return ExecutedToolCallBatch(messages = messages, terminate = false)
 }
 
-/**
- * Sequential when the configured mode is sequential or any call targets a
- * *known* tool whose `executionMode` is sequential (unknown tools never
- * change the mode); otherwise parallel.
- */
-private suspend fun executeToolCalls(
+private fun truncatedToolCall(toolCall: ToolCall) = FinalizedToolCallOutcome(
+    toolCall = toolCall,
+    result = createErrorToolResult(
+        "Tool call \"${toolCall.name}\" was not executed: the response hit the " +
+            "output token limit, so its arguments may be truncated. Re-issue the tool " +
+            "call with complete arguments."
+    ),
+    isError = true
+)
+
+private fun abortedToolCall(toolCall: ToolCall) = FinalizedToolCallOutcome(
+    toolCall = toolCall,
+    result = createErrorToolResult("Operation aborted"),
+    isError = true
+)
+
+private fun toolExecutionMode(
     context: AgentContext,
     toolCalls: List<ToolCall>,
-    config: AgentLoopConfig,
-    emit: suspend (AgentEvent) -> Unit,
-    progress: ToolBatchProgress
-): ExecutedToolCallBatch {
+    config: AgentLoopConfig
+): ToolExecutionMode {
     val hasSequentialToolCall = toolCalls.any { toolCall ->
         context.tools.firstOrNull { it.definition.name == toolCall.name }
             ?.executionMode == ToolExecutionMode.SEQUENTIAL
     }
     return if (config.toolExecution == ToolExecutionMode.SEQUENTIAL || hasSequentialToolCall) {
-        executeToolCallsSequential(context, toolCalls, config, emit, progress)
+        ToolExecutionMode.SEQUENTIAL
     } else {
-        executeToolCallsParallel(context, toolCalls, config, emit, progress)
+        ToolExecutionMode.PARALLEL
     }
 }
 
-/**
- * Each tool call is started, prepared, executed, and finalized (including
- * its tool-result message pair) before the next one starts.
- *
- * Divergence: pi breaks the loop when its abort signal fires after a call;
- * cancellation here is exceptional, so it propagates and the run loop
- * finalizes the batch (remaining calls get nothing, exactly like pi's
- * post-break calls).
- */
+/** Each call emits its result message before the next call starts. */
 private suspend fun executeToolCallsSequential(
     context: AgentContext,
     toolCalls: List<ToolCall>,
@@ -795,6 +802,7 @@ private suspend fun executeToolCallsSequential(
     val messages = mutableListOf<ToolResultMessage>()
 
     for (toolCall in toolCalls) {
+        currentCoroutineContext().ensureActive()
         emitToolExecutionStart(toolCall, emit, progress)
 
         val preparation = prepareToolCall(context, toolCall)
@@ -811,8 +819,6 @@ private suspend fun executeToolCallsSequential(
         emitToolResultMessage(toolResultMessage, emit, progress)
         finalizedCalls.add(finalized)
         messages.add(toolResultMessage)
-
-        ensureActiveBetweenCalls()
     }
 
     return ExecutedToolCallBatch(
@@ -828,12 +834,7 @@ private suspend fun executeToolCallsSequential(
  * completion (completion order); the tool-result message pairs are emitted
  * in source order afterwards.
  *
- * Divergences:
- * - pi's abort-signal preflight break and per-entry abort check are
- *   replaced by coroutine cancellation: entries still running are cancelled
- *   and the run loop finalizes them as "Operation aborted" results.
- * - `emit` is invoked concurrently from the async jobs; the production
- *   [Agent] facade serializes emissions.
+ * The async jobs emit concurrently; [Agent] serializes delivery.
  */
 private suspend fun executeToolCallsParallel(
     context: AgentContext,
@@ -845,6 +846,7 @@ private suspend fun executeToolCallsParallel(
     val finalizedEntries = mutableListOf<suspend () -> FinalizedToolCallOutcome>()
 
     for (toolCall in toolCalls) {
+        currentCoroutineContext().ensureActive()
         emitToolExecutionStart(toolCall, emit, progress)
 
         val preparation = prepareToolCall(context, toolCall)
@@ -853,16 +855,15 @@ private suspend fun executeToolCallsParallel(
                 FinalizedToolCallOutcome(toolCall, preparation.result, preparation.isError)
             emitToolExecutionEnd(finalized, emit, progress)
             finalizedEntries.add { finalized }
-            ensureActiveBetweenCalls()
             continue
         }
         check(preparation is PreparedToolCall)
+        progress.recordPrepared(toolCall.id)
         finalizedEntries.add {
             val finalized = executeAndFinalizePreparedToolCall(preparation, emit)
             emitToolExecutionEnd(finalized, emit, progress)
             finalized
         }
-        ensureActiveBetweenCalls()
     }
 
     val orderedFinalizedCalls = coroutineScope {
@@ -881,11 +882,6 @@ private suspend fun executeToolCallsParallel(
     )
 }
 
-/** Cancellation re-check standing in for pi's abort-signal loop break. */
-private suspend fun ensureActiveBetweenCalls() {
-    currentCoroutineContext().ensureActive()
-}
-
 /** pi's rule: terminate only when the batch is non-empty and every result sets it. */
 private fun shouldTerminateToolBatch(finalizedCalls: List<FinalizedToolCallOutcome>): Boolean =
     finalizedCalls.isNotEmpty() && finalizedCalls.all { it.result.terminate == true }
@@ -899,7 +895,11 @@ private fun shouldTerminateToolBatch(finalizedCalls: List<FinalizedToolCallOutco
  * The validated map is a fresh object, so a tool cannot mutate
  * transcript-owned values.
  */
-private fun prepareToolCall(context: AgentContext, toolCall: ToolCall): ToolCallPreparation {
+private suspend fun prepareToolCall(
+    context: AgentContext,
+    toolCall: ToolCall
+): ToolCallPreparation {
+    currentCoroutineContext().ensureActive()
     val tool = context.tools.firstOrNull { it.definition.name == toolCall.name }
         ?: return ImmediateToolCallOutcome(
             result = createErrorToolResult("Tool ${toolCall.name} not found"),
@@ -918,6 +918,8 @@ private fun prepareToolCall(context: AgentContext, toolCall: ToolCall): ToolCall
             tool = tool,
             arguments = validated
         )
+    } catch (cancellation: CancellationException) {
+        throw cancellation
     } catch (error: Throwable) {
         ImmediateToolCallOutcome(
             result = createErrorToolResult(error.message ?: error.toString()),
@@ -944,6 +946,7 @@ private suspend fun executeAndFinalizePreparedToolCall(
     prepared: PreparedToolCall,
     emit: suspend (AgentEvent) -> Unit
 ): FinalizedToolCallOutcome {
+    currentCoroutineContext().ensureActive()
     val updates = Channel<AgentToolResult>(Channel.UNLIMITED)
     val collector = CoroutineScope(currentCoroutineContext()).launch {
         for (partialResult in updates) {
@@ -1013,14 +1016,12 @@ private fun AgentLoopConfig.requestedThinkingLevel(): ModelThinkingLevel =
 
 private const val ABORT_ERROR_MESSAGE = "Request was aborted"
 
-/** pi's error result for tool calls that never ran because the run aborted. */
-private const val OPERATION_ABORTED = "Operation aborted"
-
+// Delivery and recovery bookkeeping must finish together: the sink can suspend after committing state.
 private suspend fun emitToolExecutionEnd(
     finalized: FinalizedToolCallOutcome,
     emit: suspend (AgentEvent) -> Unit,
     progress: ToolBatchProgress
-) {
+): Unit = withContext(NonCancellable) {
     progress.recordOutcome(finalized)
     emit(
         AgentEvent.ToolExecutionEnd(
@@ -1052,7 +1053,7 @@ private suspend fun emitToolResultMessage(
     toolResultMessage: ToolResultMessage,
     emit: suspend (AgentEvent) -> Unit,
     progress: ToolBatchProgress
-) {
+): Unit = withContext(NonCancellable) {
     emit(AgentEvent.MessageStart(toolResultMessage))
     emit(AgentEvent.MessageEnd(toolResultMessage))
     progress.recordResultMessage(toolResultMessage)
@@ -1062,7 +1063,7 @@ private suspend fun emitToolExecutionStart(
     toolCall: ToolCall,
     emit: suspend (AgentEvent) -> Unit,
     progress: ToolBatchProgress
-) {
+): Unit = withContext(NonCancellable) {
     emit(
         AgentEvent.ToolExecutionStart(
             toolCallId = toolCall.id,
