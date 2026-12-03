@@ -259,7 +259,12 @@ private suspend fun runLoop(
                     }
                     withContext(NonCancellable) {
                         emit(AgentEvent.TurnEnd(message, toolResults.toList()))
-                        if (!recoveredBatch.terminate) {
+                        // The aborted request still goes through normal queue selection.
+                        var nextMessages = config.getSteeringMessages?.invoke().orEmpty()
+                        if (recoveredBatch.terminate && nextMessages.isEmpty()) {
+                            nextMessages = config.getFollowUpMessages?.invoke().orEmpty()
+                        }
+                        if (!recoveredBatch.terminate || nextMessages.isNotEmpty()) {
                             emitAbortedFinalTurn(
                                 completedTurn = PrepareNextTurnContext(
                                     message = message,
@@ -268,6 +273,7 @@ private suspend fun runLoop(
                                     newMessages = newMessages.toList()
                                 ),
                                 config = config,
+                                pendingMessages = nextMessages,
                                 newMessages = newMessages,
                                 emit = emit
                             )
@@ -327,9 +333,8 @@ private fun nextTurnReasoning(current: ThinkingLevel?, level: ModelThinkingLevel
  * ABORTED, errorMessage "Request was aborted" — so the run ends through the
  * loop's normal aborted-message branch and the transcript keeps that message.
  *
- * pi invokes prepareNextTurn first (with the aborted signal) and applies its
- * update — including a model switch, which the provider's pre-allocated
- * output inherits — before emitting turn_start and any prepared messages.
+ * Preparation still applies before this turn starts, including model changes
+ * that the aborted assistant message inherits.
  *
  * Adaptation: pi's loop keeps running synchronously after the abort signal
  * fires, so its hook merely observes the signal; coroutine cancellation
@@ -344,6 +349,7 @@ private fun nextTurnReasoning(current: ThinkingLevel?, level: ModelThinkingLevel
 private suspend fun emitAbortedFinalTurn(
     completedTurn: PrepareNextTurnContext,
     config: AgentLoopConfig,
+    pendingMessages: List<Message>,
     newMessages: MutableList<Message>,
     emit: suspend (AgentEvent) -> Unit
 ) {
@@ -370,9 +376,16 @@ private suspend fun emitAbortedFinalTurn(
         }
     }
 
+    val steeringOrFollowUp = pendingMessages.ifEmpty {
+        turnConfig.getSteeringMessages?.invoke().orEmpty()
+    }
     emit(AgentEvent.TurnStart)
     context = context.copy(messages = llmMessages.toList())
-    for (message in declareToolChanges(context, preparedMessages, turnConfig.clock)) {
+    for (message in declareToolChanges(
+        context,
+        preparedMessages + steeringOrFollowUp,
+        turnConfig.clock
+    )) {
         emit(AgentEvent.MessageStart(message))
         emit(AgentEvent.MessageEnd(message))
         llmMessages.add(message)

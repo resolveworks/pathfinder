@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1246,7 +1247,7 @@ class AgentLoopTest {
     }
 
     @Test
-    fun `abort during tool execution runs one more turn ending with the aborted assistant message`() =
+    fun `aborted tool turn delivers steering queued during preparation before rethrowing cancellation`() =
         runTest {
             val toolStarted = CompletableDeferred<Unit>()
             val tool = FakeTool(
@@ -1255,49 +1256,59 @@ class AgentLoopTest {
                     awaitCancellation()
                 }
             )
+            val prompt = UserMessage.ofText("q")
+            val steering = UserMessage.ofText("steer during preparation")
+            val queued = ArrayDeque<Message>()
+            val prepared = SystemMessage(content = listOf(TextContent("prepare next turn")))
+            val nextModel = model.copy(id = "next-model")
+            val response = toolCallAssistant(ToolCall("c1", "my_tool", JsonObject(emptyMap())))
+            val contexts = mutableListOf<TranscriptContext>()
+            val events = mutableListOf<AgentEvent>()
+            val polls = mutableListOf<AgentEvent>()
             var prepareCalls = 0
-            var streamCalls = 0
-            val streamFn = StreamFn { _, _, _ ->
-                streamCalls++
-                flowOf(
-                    AssistantMessageEvent.Done(
-                        StopReason.TOOL_USE,
-                        toolCallAssistant(ToolCall("c1", "my_tool", JsonObject(emptyMap())))
-                    )
-                )
-            }
             val config = AgentLoopConfig(
                 model,
-                streamFn = streamFn,
-                prepareNextTurn = {
+                streamFn = scriptedStream(response, contexts = contexts),
+                prepareNextTurn = { turn ->
                     prepareCalls++
-                    null
-                }
+                    assertEquals(2, polls.size)
+                    assertEquals(turn.toolResults.single(), turn.newMessages.last())
+                    queued.addLast(steering)
+                    AgentLoopTurnUpdate(messages = listOf(prepared), model = nextModel)
+                },
+                getSteeringMessages = {
+                    polls.add(events.last())
+                    listOfNotNull(queued.removeFirstOrNull())
+                },
+                getFollowUpMessages = { error("an aborted assistant must not poll follow-ups") }
             )
 
-            val events = mutableListOf<AgentEvent>()
-            val mutex = Mutex()
-            var rethrown = false
-            val job = backgroundScope.launch {
+            var rethrown: CancellationException? = null
+            val terminal = CompletableDeferred<Unit>()
+            val releaseTerminal = CompletableDeferred<Unit>()
+            val job = launch {
                 try {
-                    runAgentLoop(
-                        listOf(UserMessage.ofText("q")),
-                        toolContext(tool),
-                        config
-                    ) { event ->
-                        mutex.withLock { events.add(event) }
+                    runAgentLoop(listOf(prompt), toolContext(tool), config) { event ->
+                        events.add(event)
+                        if (event is AgentEvent.AgentEnd) {
+                            terminal.complete(Unit)
+                            releaseTerminal.await()
+                        }
                     }
                 } catch (e: CancellationException) {
-                    rethrown = true
+                    rethrown = e
                 }
             }
             toolStarted.await()
-            job.cancel()
+            job.cancel(CancellationException("stop during tool"))
+            terminal.await()
+            assertNull(rethrown)
+            releaseTerminal.complete(Unit)
             job.join()
 
-            assertTrue(rethrown)
-            // The extra turn fails at the provider boundary without a request.
-            assertEquals(1, streamCalls)
+            assertEquals("stop during tool", rethrown?.message)
+            assertTrue(queued.isEmpty())
+            assertEquals(1, contexts.size)
             assertEquals(1, prepareCalls)
             assertEquals(
                 listOf(
@@ -1307,11 +1318,14 @@ class AgentLoopTest {
                     "ToolExecutionStart", "ToolExecutionEnd",
                     "MessageStart", "MessageEnd", // aborted tool result
                     "TurnEnd", "TurnStart",
+                    "MessageStart", "MessageEnd", // prepared system message
+                    "MessageStart", "MessageEnd", // steering
                     "MessageStart", "MessageEnd", // aborted assistant
                     "TurnEnd", "AgentEnd"
                 ),
                 typeLabels(events)
             )
+            assertEquals(listOf(events[3], events[10], events[10]), polls)
 
             val abortedEnd = events.filterIsInstance<AgentEvent.ToolExecutionEnd>().single()
             assertTrue(abortedEnd.isError)
@@ -1320,21 +1334,23 @@ class AgentLoopTest {
                 (abortedEnd.result.content.single() as TextContent).text
             )
 
-            val aborted = (events[13] as AgentEvent.MessageEnd).message as AssistantMessage
+            val agentEnd = events.last() as AgentEvent.AgentEnd
+            val aborted = agentEnd.messages.last() as AssistantMessage
             assertEquals(StopReason.ABORTED, aborted.stopReason)
             assertEquals("Request was aborted", aborted.errorMessage)
             assertTrue(aborted.content.isEmpty())
-            assertEquals(model.api, aborted.api)
-            assertEquals(model.provider, aborted.provider)
-            assertEquals(model.id, aborted.model)
-
-            val abortedTurnEnd = events[14] as AgentEvent.TurnEnd
-            assertEquals(aborted, abortedTurnEnd.message)
-            assertTrue(abortedTurnEnd.toolResults.isEmpty())
-
-            val agentEnd = events.last() as AgentEvent.AgentEnd
-            assertEquals(aborted, agentEnd.messages.last())
-            assertEquals(4, agentEnd.messages.size)
+            assertEquals(nextModel.api, aborted.api)
+            assertEquals(nextModel.provider, aborted.provider)
+            assertEquals(nextModel.id, aborted.model)
+            assertEquals(AgentEvent.TurnEnd(aborted), events[events.lastIndex - 1])
+            assertEquals(
+                listOf(prepared, steering, aborted),
+                events.filterIsInstance<AgentEvent.MessageStart>().takeLast(3).map { it.message }
+            )
+            assertEquals(
+                agentEnd.messages,
+                events.filterIsInstance<AgentEvent.MessageEnd>().map { it.message }
+            )
             assertNull(agentEnd.willRetry)
         }
 
@@ -1362,16 +1378,31 @@ class AgentLoopTest {
             val calls = ids.map { id ->
                 ToolCall(id, tool.definition.name, buildJsonObject { put("id", id) })
             }
+            val prompt = UserMessage.ofText("q")
+            val steering = UserMessage.ofText("steer once")
+            val remaining = UserMessage.ofText("stay queued")
+            val queued = ArrayDeque<Message>()
             val response = toolCallAssistant(*calls.toTypedArray())
+            val contexts = mutableListOf<TranscriptContext>()
             val events = mutableListOf<AgentEvent>()
+            val polls = mutableListOf<AgentEvent>()
+            val config = AgentLoopConfig(
+                model,
+                streamFn = scriptedStream(response, contexts = contexts),
+                prepareNextTurn = {
+                    assertEquals(listOf(remaining), queued.toList())
+                    null
+                },
+                getSteeringMessages = {
+                    polls.add(events.last())
+                    listOfNotNull(queued.removeFirstOrNull())
+                },
+                getFollowUpMessages = { error("tool continuation precedes follow-ups") }
+            )
             var rethrown = false
             val job = launch {
                 try {
-                    runAgentLoop(
-                        listOf(UserMessage.ofText("q")),
-                        toolContext(tool),
-                        AgentLoopConfig(model, streamFn = scriptedStream(response))
-                    ) { event ->
+                    runAgentLoop(listOf(prompt), toolContext(tool), config) { event ->
                         events.add(event)
                         if (mode == ToolExecutionMode.PARALLEL &&
                             event is AgentEvent.ToolExecutionStart && event.toolCallId == "c2"
@@ -1385,11 +1416,14 @@ class AgentLoopTest {
                 }
             }
             paused.await()
+            queued.addAll(listOf(steering, remaining))
             job.cancel()
             releaseStart.complete(Unit)
             job.join()
 
             assertTrue(rethrown)
+            assertEquals(1, contexts.size)
+            assertEquals(listOf(remaining), queued.toList())
             val starts = events.filterIsInstance<AgentEvent.ToolExecutionStart>().map {
                 it.toolCallId
             }
@@ -1402,7 +1436,35 @@ class AgentLoopTest {
             assertEquals(results, messageEnds.filterIsInstance<ToolResultMessage>())
             val turns = events.filterIsInstance<AgentEvent.TurnEnd>()
             assertEquals(results, turns.first().toolResults)
-            assertEquals(StopReason.ABORTED, turns.last().message.stopReason)
+            val aborted = turns.last().message
+            assertEquals(StopReason.ABORTED, aborted.stopReason)
+            assertEquals(listOf(events[3], turns.first()), polls)
+            assertEquals(
+                listOf(prompt, response) + results + listOf(steering, aborted),
+                agentEnd.messages
+            )
+            assertEquals(agentEnd.messages, messageEnds)
+            val messageEvents = listOf("MessageStart", "MessageEnd")
+            val batchEvents = if (mode == ToolExecutionMode.SEQUENTIAL) {
+                List(3) {
+                    listOf("ToolExecutionStart", "ToolExecutionEnd") + messageEvents
+                }.flatten()
+            } else {
+                listOf(
+                    "ToolExecutionStart",
+                    "ToolExecutionStart",
+                    "ToolExecutionEnd",
+                    "ToolExecutionStart",
+                    "ToolExecutionEnd",
+                    "ToolExecutionEnd"
+                ) + List(3) { messageEvents }.flatten()
+            }
+            assertEquals(
+                listOf("AgentStart", "TurnStart") + messageEvents + messageEvents + batchEvents +
+                    listOf("TurnEnd", "TurnStart") + messageEvents + messageEvents +
+                    listOf("TurnEnd", "AgentEnd"),
+                typeLabels(events)
+            )
             val texts = results.map { (it.content.single() as TextContent).text }
             if (mode == ToolExecutionMode.SEQUENTIAL) {
                 assertEquals(ids, ends)
@@ -1416,14 +1478,59 @@ class AgentLoopTest {
                 assertTrue(tool.executedCalls.isEmpty())
                 assertEquals(List(3) { "Operation aborted" }, texts)
                 assertTrue(results.first().isError)
-                val lastEnd = events.indexOfLast { it is AgentEvent.ToolExecutionEnd }
-                val firstResult = events.indexOfFirst {
-                    it is AgentEvent.MessageStart && it.message is ToolResultMessage
-                }
-                assertTrue(lastEnd < firstResult)
             }
             assertTrue(results.drop(1).all { it.isError })
         }
+    }
+
+    @Test
+    fun `abort after a terminating batch selects a follow-up when steering is empty`() = runTest {
+        val tool = FakeTool(
+            executeImpl = { _, _, _ ->
+                AgentToolResult(listOf(TextContent("ok")), terminate = true)
+            }
+        )
+        val prompt = UserMessage.ofText("q")
+        val followUp = UserMessage.ofText("follow up after terminating batch")
+        val response = toolCallAssistant(ToolCall("c1", "my_tool", JsonObject(emptyMap())))
+        val queuePolls = mutableListOf<String>()
+        val events = mutableListOf<AgentEvent>()
+        val config = AgentLoopConfig(
+            model,
+            streamFn = scriptedStream(response),
+            getSteeringMessages = {
+                queuePolls.add("steering")
+                emptyList()
+            },
+            getFollowUpMessages = {
+                queuePolls.add("follow-up")
+                listOf(followUp)
+            }
+        )
+        var rethrown = false
+        launch {
+            val loopJob = coroutineContext.job
+            try {
+                runAgentLoop(listOf(prompt), toolContext(tool), config) { event ->
+                    events.add(event)
+                    if (event is AgentEvent.MessageEnd && event.message is ToolResultMessage) {
+                        loopJob.cancel()
+                    }
+                }
+            } catch (_: CancellationException) {
+                rethrown = true
+            }
+        }.join()
+
+        assertTrue(rethrown)
+        assertEquals(listOf("steering", "steering", "follow-up"), queuePolls)
+        val (toolTurn, finalTurn) = events.filterIsInstance<AgentEvent.TurnEnd>()
+        assertFalse(toolTurn.toolResults.single().isError)
+        assertEquals(StopReason.ABORTED, finalTurn.message.stopReason)
+        assertEquals(
+            listOf(prompt, response) + toolTurn.toolResults + listOf(followUp, finalTurn.message),
+            (events.last() as AgentEvent.AgentEnd).messages
+        )
     }
 
     @Test
