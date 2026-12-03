@@ -155,6 +155,9 @@ class AgentSession(
     /** Guards the busy flags and controller slots; all critical sections are brief and non-suspending. */
     private val lock = Any()
 
+    /** Non-null once we have closed admission, completed after disconnect and cleanup. Guarded by [lock]. */
+    private var retirement: CompletableDeferred<Unit>? = null
+
     private val _isStreaming = MutableStateFlow(false)
 
     /**
@@ -513,14 +516,15 @@ class AgentSession(
      * @throws IllegalStateException when manual compaction or branch
      *   summarization is running, or a prompt cycle is active and
      *   [streamingBehavior] was not specified.
-     * @throws CancellationException when aborted during the cycle or the
-     *   caller is cancelled; the agent has committed its terminal state
-     *   either way. An abort landing during the pre-prompt compaction
-     *   cancels only that compaction, and then stops the run at
+     * @throws CancellationException when the session is retiring, the
+     *   cycle is aborted, or the caller is cancelled. An active agent run
+     *   commits its terminal state before cancellation propagates. An abort landing
+     *   during pre-prompt compaction cancels that compaction, then stops the run at
      *   `agent_start` (see [runPrePromptCompaction]).
      */
     suspend fun prompt(text: String, streamingBehavior: StreamingBehavior? = null) {
         val needsAuthCheck = synchronized(lock) {
+            ensureAcceptingWork()
             if (isEmittingAgentSettled) {
                 deferredSettledActions.add { prompt(text, streamingBehavior) }
                 return
@@ -538,8 +542,9 @@ class AgentSession(
         val started = if (needsAuthCheck) {
             try {
                 validateModelAndAuth()
-                // Auth can suspend. Recheck and claim together so only one prompt prepares the run.
+                // Auth can suspend across a run starting or disposal. Check admission and claim atomically.
                 synchronized(lock) {
+                    ensureAcceptingWork()
                     if (agentRunActive) {
                         false
                     } else {
@@ -714,6 +719,7 @@ class AgentSession(
         val message = UserMessage.ofText(text, clock.now().toEpochMilliseconds())
         val update: AgentEvent.QueueUpdate
         synchronized(lock) {
+            ensureAcceptingWork()
             steeringMessages.add(text)
             agent.steer(message)
             update = queueUpdateSnapshot()
@@ -726,6 +732,7 @@ class AgentSession(
         val message = UserMessage.ofText(text, clock.now().toEpochMilliseconds())
         val update: AgentEvent.QueueUpdate
         synchronized(lock) {
+            ensureAcceptingWork()
             followUpMessages.add(text)
             agent.followUp(message)
             update = queueUpdateSnapshot()
@@ -870,15 +877,37 @@ class AgentSession(
         waiter.await()
     }
 
+    /** Call under [lock] when admitting work that can use the agent or session resources. */
+    private fun ensureAcceptingWork() {
+        if (retirement != null) throw CancellationException("Session disposed")
+    }
+
     /**
-     * Retires the session. The owner must stop submitting work before disposing it;
-     * settling the active run first lets its terminal events reach the session tree.
+     * Close admission before settling the active run so its terminal events still reach the tree.
+     * Auth preflights need not settle: they cannot claim the run slot once retirement begins.
      */
-    suspend fun dispose() {
-        abort()
-        agent.attachEventSink {}
-        agent.prepareNextTurnWithContext = null
-        cleanupSessionResources(manager.getSessionId())
+    suspend fun dispose() = withContext(NonCancellable) {
+        val completion = CompletableDeferred<Unit>()
+        val previous = synchronized(lock) {
+            retirement.also {
+                if (it == null) {
+                    retirement = completion
+                    deferredSettledActions.clear()
+                }
+            }
+        }
+        if (previous != null) {
+            previous.await()
+            return@withContext
+        }
+        try {
+            abort()
+            agent.attachEventSink {}
+            agent.prepareNextTurnWithContext = null
+            cleanupSessionResources(manager.getSessionId())
+        } finally {
+            completion.complete(Unit)
+        }
     }
 
     /**
@@ -1051,6 +1080,7 @@ class AgentSession(
     ): NavigationResult {
         val parentJob = currentCoroutineContext()[Job]
         val controller: CompletableJob = synchronized(lock) {
+            ensureAcceptingWork()
             if (agentRunActive || promptPreflightCount > 0) {
                 throw IllegalStateException(
                     "Wait for the current response to finish before navigating the session tree."
@@ -1711,7 +1741,7 @@ class AgentSession(
                 )
             }
         } catch (e: CancellationException) {
-            emitCompactionCompletion(reason, committed, willRetry = false, clearInProgress)
+            emitCompactionCompletion(reason, committed, willRetry, clearInProgress)
             throw e
         } catch (e: Exception) {
             return CompactionRunResult.Failure(
@@ -1739,7 +1769,7 @@ class AgentSession(
                 reason = reason,
                 result = result,
                 aborted = result == null,
-                willRetry = willRetry
+                willRetry = result != null && willRetry
             )
         )
     }
@@ -1762,8 +1792,11 @@ class AgentSession(
      */
     suspend fun compact(customInstructions: String? = null): AgentEvent.CompactionResult {
         abort()
-        val controller = Job(currentCoroutineContext()[Job])
-        synchronized(lock) { manualCompactionJob = controller }
+        val parentJob = currentCoroutineContext()[Job]
+        val controller = synchronized(lock) {
+            ensureAcceptingWork()
+            Job(parentJob).also { manualCompactionJob = it }
+        }
         val clearInProgress = {
             synchronized(lock) {
                 if (manualCompactionJob === controller) manualCompactionJob = null

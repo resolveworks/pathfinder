@@ -278,7 +278,7 @@ class AgentSessionAbortTest {
         )
     }
 
-    private enum class CompactionPath { MANUAL, PRE_PROMPT, POST_RUN }
+    private enum class CompactionPath { MANUAL, PRE_PROMPT, POST_RUN_THRESHOLD, POST_RUN_OVERFLOW }
 
     @Test
     fun `cancelling the IO return still publishes committed compaction`() = runTest {
@@ -315,12 +315,26 @@ class AgentSessionAbortTest {
                 model = model,
                 streamFn = StreamFn { _, context, _ ->
                     requests.add(context.messages)
-                    val response = if (path == CompactionPath.POST_RUN && requests.size == 1) {
-                        assistant("trigger compaction", usage = thresholdUsage)
-                    } else {
-                        assistant("continued cleanly")
+                    when {
+                        requests.size == 1 && path == CompactionPath.POST_RUN_OVERFLOW -> {
+                            val overflow = assistant(
+                                "",
+                                stopReason = StopReason.ERROR,
+                                errorMessage = "prompt is too long: 3000 tokens > 2600 maximum"
+                            )
+                            flowOf(AssistantMessageEvent.Error(StopReason.ERROR, overflow))
+                        }
+
+                        requests.size == 1 && path == CompactionPath.POST_RUN_THRESHOLD ->
+                            flowOf(
+                                AssistantMessageEvent.Done(
+                                    StopReason.STOP,
+                                    assistant("trigger compaction", usage = thresholdUsage)
+                                )
+                            )
+
+                        else -> okStream("continued cleanly")
                     }
-                    flowOf(AssistantMessageEvent.Done(StopReason.STOP, response))
                 }
             ).also { it.replaceTranscript(manager.buildSessionContext().messages) }
             val session = AgentSession(
@@ -358,13 +372,35 @@ class AgentSessionAbortTest {
             assertTrue("$path propagates cancellation", run.isCancelled)
             assertTrue(session.isIdle)
             val end = events.filterIsInstance<AgentEvent.CompactionEnd>().single()
+            val reason = when (path) {
+                CompactionPath.MANUAL -> AgentEvent.CompactionReason.MANUAL
+
+                CompactionPath.PRE_PROMPT, CompactionPath.POST_RUN_THRESHOLD ->
+                    AgentEvent.CompactionReason.THRESHOLD
+
+                CompactionPath.POST_RUN_OVERFLOW -> AgentEvent.CompactionReason.OVERFLOW
+            }
+            assertEquals(reason, end.reason)
             assertFalse("$path committed before cancellation", end.aborted)
+            assertEquals(
+                "$path preserves the committed retry flag",
+                reason == AgentEvent.CompactionReason.OVERFLOW,
+                end.willRetry
+            )
             assertTrue(end.result!!.summary.contains("COMMITTED SUMMARY"))
             assertTrue("$path publishes the projection in the commit", projectionPublished)
             val committed = manager.getBranch().filterIsInstance<CompactionEntry>().single()
             val reopened = SessionManager.open(manager.getSessionFile()!!, clock = clock)
             assertEquals(committed, reopened.getEntry(committed.id))
-            assertEquals(if (path == CompactionPath.POST_RUN) 1 else 0, requests.size)
+            val requestsBeforeAbort = when (path) {
+                CompactionPath.MANUAL, CompactionPath.PRE_PROMPT -> 0
+                CompactionPath.POST_RUN_THRESHOLD, CompactionPath.POST_RUN_OVERFLOW -> 1
+            }
+            assertEquals(
+                "$path does not send another request after abort",
+                requestsBeforeAbort,
+                requests.size
+            )
 
             session.prompt("next request")
             val requestTexts = requests.last().mapNotNull(::messageText)

@@ -1,8 +1,18 @@
 package works.resolve.pathfinder.codingagent.core
 
+import kotlin.test.assertFailsWith
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -10,6 +20,9 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -23,10 +36,13 @@ import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.CacheRetention
 import works.resolve.pathfinder.ai.ConstrainedSamplingConfig
 import works.resolve.pathfinder.ai.Model
+import works.resolve.pathfinder.ai.Models
+import works.resolve.pathfinder.ai.ProviderResponse
 import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.StrictJsonSchemaMode
 import works.resolve.pathfinder.ai.Tool
+import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.api.AnthropicMessagesApi
 import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
 import works.resolve.pathfinder.ai.transport.ProviderHttpException
@@ -38,15 +54,128 @@ class AgentSessionDisposeTest {
     @get:Rule
     val temp = TemporaryFolder()
 
+    private val model = Model(
+        id = "claude-test",
+        name = "Claude Test",
+        api = "anthropic-messages",
+        provider = "anthropic",
+        baseUrl = "https://example.invalid",
+        anthropicCompat = AnthropicMessagesCompat(supportsStrictTools = true)
+    )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `auth preflight cannot start a prompt after disposal`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val authEntered = CompletableDeferred<Unit>()
+        val releaseAuth = CompletableDeferred<Unit>()
+        val manager = SessionManager.create(temp.root, ioDispatcher = dispatcher)
+        var requests = 0
+        val session = AgentSession(
+            agent = Agent(
+                model = model,
+                streamFn = StreamFn { _, _, _ ->
+                    requests++
+                    flowOf()
+                }
+            ),
+            manager = manager,
+            settingsManager = SettingsManager.inMemory(),
+            models = Models(emptyList()),
+            hasConfiguredAuth = {
+                authEntered.complete(Unit)
+                releaseAuth.await()
+                true
+            },
+            loopDispatcher = dispatcher
+        )
+        val prompt = launch { session.prompt("Waiting for auth") }
+        authEntered.await()
+        assertTrue(session.isIdle)
+
+        val disposal = launch { session.dispose() }
+        runCurrent()
+        assertTrue("disposal need not wait for auth", disposal.isCompleted)
+
+        releaseAuth.complete(Unit)
+        prompt.join()
+        assertTrue(prompt.isCancelled)
+        assertFailsWith<CancellationException> { session.prompt("After disposal") }
+        assertEquals(0, requests)
+        assertTrue(session.state.value.messages.isEmpty())
+        assertTrue(manager.getBranch().isEmpty())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `disposal persists the aborted turn even if the disposer is cancelled`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val requestEntered = CompletableDeferred<Unit>()
+        val requestAborting = CompletableDeferred<Unit>()
+        val settleRequest = CompletableDeferred<Unit>()
+        val manager = SessionManager.create(temp.root, ioDispatcher = dispatcher)
+        val session = AgentSession(
+            agent = Agent(
+                model = model,
+                streamFn = StreamFn { _, _, _ ->
+                    flow {
+                        try {
+                            requestEntered.complete(Unit)
+                            awaitCancellation()
+                        } finally {
+                            withContext(NonCancellable) {
+                                requestAborting.complete(Unit)
+                                settleRequest.await()
+                            }
+                        }
+                    }
+                }
+            ),
+            manager = manager,
+            settingsManager = SettingsManager.inMemory(),
+            loopDispatcher = dispatcher
+        )
+        val prompt = launch { session.prompt("First") }
+        requestEntered.await()
+        val disposal = launch { session.dispose() }
+        requestAborting.await()
+        disposal.cancel()
+        try {
+            runCurrent()
+            assertFalse("disposal must wait for the active turn", disposal.isCompleted)
+            assertFailsWith<CancellationException> {
+                session.prompt("Too late", StreamingBehavior.STEER)
+            }
+        } finally {
+            settleRequest.complete(Unit)
+        }
+        disposal.join()
+        prompt.join()
+        assertTrue(prompt.isCancelled)
+        assertNull(session.agent.prepareNextTurnWithContext)
+        val reopened = SessionManager.open(
+            requireNotNull(manager.getSessionFile()),
+            ioDispatcher = dispatcher
+        )
+        val messages = reopened.buildSessionContext().messages
+        assertEquals(1, messages.filterIsInstance<UserMessage>().size)
+        assertEquals(StopReason.ABORTED, (messages.last() as AssistantMessage).stopReason)
+    }
+
     @Test
     fun `disposing a session makes its reopened conversation try strict tools again`() = runTest {
         val strictAttempts = mutableListOf<Boolean?>()
         val api = AnthropicMessagesApi(object : HttpStreamingTransport {
-            override suspend fun post(request: TransportRequest): TransportResponse {
+            override suspend fun post(
+                request: TransportRequest,
+                onHeaders: (suspend (ProviderResponse) -> Unit)?
+            ): TransportResponse {
                 val tool = Json.parseToJsonElement(request.body.decodeToString())
                     .jsonObject.getValue("tools").jsonArray.single().jsonObject
                 strictAttempts += tool["strict"]?.jsonPrimitive?.booleanOrNull
-                if (strictAttempts.size == 1) {
+                val status = if (strictAttempts.size == 1) 400 else 200
+                onHeaders?.invoke(ProviderResponse(status, emptyMap()))
+                if (status == 400) {
                     throw ProviderHttpException(
                         status = 400,
                         headers = emptyMap(),
@@ -78,14 +207,6 @@ class AgentSessionDisposeTest {
                 )
             }
         })
-        val model = Model(
-            id = "claude-test",
-            name = "Claude Test",
-            api = "anthropic-messages",
-            provider = "anthropic",
-            baseUrl = "https://example.invalid",
-            anthropicCompat = AnthropicMessagesCompat(supportsStrictTools = true)
-        )
         val tool = object : AgentTool {
             override val definition = Tool(
                 name = "lookup",
