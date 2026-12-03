@@ -1012,12 +1012,11 @@ class AgentSession(
         /** The leaf moved to (or past) the target. */
         NAVIGATED,
 
-        /** A user-message target that is not the leaf: the leaf moved to
-         * its parent and the text is returned for re-editing. */
+        /** A user-message target: the leaf moved to its parent and the
+         * text is returned for re-editing. */
         RE_EDIT,
 
-        /** A target that is already the leaf (any entry type): nothing
-         * recorded. */
+        /** A target that is already the leaf and stays there. */
         NO_OP
     }
 
@@ -1043,10 +1042,9 @@ class AgentSession(
      * A user-message target re-edits instead of moving the leaf onto it:
      * the leaf moves to the target's parent (or root) and the text is
      * returned as [NavigationResult.editorText]
-     * ([NavigationOutcome.RE_EDIT]). A target that is already the leaf is
-     * a recordless no-op ([NavigationOutcome.NO_OP]) whatever its type —
-     * including a user-message leaf left by an interrupted run, which pi
-     * also no-ops. When summarizing, the [BranchSummaryEntry] is
+     * ([NavigationOutcome.RE_EDIT]), including when the prompt is the
+     * current leaf. A non-user target already at the leaf is a no-op.
+     * When summarizing, the [BranchSummaryEntry] is
      * appended at the navigation target position (the abandoned leaf is
      * recorded as its fromId inside the manager), and the rebuilt context
      * projects branch summaries via [buildSessionContext].
@@ -1100,18 +1098,20 @@ class AgentSession(
         val oldLeafId = manager.getLeafId()
         val targetEntry = manager.getEntry(targetId)
             ?: throw IllegalArgumentException("Entry $targetId not found")
-        if (targetId == oldLeafId) {
+        val userMessage = (targetEntry as? MessageEntry)?.message as? UserMessage
+        val newLeafId = if (userMessage != null) targetEntry.parentId else targetId
+        if (targetId == oldLeafId && newLeafId == targetId) {
             return NavigationResult(outcome = NavigationOutcome.NO_OP, cancelled = false)
         }
-        val userMessage = (targetEntry as? MessageEntry)?.message as? UserMessage
+        val editorText = userMessage?.let { contentText(it.content, "") }
 
         val summarizationModels = models
         if (options.summarize && summarizationModels == null) {
             throw IllegalStateException("No model available for summarization")
         }
 
-        // Entries to summarize: from the old leaf to the common ancestor.
-        val collected = collectEntriesForBranchSummary(manager, oldLeafId, targetId)
+        // A selected prompt leaves context too, so summarize against its parent.
+        val collected = collectEntriesForBranchSummary(manager, oldLeafId, newLeafId)
 
         var summary: BranchSummaryResult? = null
         if (options.summarize && collected.entries.isNotEmpty()) {
@@ -1149,14 +1149,6 @@ class AgentSession(
                 is BranchSummaryCallResult.Ok -> summary = outcome.value
             }
         }
-
-        // Summary is attached at the navigation target position, not the
-        // old branch.
-        val newLeafId: String? = if (userMessage != null) targetEntry.parentId else targetId
-        val editorText = userMessage
-            ?.content
-            ?.filterIsInstance<TextContent>()
-            ?.joinToString("") { it.text }
 
         var summaryEntry: BranchSummaryEntry? = null
         if (summary != null) {

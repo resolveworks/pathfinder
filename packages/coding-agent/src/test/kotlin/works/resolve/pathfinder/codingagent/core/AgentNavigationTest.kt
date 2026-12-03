@@ -139,9 +139,8 @@ class AgentNavigationTest {
 
     @Test
     fun `branch summary reserveTokens comes from the branchSummary settings`() = runTest {
-        // The summarized range is [huge A, small B]; the default reserve
-        // (16384 of the 128000 fallback window) fits it, while a reserve
-        // leaving a ~10-token budget keeps only the trailing entry.
+        // The default reserve fits the whole abandoned branch, while a
+        // reserve leaving a ~10-token budget keeps only the trailing entry.
         val wide = model.copy(contextWindow = 128_000)
         val sessions = mutableListOf<String>()
         for (reserveTokens in listOf<Long?>(null, 127_990L)) {
@@ -232,6 +231,8 @@ class AgentNavigationTest {
         assertEquals(oldLeaf, summary.fromId)
         assertTrue(summary.summary.contains("## Goal"))
         assertEquals(summary.id, session.sessionManager.getLeafId())
+        assertTrue("branch B" in api.seenPrompts.single())
+        assertTrue("branch A" !in api.seenPrompts.single())
 
         val context = buildSessionContext(session.sessionManager.getBranch()).messages
         val projected =
@@ -282,9 +283,7 @@ class AgentNavigationTest {
     }
 
     @Test
-    fun `user-message leaf target is a no-op like any other leaf`() = runTest {
-        // A run that never committed an assistant entry leaves its user
-        // message as the leaf; pi no-ops at the leaf whatever the type.
+    fun `user-message leaf target re-edits the interrupted prompt`() = runTest {
         val manager = newManager()
         manager.appendMessage(UserMessage.ofText("hello"))
         val userEntryId = manager.getLeafId()!!
@@ -297,8 +296,59 @@ class AgentNavigationTest {
         val result = session.navigateTree(userEntryId)
 
         assertTrue(!result.cancelled)
-        assertNull(result.editorText)
-        assertEquals(userEntryId, session.sessionManager.getLeafId())
+        assertEquals(AgentSession.NavigationOutcome.RE_EDIT, result.outcome)
+        assertEquals("hello", result.editorText)
+        assertNull(session.sessionManager.getLeafId())
+    }
+
+    @Test
+    fun `summarizing a user target includes the selected prompt even at the root`() = runTest {
+        val api = FauxApi()
+        val models = Models(
+            listOf(
+                Provider(
+                    model.provider,
+                    model.provider,
+                    "https://faux.test",
+                    auth = fixedApiKeyAuth("faux-key"),
+                    models = listOf(model),
+                    apis = mapOf(model.api to api)
+                )
+            )
+        )
+        for (rootTarget in listOf(false, true)) {
+            api.responses.add(summaryResponse("summary"))
+            val manager = newManager()
+            val parentId = if (rootTarget) {
+                null
+            } else {
+                manager.appendMessage(UserMessage.ofText("retained greeting"))
+                manager.appendMessage(assistant("retained reply"))
+            }
+            val target = manager.appendMessage(UserMessage.ofText("selected prompt"))
+            val oldLeafId = manager.appendMessage(assistant("abandoned reply"))
+            val session = AgentSession(
+                agent = restoredAgent(StreamFn { _, _, _ -> flow { } }, manager),
+                manager = manager,
+                models = models,
+                settingsManager = SettingsManager.inMemory()
+            )
+
+            val result = session.navigateTree(
+                target,
+                AgentSession.NavigateTreeOptions(summarize = true)
+            )
+
+            assertEquals(AgentSession.NavigationOutcome.RE_EDIT, result.outcome)
+            assertEquals("selected prompt", result.editorText)
+            assertNotNull(result.summaryEntry)
+            assertEquals(parentId, result.summaryEntry!!.parentId)
+            assertEquals(oldLeafId, result.summaryEntry.fromId)
+            val prompt = api.seenPrompts.last()
+            assertTrue("[User]: selected prompt" in prompt)
+            assertTrue("[Assistant]: abandoned reply" in prompt)
+            assertTrue("retained" !in prompt)
+        }
     }
 
     @Test
