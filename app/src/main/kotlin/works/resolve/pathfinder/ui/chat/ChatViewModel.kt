@@ -46,6 +46,7 @@ import works.resolve.pathfinder.ai.providers.AuthPrompt
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
 import works.resolve.pathfinder.ai.utils.uuidv7
 import works.resolve.pathfinder.codingagent.core.AgentSession
+import works.resolve.pathfinder.codingagent.core.CreateAgentSessionResult
 import works.resolve.pathfinder.codingagent.core.ReadonlySessionManager
 import works.resolve.pathfinder.codingagent.core.SessionError
 import works.resolve.pathfinder.codingagent.core.SessionErrorCode
@@ -252,6 +253,7 @@ class ChatViewModel(
      * especially tree re-edit text, which belongs to the node it came from.
      */
     private val sessionDrafts = mutableMapOf<String, String>()
+    private val reportedSessionWarnings = mutableSetOf<UiString>()
 
     init {
         viewModelScope.launch {
@@ -289,6 +291,10 @@ class ChatViewModel(
 
     fun onDraftChange(text: String) {
         _uiState.update { it.copy(draft = text) }
+    }
+
+    fun dismissSessionWarning(warning: UiString) {
+        _uiState.update { it.copy(sessionWarnings = it.sessionWarnings - warning) }
     }
 
     fun dismissError() {
@@ -573,8 +579,8 @@ class ChatViewModel(
                     idFactory = sessionIdFactory,
                     ioDispatcher = sessionIoDispatcher
                 )
-                val newAgent = tryCreateAgent(manager) ?: return@launch
-                if (!activateSession(manager, newAgent)) return@launch
+                val result = tryCreateAgent(manager) ?: return@launch
+                if (!activateSession(manager, result)) return@launch
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -603,8 +609,8 @@ class ChatViewModel(
                     setError(UiString(R.string.error_session_missing))
                     return@launch
                 }
-                val newAgent = tryCreateAgent(manager) ?: return@launch
-                if (!activateSession(manager, newAgent)) return@launch
+                val result = tryCreateAgent(manager) ?: return@launch
+                if (!activateSession(manager, result)) return@launch
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -655,8 +661,8 @@ class ChatViewModel(
             val manager = resolveSession(appSettings.activeSessionId)
             // Build the agent before committing any state: a factory failure
             // must never leave a Ready UI or persisted active-session id.
-            val newAgent = tryCreateAgent(manager)
-            if (newAgent == null) {
+            val result = tryCreateAgent(manager)
+            if (result == null) {
                 _uiState.update {
                     it.copy(
                         status = ChatStatus.Failed,
@@ -665,7 +671,7 @@ class ChatViewModel(
                 }
                 return
             }
-            if (!activateSession(manager, newAgent)) {
+            if (!activateSession(manager, result)) {
                 // The active-id write failed: a safe settings error is already
                 // surfaced; never report Ready with nothing bound.
                 _uiState.update { it.copy(status = ChatStatus.Failed) }
@@ -755,7 +761,7 @@ class ChatViewModel(
      */
     private suspend fun activateSession(
         manager: SessionManager,
-        agent: AgentSession,
+        result: CreateAgentSessionResult,
         resetNavigation: Boolean = true
     ): Boolean {
         try {
@@ -766,6 +772,7 @@ class ChatViewModel(
             setError(UiString(R.string.error_settings_save), e)
             return false
         }
+        val agent = result.session
         val conversation = agent.sessionManager
         val outgoing = _uiState.value
         outgoing.activeSessionId?.let { id ->
@@ -819,6 +826,7 @@ class ChatViewModel(
                 draft = draft
             )
         }
+        reportSessionWarnings(result)
         return true
     }
 
@@ -826,7 +834,7 @@ class ChatViewModel(
      * Resolves the session and builds an agent for it: validation happens
      * before anything is committed. Returns null on failure (safe error set).
      */
-    private suspend fun prepareAdoption(): Pair<SessionManager, AgentSession>? {
+    private suspend fun prepareAdoption(): Pair<SessionManager, CreateAgentSessionResult>? {
         val manager = try {
             resolveSession(settingsStore.currentSettings().activeSessionId)
         } catch (e: CancellationException) {
@@ -835,18 +843,11 @@ class ChatViewModel(
             setError(UiString(R.string.error_session_create), e)
             return null
         }
-        val newAgent = tryCreateAgent(manager) ?: return null
-        return manager to newAgent
+        val result = tryCreateAgent(manager) ?: return null
+        return manager to result
     }
 
-    /**
-     * Builds a session through the core createAgentSession factory (which
-     * owns model resolution, restoration, and seeding) or null (with a safe
-     * error surfaced) when the factory rejects the configuration. A model
-     * fallback (the session's saved model could not be restored) surfaces
-     * as a safe error while the fallback model runs.
-     */
-    private suspend fun tryCreateAgent(sessionManager: SessionManager): AgentSession? {
+    private suspend fun tryCreateAgent(sessionManager: SessionManager): CreateAgentSessionResult? {
         val result = try {
             agentFactory.create(sessionManager)
         } catch (e: CancellationException) {
@@ -855,29 +856,31 @@ class ChatViewModel(
             setError(UiString(R.string.error_config_invalid), e)
             return null
         }
-        result.modelFallback?.let { fallback ->
-            val failed = "${fallback.failedProvider}/${fallback.failedModelId}"
-            setError(
+        searchProviders.applyTo(result.session)
+        return result
+    }
+
+    private fun reportSessionWarnings(result: CreateAgentSessionResult) {
+        val warnings = buildList {
+            for (diagnostic in result.diagnostics) {
+                add(UiString(R.string.warning_model_scope, listOf(diagnostic.message)))
+            }
+            result.modelFallback?.let { fallback ->
+                val failed = "${fallback.failedProvider}/${fallback.failedModelId}"
                 if (fallback.usedProvider != null) {
-                    UiString(
-                        R.string.error_model_restore_using,
-                        listOf(
-                            failed,
-                            "${fallback.usedProvider}/${fallback.usedModelId}"
+                    add(
+                        UiString(
+                            R.string.error_model_restore_using,
+                            listOf(failed, "${fallback.usedProvider}/${fallback.usedModelId}")
                         )
                     )
-                } else {
-                    UiString(R.string.error_model_restore, listOf(failed))
                 }
-            )
+            }
+        }.filter(reportedSessionWarnings::add)
+        if (warnings.isNotEmpty()) {
+            warnings.forEach { logger.warn(it.toString()) }
+            _uiState.update { it.copy(sessionWarnings = it.sessionWarnings + warnings) }
         }
-        // pi warns these while resolving the scope; startup has no UI sink.
-        for (diagnostic in result.diagnostics) {
-            logger.warn("Model scope pattern {}: {}", diagnostic.pattern, diagnostic.message)
-        }
-        // Synchronize web_search against the active search provider
-        // before anything binds to the session.
-        return result.session.also(searchProviders::applyTo)
     }
 
     /**
@@ -890,10 +893,10 @@ class ChatViewModel(
         val current = agent ?: return
         if (_uiState.value.isStreaming) return
         val manager = activeManager ?: return
-        val newAgent = tryCreateAgent(manager) ?: return
+        val result = tryCreateAgent(manager) ?: return
         // A run or session switch raced the rebuild: leave the binding alone.
         if (agent !== current || _uiState.value.isStreaming) return
-        activateSession(manager, newAgent, resetNavigation = false)
+        activateSession(manager, result, resetNavigation = false)
     }
 
     private fun bindAgent(newAgent: AgentSession) {

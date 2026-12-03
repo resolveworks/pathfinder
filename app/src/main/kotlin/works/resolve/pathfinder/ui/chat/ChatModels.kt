@@ -238,6 +238,7 @@ data class ChatUiState(
     val treeFilter: TreeFilter = TreeFilter.DEFAULT,
     /** The in-flight provider login flow, or null (see [ProviderAuthFlow]). */
     val authFlow: ProviderAuthFlow? = null,
+    val sessionWarnings: List<UiString> = emptyList(),
     /**
      * Transient ViewModel-sourced failure shown as a snackbar. Agent-run
      * errors are never mirrored here: they render as transcript rows (pi's

@@ -1024,6 +1024,44 @@ internal class ChatViewModelTest : ChatHarnessTest() {
     }
 
     @Test
+    fun sessionWarnings_reportAfterAdoption_andDeduplicateAcrossReplacement() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val missing = h.createSession()
+            missing.appendMessage(UserMessage.ofText("Hello from a saved session"))
+            missing.appendModelChange("gone", "removed-model")
+            val signedOut = h.createSession()
+            signedOut.appendMessage(UserMessage.ofText("Hello from another session"))
+            signedOut.appendModelChange("openai", "gpt-4o")
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+            h.settings.setActiveSessionId(missing.getSessionId())
+            h.settingsManager.setEnabledModels(listOf("does-not-match-a-scoped-model"))
+
+            val vm = h.newViewModel()
+            val first = vm.awaitState { it.status == ChatStatus.Ready && it.sessionSummariesLoaded }
+            assertEquals(missing.getSessionId(), first.activeSessionId)
+            assertNull(first.error)
+            assertEquals(
+                listOf(R.string.warning_model_scope, R.string.error_model_restore_using),
+                first.sessionWarnings.map { it.res }
+            )
+            assertEquals("gone/removed-model", first.sessionWarnings.last().args.first())
+            first.sessionWarnings.forEach(vm::dismissSessionWarning)
+
+            vm.switchSession(signedOut.getSessionId())
+            val next = vm.awaitState {
+                it.activeSessionId == signedOut.getSessionId() && it.sessionWarnings.isNotEmpty()
+            }
+            assertEquals("openai/gpt-4o", next.sessionWarnings.single().args.first())
+            vm.dismissSessionWarning(next.sessionWarnings.single())
+
+            vm.switchSession(missing.getSessionId())
+            val resumed = vm.awaitState { it.activeSessionId == missing.getSessionId() }
+            assertTrue(resumed.sessionWarnings.isEmpty())
+            vm.closeForTest()
+        }
+
+    @Test
     fun initActiveSessionWriteFailure_isFailed_neverReady() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()

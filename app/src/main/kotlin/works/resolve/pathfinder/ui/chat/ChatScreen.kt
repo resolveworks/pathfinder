@@ -166,6 +166,7 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
         onNavigateTreeEntry = viewModel::navigateToTreeEntry,
         onTreeFilterChange = viewModel::setTreeFilter,
         onDismissError = viewModel::dismissError,
+        onDismissSessionWarning = viewModel::dismissSessionWarning,
         modifier = modifier
     )
 }
@@ -218,6 +219,7 @@ fun ChatScreen(
     onNavigateTreeEntry: (entryId: String) -> Unit,
     onTreeFilterChange: (TreeFilter) -> Unit,
     onDismissError: () -> Unit,
+    onDismissSessionWarning: (UiString) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
@@ -243,6 +245,15 @@ fun ChatScreen(
         if (errorText != null) {
             snackbarHostState.showSnackbar(errorText)
             onDismissError()
+        }
+    }
+
+    val sessionWarning = uiState.sessionWarnings.firstOrNull()
+    val warningText = sessionWarning?.asText()
+    LaunchedEffect(sessionWarning, uiState.status) {
+        if (sessionWarning != null && warningText != null && uiState.status == ChatStatus.Ready) {
+            snackbarHostState.showSnackbar(warningText)
+            onDismissSessionWarning(sessionWarning)
         }
     }
 
@@ -1005,6 +1016,7 @@ private fun PreviewChatScreen(
             onNavigateTreeEntry = {},
             onTreeFilterChange = {},
             onDismissError = {},
+            onDismissSessionWarning = {},
             modifier = Modifier
         )
     }

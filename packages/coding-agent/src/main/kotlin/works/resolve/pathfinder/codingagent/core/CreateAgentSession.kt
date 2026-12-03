@@ -32,10 +32,7 @@ data class ModelFallback(
 data class CreateAgentSessionResult(
     val session: AgentSession,
     val modelFallback: ModelFallback?,
-    /**
-     * pi's `resolveModelScope` warnings: the runtime stays quiet, so the
-     * app logs them (no UI sink exists at startup).
-     */
+    /** Scope warnings collected while resolving the session’s model. */
     val diagnostics: List<ModelScopeDiagnostic> = emptyList()
 )
 
