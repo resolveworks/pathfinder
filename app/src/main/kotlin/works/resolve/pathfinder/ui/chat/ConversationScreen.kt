@@ -90,7 +90,7 @@ internal fun ChatSurface(
             SelectionBar(
                 selectedModel = uiState.selectedModel,
                 defaultModel = uiState.defaultModel,
-                options = remember(uiState.modelOptions, uiState.enabledModels) {
+                options = remember(uiState.modelOptions, uiState.scopedModelKeys) {
                     uiState.scopedModelOptions
                 },
                 onSelectModel = onSelectModel,

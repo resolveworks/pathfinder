@@ -148,6 +148,7 @@ class ChatViewModel(
         authService,
         loginController::busy,
         ::onCredentialStored,
+        ::onProviderAvailabilityChanged,
         ::setError
     )
 
@@ -1214,6 +1215,9 @@ class ChatViewModel(
     private suspend fun refreshCredentialSurfaces() {
         searchProviders.refresh()
         providerCredentials.refresh()
+    }
+
+    private fun onProviderAvailabilityChanged() {
         modelSettings.projectSettings()
     }
 

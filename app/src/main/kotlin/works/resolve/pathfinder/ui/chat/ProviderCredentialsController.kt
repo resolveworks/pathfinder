@@ -36,6 +36,7 @@ internal class ProviderCredentialsController(
     private val isLoginBusy: () -> Boolean,
     /** Shared post-login success path in the ViewModel (refreshes, then completes first-run configuration). */
     private val onCredentialStored: suspend () -> Unit,
+    private val onAvailabilityChanged: () -> Unit,
     private val onError: (message: UiString, cause: Throwable?) -> Unit
 ) {
     /** Live credential-derived provider and model surfaces. */
@@ -112,11 +113,7 @@ internal class ProviderCredentialsController(
         }
     }
 
-    /**
-     * Forgets the credential for [providerId]. Never tears down sessions or
-     * the agent (credentials are read per request); only the derived status
-     * surfaces are refreshed.
-     */
+    /** Forgets the credential without changing the model recorded in any chat. */
     fun removeCredential(providerId: String) {
         scope.launch {
             try {
@@ -199,6 +196,7 @@ internal class ProviderCredentialsController(
                 modelOptions = modelOptions
             )
         }
+        onAvailabilityChanged()
     }
 
     /**

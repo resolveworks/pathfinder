@@ -662,6 +662,46 @@ internal class ModelConfigurationViewModelTest : ChatHarnessTest() {
             assertTrue(state.enabledModels!!.contains(stale))
             assertEquals(h.settingsManager.getEnabledModels(), state.enabledModels)
             assertTrue(state.enabledModels!!.last() == stale)
+            assertNull(state.error)
+
+            vm.closeForTest()
+        }
+
+    @Test
+    fun rememberedModelSelections_followProviderAvailabilityWithoutWarnings() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val copilot = "github-copilot/gpt-4.1"
+            val zai = "zai/glm-4.7"
+            val preferences = listOf(copilot, "zai/glm-5", zai)
+            h.settingsManager.setEnabledModels(preferences)
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+
+            val vm = h.newViewModel()
+            val ready = vm.awaitState { it.status == ChatStatus.Ready }
+            val agent = h.createdAgents.single()
+            assertTrue(ready.sessionWarnings.isEmpty())
+            // The unavailable Z.AI id must not fuzzy-match a different model.
+            assertEquals(listOf(zai), ready.scopedModelOptions.map { it.key })
+            assertEquals("glm-4.7", ready.selectedModel?.modelId)
+            assertEquals(listOf("glm-4.7"), agent.scopedModels.map { it.model.id })
+            assertEquals(preferences, h.settingsManager.getEnabledModels())
+
+            vm.saveProviderCredential("github-copilot", "copilot-key", emptyMap())
+            val connected = vm.awaitState { it.scopedModelKeys == setOf(copilot, zai) }
+            assertEquals(listOf(copilot, zai), connected.scopedModelOptions.map { it.key })
+            assertEquals(listOf("gpt-4.1", "glm-4.7"), agent.scopedModels.map { it.model.id })
+            assertEquals(preferences, h.settingsManager.getEnabledModels())
+
+            vm.removeProviderCredential("github-copilot")
+            val disconnected = vm.awaitState { it.scopedModelKeys == setOf(zai) }
+            assertEquals(listOf(zai), disconnected.scopedModelOptions.map { it.key })
+            assertEquals(ready.activeSessionId, disconnected.activeSessionId)
+            assertSame(agent, h.createdAgents.single())
+            assertEquals(listOf("glm-4.7"), agent.scopedModels.map { it.model.id })
+            assertEquals(preferences, h.settingsManager.getEnabledModels())
+            assertTrue(disconnected.sessionWarnings.isEmpty())
+            assertNull(disconnected.error)
 
             vm.closeForTest()
         }

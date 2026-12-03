@@ -352,7 +352,8 @@ internal class ChatHarness(
                 // decides what the transcript records, exactly like a
                 // real provider stream.
                 script.map { ev -> ev.restamp(requestedModel) }
-            }
+            },
+            modelScope = nativeFactory.resolvePickerScope()
         ).also { result ->
             createdAgents += result.session
             createdManagers += sessionManager

@@ -24,6 +24,7 @@ import works.resolve.pathfinder.ai.utils.ProviderRetry
 import works.resolve.pathfinder.codingagent.core.AgentSession
 import works.resolve.pathfinder.codingagent.core.CreateAgentSessionResult
 import works.resolve.pathfinder.codingagent.core.PromptConfig
+import works.resolve.pathfinder.codingagent.core.ResolveModelScopeResult
 import works.resolve.pathfinder.codingagent.core.SessionManager
 import works.resolve.pathfinder.codingagent.core.SettingsManager
 import works.resolve.pathfinder.codingagent.core.createAgentSession
@@ -125,10 +126,16 @@ class NativeAgentFactory(
                     sessionId = sessionManager.getSessionId(),
                     timeoutMs = REQUEST_TIMEOUT_MS,
                     maxRetries = MAX_RETRIES
-                )
+                ),
+                modelScope = resolvePickerScope()
             )
         return result
     }
+
+    internal suspend fun resolvePickerScope(): ResolveModelScopeResult? =
+        settingsManager.getEnabledModels()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { resolvePickerModelScope(it, catalog, models.getAvailable()) }
 
     /**
      * Resolves a catalog provider/model pair to the effective request model,

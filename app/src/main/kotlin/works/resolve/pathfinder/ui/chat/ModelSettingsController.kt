@@ -14,7 +14,7 @@ import works.resolve.pathfinder.ai.providers.ProviderCatalog
 import works.resolve.pathfinder.codingagent.core.AgentSession
 import works.resolve.pathfinder.codingagent.core.SessionError
 import works.resolve.pathfinder.codingagent.core.SettingsManager
-import works.resolve.pathfinder.codingagent.core.resolveModelScope
+import works.resolve.pathfinder.runtime.resolvePickerModelScope
 
 /**
  * Model/thinking-settings ownership: the startup default, thinking default,
@@ -35,7 +35,7 @@ internal class ModelSettingsController(
     /** Re-projects tree rows after a session-applied model/thinking change. */
     private val onSessionApplied: () -> Unit,
     private val onError: (message: UiString, cause: Throwable?) -> Unit,
-    /** Non-failing notices (pi's resolveModelScope warnings), shown on the same snackbar surface. */
+    /** Non-failing notices shown on the same snackbar surface. */
     private val onWarning: (message: UiString) -> Unit
 ) {
     /** Persisted model settings projection ([ChatUiState.defaultModel] and friends mirror this). */
@@ -223,45 +223,33 @@ internal class ModelSettingsController(
             return
         }
         surfaceSettingsErrors()
-        // pi's updateSessionModels: resolve the stored patterns against the
-        // currently available models and update the live session's scoped
-        // models; a null/all-enabled or match-free selection clears them.
-        val resolved = if (scope != null && scope.any { it in availableKeys }) {
-            resolveModelScope(scope, availableModels())
-        } else {
-            null
-        }
-        agent()?.setScopedModels(resolved?.scopedModels.orEmpty())
-        // pi's resolveModelScope logs its warnings; this edit is user-triggered.
-        resolved?.diagnostics?.forEach { diagnostic ->
-            onWarning(UiString(R.string.warning_model_scope, listOf(diagnostic.message)))
-        }
-        projectSettings()
+        projectSettings(reportScopeWarnings = true)
     }
 
-    /** Re-projects persisted settings into the controller state after a write. */
-    fun projectSettings() {
+    /** Refreshes the picker and bound session from the same effective scope. */
+    fun projectSettings(reportScopeWarnings: Boolean = false) {
         val settings = settingsManager.getSettings()
         val defaultModel = settings
             .takeIf { !it.defaultProvider.isNullOrBlank() && !it.defaultModel.isNullOrBlank() }
             ?.let { selectedModelProjection(it.defaultProvider!!, it.defaultModel!!) }
-        val enabledModels = settings.enabledModels
-        val scopedModelKeys = enabledModels
+        val resolved = settings.enabledModels
             ?.takeIf { it.isNotEmpty() }
-            ?.let { patterns ->
-                resolveModelScope(patterns, availableModels())
-                    .scopedModels
-                    .mapTo(mutableSetOf()) { "${it.model.provider}/${it.model.id}" }
-            }
-            // Empty resolution is unrestricted at runtime: project no scope.
-            ?.takeIf { it.isNotEmpty() }
+            ?.let { resolvePickerModelScope(it, catalog, availableModels()) }
+        val scopedModels = resolved?.scopedModels.orEmpty()
+        agent()?.setScopedModels(scopedModels)
         _state.update {
             State(
                 defaultModel = defaultModel,
                 defaultThinkingLevel = settings.defaultThinkingLevel,
-                enabledModels = enabledModels,
-                scopedModelKeys = scopedModelKeys
+                enabledModels = settings.enabledModels,
+                scopedModelKeys = scopedModels.takeIf { it.isNotEmpty() }
+                    ?.mapTo(mutableSetOf()) { "${it.model.provider}/${it.model.id}" }
             )
+        }
+        if (reportScopeWarnings) {
+            resolved?.diagnostics?.forEach { diagnostic ->
+                onWarning(UiString(R.string.warning_model_scope, listOf(diagnostic.message)))
+            }
         }
     }
 

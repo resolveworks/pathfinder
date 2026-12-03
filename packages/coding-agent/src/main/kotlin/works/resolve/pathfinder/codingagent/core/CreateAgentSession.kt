@@ -77,18 +77,18 @@ suspend fun createAgentSession(
     appendSystemPrompt: String = "",
     streamOptions: SimpleStreamOptions = SimpleStreamOptions(),
     /** Dispatcher for the session's prompt loop; see [AgentSession]. */
-    loopDispatcher: CoroutineDispatcher = Dispatchers.Default
+    loopDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    /** A host may resolve its effective scope separately from the persisted preferences. */
+    modelScope: ResolveModelScopeResult? = null
 ): CreateAgentSessionResult {
     val existingSession = manager.buildSessionContext()
     val hasExistingSession = existingSession.messages.isNotEmpty()
     val hasThinkingEntry = manager.getBranch().any { it is ThinkingLevelEntry }
 
-    val scopePatterns = settingsManager.getEnabledModels()
-    val scope = if (scopePatterns.isNullOrEmpty()) {
-        ResolveModelScopeResult(emptyList(), emptyList())
-    } else {
-        resolveModelScope(scopePatterns, models.getAvailableSnapshot())
-    }
+    val scope = modelScope ?: settingsManager.getEnabledModels()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { resolveModelScope(it, models.getAvailableSnapshot()) }
+        ?: ResolveModelScopeResult(emptyList(), emptyList())
     val scopedModels = scope.scopedModels
 
     var model: Model? = null
