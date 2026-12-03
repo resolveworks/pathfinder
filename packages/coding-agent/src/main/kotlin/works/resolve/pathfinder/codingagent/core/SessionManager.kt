@@ -28,8 +28,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -61,6 +61,7 @@ import works.resolve.pathfinder.ai.utils.AssistantMessageDiagnostic
 import works.resolve.pathfinder.ai.utils.DiagnosticErrorInfo
 import works.resolve.pathfinder.ai.utils.constrainedSamplingToJson
 import works.resolve.pathfinder.ai.utils.getCurrentSystemMessage
+import works.resolve.pathfinder.ai.utils.jsonParse
 import works.resolve.pathfinder.ai.utils.obj
 import works.resolve.pathfinder.ai.utils.strictBoolean
 import works.resolve.pathfinder.ai.utils.strictDouble
@@ -68,6 +69,7 @@ import works.resolve.pathfinder.ai.utils.strictDoubleOrNull
 import works.resolve.pathfinder.ai.utils.string
 import works.resolve.pathfinder.ai.utils.stringOrNull
 import works.resolve.pathfinder.ai.utils.uuidv7
+import works.resolve.pathfinder.codingagent.core.JsonlCodec.SessionHeaderCandidate
 
 /** pi's assertValidSessionId: alphanumeric start/end, '-._' allowed inside. */
 private val SESSION_ID_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
@@ -637,20 +639,56 @@ internal object JsonlCodec {
         }.toString() + "\n"
     }
 
+    sealed interface SessionHeaderCandidate {
+        data object NotASession : SessionHeaderCandidate
+
+        data class Header(val header: SessionHeader) : SessionHeaderCandidate
+    }
+
+    /** Null keeps scanning; any other result decides the file's identity. */
+    fun parseSessionHeaderCandidate(line: String): SessionHeaderCandidate? {
+        val element = parseSessionEntryLine(line) ?: return null
+        val obj = element as? JsonObject
+        if (obj != null && obj.string("type") == "session") {
+            decodeHeader(obj)?.let { return SessionHeaderCandidate.Header(it) }
+        }
+        return SessionHeaderCandidate.NotASession
+    }
+
+    private fun parseSessionEntryLine(line: String): JsonElement? {
+        if (line.isBlank()) return null
+        val element = try {
+            jsonParse(line)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        // Pi drops falsy JSON values before deciding whether a record is a header.
+        return when (element) {
+            JsonNull -> null
+
+            is JsonPrimitive -> element.takeUnless {
+                if (it.isString) {
+                    it.content.isEmpty()
+                } else {
+                    it.content == "false" || it.strictDoubleOrNull() == 0.0
+                }
+            }
+
+            else -> element
+        }
+    }
+
+    private fun decodeHeader(obj: JsonObject): SessionHeader? {
+        val id = obj.string("id") ?: return null
+        if (obj.strictDouble("version") != SESSION_VERSION.toDouble()) return null
+        return SessionHeader(id, obj.string("timestamp")?.let(::parseIso))
+    }
+
     /** One parsed line; null for blank, malformed, and unusable lines. */
     fun parseLine(line: String): Line? {
-        if (line.isBlank()) return null
-        val obj = try {
-            Json.parseToJsonElement(line)
-        } catch (_: Exception) {
-            return null
-        } as? JsonObject ?: return null
+        val obj = parseSessionEntryLine(line) as? JsonObject ?: return null
         return when (obj.string("type")) {
-            "session" -> {
-                val id = obj.string("id") ?: return null
-                if (obj.strictDouble("version") != SESSION_VERSION.toDouble()) return null
-                Line.Header(SessionHeader(id, obj.string("timestamp")?.let(::parseIso)))
-            }
+            "session" -> decodeHeader(obj)?.let { Line.Header(it) }
 
             "message", "compaction", "model_change", "thinking_level_change",
             "branch_summary", "context_edit" -> try {
@@ -1623,12 +1661,9 @@ class SessionManager private constructor(
         )
 
         /**
-         * pi's loadEntriesFromFile: skip blank/malformed lines; the first
-         * valid line must be the `session` header (otherwise the file is
-         * not a session — including unreadable old "v4" files); the final
-         * unterminated line still parses and a non-empty trailing fragment
-         * signals a torn tail the caller may repair by appending the
-         * missing newline.
+         * The final unterminated line still parses; any non-empty trailing
+         * fragment signals a torn tail the caller may repair by appending a
+         * newline, but only after accepting the session header.
          */
         private suspend fun loadFile(file: File): Pair<LoadedFile?, Boolean> {
             if (!file.exists()) return null to false
@@ -1636,12 +1671,15 @@ class SessionManager private constructor(
             var header: JsonlCodec.SessionHeader? = null
             val entries = ArrayList<SessionEntry>()
             fun acceptLine(line: String): Boolean {
-                val parsed = JsonlCodec.parseLine(line) ?: return true
                 if (header == null) {
-                    if (parsed !is JsonlCodec.Line.Header) return false
-                    header = parsed.header
-                } else if (parsed is JsonlCodec.Line.Entry) {
-                    entries.add(parsed.entry)
+                    when (val candidate = JsonlCodec.parseSessionHeaderCandidate(line)) {
+                        null -> Unit
+                        SessionHeaderCandidate.NotASession -> return false
+                        is SessionHeaderCandidate.Header -> header = candidate.header
+                    }
+                } else {
+                    val parsed = JsonlCodec.parseLine(line)
+                    if (parsed is JsonlCodec.Line.Entry) entries.add(parsed.entry)
                 }
                 return true
             }
@@ -1794,12 +1832,15 @@ class SessionManager private constructor(
             var lastActivity: Long? = null
             val allMessages = ArrayList<String>()
             for (line in lines) {
-                val parsed = JsonlCodec.parseLine(line) ?: continue
                 if (header == null) {
-                    if (parsed !is JsonlCodec.Line.Header) return null
-                    header = parsed.header
+                    when (val candidate = JsonlCodec.parseSessionHeaderCandidate(line)) {
+                        null -> Unit
+                        SessionHeaderCandidate.NotASession -> return null
+                        is SessionHeaderCandidate.Header -> header = candidate.header
+                    }
                     continue
                 }
+                val parsed = JsonlCodec.parseLine(line)
                 if (parsed !is JsonlCodec.Line.Entry) continue
                 val entry = parsed.entry
                 if (entry !is MessageEntry) continue
@@ -1845,13 +1886,9 @@ class SessionManager private constructor(
         private const val MAX_CONCURRENT_SESSION_INFO_LOADS = 10
 
         /**
-         * Bounded scan for the session header: blank and malformed lines
-         * are skipped, and the first parsed line must be the session header
-         * — any other first valid line means the file is not a session.
-         * Reads at most [MAX_SESSION_HEADER_SCAN_BYTES]. Divergence from
-         * pi: it throws past that bound so its caller can fall back to a
-         * full load, but no consumer here needs the distinction, so a
-         * past-bound file, like an unreadable one, reads as null.
+         * Bounded scan for the session header. Pi throws past the bound so
+         * its caller can fall back to a full load; only discovery uses this
+         * scan here, so a past-bound file reads as null.
          */
         private fun readSessionHeader(file: File): JsonlCodec.SessionHeader? = try {
             FileInputStream(file).use { input ->
@@ -1869,7 +1906,11 @@ class SessionManager private constructor(
                             pending.write(buffer[i].toInt())
                             continue
                         }
-                        when (val candidate = parseSessionHeaderCandidate(pendingLine(pending))) {
+                        when (
+                            val candidate = JsonlCodec.parseSessionHeaderCandidate(
+                                pendingLine(pending)
+                            )
+                        ) {
                             is SessionHeaderCandidate.Header -> return candidate.header
                             SessionHeaderCandidate.NotASession -> return null
                             null -> Unit
@@ -1886,45 +1927,13 @@ class SessionManager private constructor(
             null
         }
 
-        private sealed interface SessionHeaderCandidate {
-            data object NotASession : SessionHeaderCandidate
-
-            data class Header(val header: JsonlCodec.SessionHeader) : SessionHeaderCandidate
-        }
-
-        /**
-         * pi's parseSessionHeaderCandidate, tri-state over one physical
-         * line: null keeps scanning (blank or non-JSON), NotASession rejects
-         * the file (a parsed line that is not a session header), Header
-         * accepts. Divergence: pi accepts a session line on type and id
-         * alone even when the rest fails to decode; here the header must
-         * also carry the current version, so discovery agrees with [open].
-         * A missing or unparseable timestamp does not gate discovery.
-         */
-        private fun parseSessionHeaderCandidate(line: String): SessionHeaderCandidate? {
-            if (line.isBlank()) return null
-            val element = try {
-                Json.parseToJsonElement(line)
-            } catch (_: Exception) {
-                return null
-            }
-            val obj = element as? JsonObject
-                ?: return SessionHeaderCandidate.NotASession
-            if (obj.string("type") != "session" || obj.string("id") == null) {
-                return SessionHeaderCandidate.NotASession
-            }
-            return (JsonlCodec.parseLine(line) as? JsonlCodec.Line.Header)
-                ?.let { SessionHeaderCandidate.Header(it.header) }
-                ?: SessionHeaderCandidate.NotASession
-        }
-
         // Lines split on the byte level so multibyte sequences never break
         // across chunks; decode replaces dangling tails like pi's StringDecoder.
         private fun pendingLine(pending: ByteArrayOutputStream): String =
             String(pending.toByteArray(), StandardCharsets.UTF_8)
 
         private fun pendingLineHeader(pending: ByteArrayOutputStream): JsonlCodec.SessionHeader? = (
-            parseSessionHeaderCandidate(pendingLine(pending))
+            JsonlCodec.parseSessionHeaderCandidate(pendingLine(pending))
                 as? SessionHeaderCandidate.Header
             )?.header
 

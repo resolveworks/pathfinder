@@ -21,7 +21,7 @@ private val STRICT_JSON: Json = Json
  * unquoted primitives are validated against the JSON number grammar. */
 private val JSON_NUMBER = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
 
-private fun jsonParse(text: String): JsonElement {
+fun jsonParse(text: String): JsonElement {
     val parsed = STRICT_JSON.parseToJsonElement(text)
     parsed.checkStrictLiterals()
     return parsed

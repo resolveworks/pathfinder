@@ -23,6 +23,8 @@ import works.resolve.pathfinder.ai.testing.FakeClock
 class SessionManagerTest {
 
     private val clock = FakeClock()
+    private val abcHeader = """{"type":"session","version":3,"id":"abc",""" +
+        """"timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}"""
     private var sessionCounter = 0
     private var entryCounter = 0
 
@@ -165,6 +167,19 @@ class SessionManagerTest {
         val reopened = SessionManager.open(file, clock, ioDispatcher = testDispatcher())
         assertEquals(2, reopened.getEntries().size)
         assertTrue(file.readText().endsWith("\n"))
+    }
+
+    @Test
+    fun `open adds a newline after an unterminated malformed final fragment`() = runTest {
+        val file = File(createTempDirectory(), "malformed-tail.jsonl")
+        val content = "$abcHeader\n{\"type\":\"message\""
+        file.writeText(content)
+
+        val opened = SessionManager.open(file, clock, ioDispatcher = testDispatcher())
+
+        assertEquals("abc", opened.getSessionId())
+        assertTrue(opened.getEntries().isEmpty())
+        assertEquals("$content\n", file.readText())
     }
 
     @Test
@@ -354,22 +369,63 @@ class SessionManagerTest {
     }
 
     @Test
-    fun `a file whose first valid line is not the header is rejected`() = runTest {
+    fun `a parsed non-header before a current header rejects the file without repair`() = runTest {
         val dir = createTempDirectory()
-        val entryLine = JsonlCodec.encodeEntryLine(
-            MessageEntry("m", null, 1L, user("x"))
-        ).trimEnd()
-        val headerLine = JsonlCodec.encodeHeaderLine(
-            JsonlCodec.SessionHeader("sess-x", 0L)
-        ).trimEnd()
-        val bad = File(dir, "entry-first.jsonl")
-            .apply { writeText(entryLine + "\n" + headerLine + "\n") }
+        val file = File(dir, "entry-first.jsonl")
+        val header = JsonlCodec.encodeHeaderLine(JsonlCodec.SessionHeader("abc", 0L)).trimEnd()
+        val nonHeaders = listOf(
+            """{"type":"message","id":"1"}""",
+            """{"type":"session","version":3,"id":1}""",
+            "[]",
+            "true",
+            "\"false\""
+        )
+        for (first in nonHeaders) {
+            file.writeText("$first\n$header")
+            assertRejectedSession(file, "abc")
+        }
+    }
 
-        assertFailsWith<SessionError> {
-            SessionManager.open(bad, clock, ioDispatcher = testDispatcher())
-        }.let { assertEquals(SessionErrorCode.INVALID_ENTRY, it.code) }
-        // Listing skips the invalid file rather than exposing it.
-        assertTrue(SessionManager.list(dir, ioDispatcher = testDispatcher()).isEmpty())
+    @Test
+    fun `open list and discovery skip leading blanks malformed lines and falsy JSON`() = runTest {
+        val dir = createTempDirectory()
+        val file = File(dir, "header.jsonl")
+        val prefixes = listOf(
+            "\n  \n",
+            "not json\n{broken json\n1e\n",
+            "null\nfalse\n-0\n\"\"\n"
+        )
+        for (prefix in prefixes) {
+            val content = "$prefix$abcHeader"
+            file.writeText(content)
+
+            val info = SessionManager.list(dir, ioDispatcher = testDispatcher()).single()
+            assertEquals("abc", info.id, prefix)
+            assertEquals(1_735_689_600_000L, info.modified, prefix)
+            assertEquals(file, SessionManager.findMostRecentSession(dir, testDispatcher()), prefix)
+
+            val opened = SessionManager.open(file, clock, ioDispatcher = testDispatcher())
+            assertEquals("abc", opened.getSessionId(), prefix)
+            assertEquals("$content\n", file.readText())
+            assertEquals(file, SessionManager.findSessionById(dir, "abc", testDispatcher()), prefix)
+        }
+    }
+
+    @Test
+    fun `only discovery rejects a header beyond the scan limit`() = runTest {
+        val dir = createTempDirectory()
+        val file = File(dir, "large-prefix.jsonl")
+        val prefix = "x".repeat(1024 * 1024 + 1)
+        val header = JsonlCodec.encodeHeaderLine(JsonlCodec.SessionHeader("large-prefix", 0L))
+        file.writeText("$prefix\n$header")
+
+        assertNull(SessionManager.findMostRecentSession(dir, testDispatcher()))
+        assertNull(SessionManager.findSessionById(dir, "large-prefix", testDispatcher()))
+        assertEquals("large-prefix", SessionManager.list(dir, testDispatcher()).single().id)
+        assertEquals(
+            "large-prefix",
+            SessionManager.open(file, clock, ioDispatcher = testDispatcher()).getSessionId()
+        )
     }
 
     @Test
@@ -492,28 +548,33 @@ class SessionManagerTest {
     }
 
     @Test
-    fun `open rejects old or missing session versions`() = runTest {
-        val dir = createTempDirectory()
-        val oldHeaders = listOf(
-            """{"type":"session","version":1,"id":"s","timestamp":"2026-09-05T19:03:40.000Z"}""",
-            """{"type":"session","version":2,"id":"s","timestamp":"2026-09-05T19:03:40.000Z"}""",
-            """{"type":"session","id":"s","timestamp":"2026-09-05T19:03:40.000Z"}"""
+    fun `a later current header cannot replace the first unsupported header`() = runTest {
+        val file = File(createTempDirectory(), "versions.jsonl")
+        val current = JsonlCodec.encodeHeaderLine(JsonlCodec.SessionHeader("s", 0L)).trimEnd()
+        val unsupported = listOf(
+            """{"type":"session","version":1,"id":"s"}""",
+            """{"type":"session","version":2,"id":"s"}""",
+            """{"type":"session","version":4,"id":"s"}""",
+            """{"type":"session","version":"3","id":"s"}""",
+            """{"type":"session","id":"s"}"""
         )
-        for (header in oldHeaders) {
-            val file = File(dir, "v.jsonl").apply { writeText(header + "\n") }
-            assertFailsWith<SessionError> {
-                SessionManager.open(file, clock, ioDispatcher = testDispatcher())
-            }.let { assertEquals(SessionErrorCode.INVALID_ENTRY, it.code) }
-            assertTrue(file.delete())
+        for (header in unsupported) {
+            file.writeText("$header\n$current")
+            assertRejectedSession(file, "s")
         }
+    }
 
-        val current = File(dir, "current.jsonl").apply {
-            writeText(JsonlCodec.encodeHeaderLine(JsonlCodec.SessionHeader("s", 0L)))
+    private suspend fun assertRejectedSession(file: File, id: String) {
+        val content = file.readText()
+        val dir = file.parentFile!!
+        val error = assertFailsWith<SessionError>(content) {
+            SessionManager.open(file, clock, ioDispatcher = testDispatcher())
         }
-        assertEquals(
-            "s",
-            SessionManager.open(current, clock, ioDispatcher = testDispatcher()).getSessionId()
-        )
+        assertEquals(SessionErrorCode.INVALID_ENTRY, error.code, content)
+        assertTrue(SessionManager.list(dir, testDispatcher()).isEmpty(), content)
+        assertNull(SessionManager.findMostRecentSession(dir, testDispatcher()), content)
+        assertNull(SessionManager.findSessionById(dir, id, testDispatcher()), content)
+        assertEquals(content, file.readText())
     }
 
     @Test
