@@ -17,14 +17,15 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import works.resolve.pathfinder.ai.utils.lenientJson
 
 /**
  * [PageFetcher] that renders each page in a throwaway hidden WebView and
- * extracts its main readable content as markdown by injecting the defuddle
- * full bundle into the page context. "Anonymous" means only that fetching runs
- * in the app-owned `web_fetch` WebView profile — kept separate from the
- * default profile a user-facing WebView would share — not network anonymity.
+ * uses Defuddle for HTML and reads rendered text documents as-is. "Anonymous"
+ * means only that fetching runs in the app-owned `web_fetch` WebView profile —
+ * kept separate from the default profile a user-facing WebView would share —
+ * not network anonymity.
  * Fetches run concurrently, and a fetched page's URL and content are never
  * logged.
  *
@@ -100,13 +101,49 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
                     }
                 }
 
+                webView.setDownloadListener { downloadUrl, _, _, mimeType, _ ->
+                    if (loaded.isCompleted) return@setDownloadListener
+                    // The listener has no frame ID. Before the first page commits,
+                    // only the initial navigation (including redirects) can download.
+                    val committedUrl = webView.copyBackForwardList().currentItem?.url
+                    if (committedUrl.isNullOrEmpty() || committedUrl == "about:blank") {
+                        val type = mimeType?.takeIf { it.isNotBlank() } ?: "unknown type"
+                        loaded.completeExceptionally(
+                            WebFetchException(
+                                "Unsupported content at $downloadUrl: download ($type)"
+                            )
+                        )
+                    }
+                }
+
                 webView.loadUrl(url)
                 loaded.await()
                 // Let late-running page scripts render before reading the DOM.
                 delay(PAGE_SETTLE_DELAY_MS)
 
-                val encoded = webView.evaluateSuspending(defuddleBundle + "\n" + EXTRACTION_WRAPPER)
-                parseExtraction(url, webView.url ?: url, encoded, httpStatus)
+                val contentType = decodeString(webView.evaluateSuspending("document.contentType"))
+                    ?: throw WebFetchException("Could not determine content type at $url")
+                val kind = classifyContentType(contentType)
+                val script = when (kind) {
+                    DocumentKind.HTML -> defuddleBundle + "\n" + EXTRACTION_WRAPPER
+
+                    DocumentKind.TEXT -> TEXT_EXTRACTION
+
+                    DocumentKind.UNSUPPORTED -> throw WebFetchException(
+                        "Unsupported content type at $url: $contentType"
+                    )
+                }
+                // The page can navigate between evaluations. Don't run the script
+                // if the renderer is now showing a different kind of document.
+                val encoded = webView.evaluateSuspending(
+                    "if (document.contentType === ${JsonPrimitive(contentType)}) {\n$script\n}"
+                )
+                val finalUrl = webView.url ?: url
+                if (kind == DocumentKind.HTML) {
+                    parseExtraction(url, finalUrl, encoded, httpStatus)
+                } else {
+                    parseTextExtraction(url, finalUrl, encoded, httpStatus)
+                }
             } finally {
                 withContext(NonCancellable) {
                     runCatching { webView.stopLoading() }
@@ -120,7 +157,48 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
             evaluateJavascript(script) { value -> continuation.resume(value) }
         }
 
+    internal enum class DocumentKind { HTML, TEXT, UNSUPPORTED }
+
     companion object {
+
+        internal fun classifyContentType(contentType: String): DocumentKind {
+            val mime = contentType.toMediaTypeOrNull() ?: return DocumentKind.UNSUPPORTED
+            val type = mime.type
+            val subtype = mime.subtype
+            return when {
+                type == "text" && subtype == "html" -> DocumentKind.HTML
+
+                type == "application" && subtype == "xhtml+xml" -> DocumentKind.HTML
+
+                subtype.endsWith("+xml") || subtype == "xml" || subtype == "xsl" ||
+                    subtype == "xml-external-parsed-entity" -> DocumentKind.UNSUPPORTED
+
+                type == "text" || (type == "application" && subtype == "json") ||
+                    subtype.endsWith("+json") -> DocumentKind.TEXT
+
+                else -> DocumentKind.UNSUPPORTED
+            }
+        }
+
+        internal fun parseTextExtraction(
+            requestedUrl: String,
+            finalUrl: String,
+            encoded: String?,
+            httpStatus: Int
+        ): PageContent {
+            val text = decodeString(encoded)
+                ?: throw WebFetchException("No rendered text found at $requestedUrl")
+            return PageContent(
+                url = finalUrl,
+                title = null,
+                markdown = text,
+                httpStatus = httpStatus
+            )
+        }
+
+        private fun decodeString(encoded: String?): String? =
+            (encoded?.let { lenientJson.parseToJsonElement(it) } as? JsonPrimitive)
+                ?.takeIf { it.isString }?.content
 
         /**
          * Strictly decodes the single JSON-encoded result of the extraction
@@ -161,6 +239,13 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
         private const val LOAD_TIMEOUT_MS = 30_000L
         private const val PAGE_SETTLE_DELAY_MS = 500L
         private const val DEFUDDLE_ASSET_PATH = "defuddle/index.js"
+
+        // Blink's text and JSON viewers put the payload in a leading <pre>.
+        // Don't read the rest of the DOM (such as the JSON viewer's controls).
+        private const val TEXT_EXTRACTION =
+            "(function(){const pre=document.body?.firstElementChild;" +
+                "return pre instanceof HTMLPreElement && pre.childElementCount===0" +
+                " ? pre.textContent : null})()"
 
         /**
          * Runs defuddle's synchronous parse against the live page DOM and
