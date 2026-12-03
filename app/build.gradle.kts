@@ -3,8 +3,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-// defuddle browser bundle, injected into the web_fetch WebView via
-// evaluateJavascript. The artifact must come from the npm registry release
+// The Defuddle browser bundle must come from the npm registry release
 // (never a local checkout). To update: download the new tarball from
 // https://registry.npmjs.org/defuddle/-/defuddle-<version>.tgz, then bump
 // defuddleVersion and defuddleSha256 together (sha256sum of the tarball).

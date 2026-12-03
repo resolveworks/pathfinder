@@ -6,12 +6,22 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.JavaScriptExecutionException
+import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import androidx.webkit.WebViewFeature.JS_INJECTION_IN_FRAME_AND_WORLD
+import androidx.webkit.WebViewOutcomeReceiver
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -29,14 +39,10 @@ import works.resolve.pathfinder.ai.utils.lenientJson
  * Fetches run concurrently, and a fetched page's URL and content are never
  * logged.
  *
- * Defuddle's synchronous `parse()` runs in the page's main world alongside
- * untrusted page JavaScript; that is acceptable here because the page is
- * destroyed immediately after extraction and its output is treated as
- * untrusted data. Async extractors (network-backed) are not used: they would
- * be CORS-blocked in-page anyway. The bundle itself is CSP-exempt because
- * `evaluateJavascript` executes directly in the renderer rather than as
- * page-loaded script. No `url` option is passed — `document.URL` is
- * authoritative in-page.
+ * The app's reader runs in an isolated world that can read the DOM even when
+ * CSP sandboxing disables the page's own scripts. The extracted content is
+ * still untrusted. Defuddle uses synchronous `parse()` without network-backed
+ * extractors.
  */
 class WebViewPageFetcher(private val context: Context) : PageFetcher {
 
@@ -63,7 +69,8 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
                 webView.settings.javaScriptEnabled = true
                 webView.settings.domStorageEnabled = true
 
-                val loaded = CompletableDeferred<String>()
+                val extractionFrame = webView.installExtractionBridge()
+                val loaded = CompletableDeferred<Unit>()
                 // WebView surfaces only error statuses, and per resource: a
                 // main-frame load that never hit onReceivedHttpError is a
                 // success, and 200 is the only status a rendered document
@@ -71,7 +78,7 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
                 var httpStatus = 200
                 webView.webViewClient = object : WebViewClient() {
                     override fun onPageFinished(view: WebView, url: String) {
-                        loaded.complete(url)
+                        loaded.complete(Unit)
                     }
 
                     override fun onReceivedError(
@@ -121,7 +128,9 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
                 // Let late-running page scripts render before reading the DOM.
                 delay(PAGE_SETTLE_DELAY_MS)
 
-                val contentType = decodeString(webView.evaluateSuspending("document.contentType"))
+                val frame = extractionFrame.filterNotNull().first()
+                val encodedType = frame.evaluateSuspending(url, "document.contentType")
+                val contentType = decodeString(encodedType)
                     ?: throw WebFetchException("Could not determine content type at $url")
                 val kind = classifyContentType(contentType)
                 val script = when (kind) {
@@ -135,7 +144,8 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
                 }
                 // The page can navigate between evaluations. Don't run the script
                 // if the renderer is now showing a different kind of document.
-                val encoded = webView.evaluateSuspending(
+                val encoded = frame.evaluateSuspending(
+                    url,
                     "if (document.contentType === ${JsonPrimitive(contentType)}) {\n$script\n}"
                 )
                 val finalUrl = webView.url ?: url
@@ -152,10 +162,47 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
             }
         }
 
-    private suspend fun WebView.evaluateSuspending(script: String): String? =
-        suspendCancellableCoroutine { continuation ->
-            evaluateJavascript(script) { value -> continuation.resume(value) }
+    private fun WebView.installExtractionBridge(): StateFlow<JavaScriptReplyProxy?> {
+        if (!WebViewFeature.isFeatureSupported(JS_INJECTION_IN_FRAME_AND_WORLD)) {
+            throw WebFetchException("Android WebView does not support isolated extraction")
         }
+        val extractionFrame = MutableStateFlow<JavaScriptReplyProxy?>(null)
+        val world = WebViewCompat.getExecutionWorld(this, EXTRACTION_WORLD)
+        val listener = WebViewCompat.WebMessageListener { _, _, _, isMainFrame, proxy ->
+            if (isMainFrame) extractionFrame.value = proxy
+        }
+        // Sandboxed documents have an opaque origin, so a host rule would miss
+        // them. The bridge is only visible in the app's world.
+        WebViewCompat.addWebMessageListener(this, EXTRACTION_BRIDGE, ANY_ORIGIN, world, listener)
+        WebViewCompat.addJavaScriptOnEvent(
+            this,
+            """
+            if (window === window.top && document.URL !== "about:blank") {
+                $EXTRACTION_BRIDGE.postMessage("");
+            }
+            """.trimIndent(),
+            WebViewCompat.INJECTION_EVENT_DOCUMENT_START,
+            ANY_ORIGIN,
+            world
+        )
+        return extractionFrame
+    }
+
+    private suspend fun JavaScriptReplyProxy.evaluateSuspending(
+        url: String,
+        script: String
+    ): String = suspendCancellableCoroutine { continuation ->
+        val receiver = object : WebViewOutcomeReceiver<String, JavaScriptExecutionException> {
+            override fun onResult(result: String) = continuation.resume(result)
+
+            override fun onError(error: JavaScriptExecutionException) {
+                continuation.resumeWithException(
+                    WebFetchException("Could not read the loaded document at $url", error)
+                )
+            }
+        }
+        executeJavaScript(script, receiver)
+    }
 
     internal enum class DocumentKind { HTML, TEXT, UNSUPPORTED }
 
@@ -237,6 +284,9 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
         }
 
         private const val PROFILE_NAME = "web_fetch"
+        private const val EXTRACTION_WORLD = "pathfinder_extraction"
+        private const val EXTRACTION_BRIDGE = "pathfinderReader"
+        private val ANY_ORIGIN = setOf("*")
         private const val LOAD_TIMEOUT_MS = 30_000L
         private const val PAGE_SETTLE_DELAY_MS = 500L
         private const val DEFUDDLE_ASSET_PATH = "defuddle/index.js"
@@ -248,15 +298,9 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
                 "return pre instanceof HTMLPreElement && pre.childElementCount===0" +
                 " ? pre.textContent : null})()"
 
-        /**
-         * Runs defuddle's synchronous parse against the live page DOM and
-         * returns the result object; `evaluateJavascript` hands the callback
-         * its JSON encoding exactly once. The wrapper's only job is the
-         * try/catch: `evaluateJavascript` has no JS-exception channel, so an
-         * uncaught throw would surface as `null`, indistinguishable from an
-         * empty page.
-         */
-        const val EXTRACTION_WRAPPER =
+        // Chromium JSON-encodes the return value. Catch Defuddle's exceptions
+        // here; a script that throws can otherwise return the same null as no result.
+        private const val EXTRACTION_WRAPPER =
             ";(function(){try{const r=new Defuddle(document,{markdown:true}).parse();" +
                 "return{title:r.title,markdown:r.content}}" +
                 "catch(e){return{error:String(e&&e.message||e)}}})()"

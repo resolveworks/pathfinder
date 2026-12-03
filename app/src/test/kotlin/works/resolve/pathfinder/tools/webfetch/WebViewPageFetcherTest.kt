@@ -22,6 +22,7 @@ class WebViewPageFetcherTest {
         assertKind(
             DocumentKind.TEXT,
             "text/plain",
+            "text/plain; charset=utf-8",
             "text/markdown",
             "text/csv",
             "text/css",
