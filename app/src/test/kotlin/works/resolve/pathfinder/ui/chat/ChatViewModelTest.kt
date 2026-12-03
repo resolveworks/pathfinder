@@ -1024,7 +1024,7 @@ internal class ChatViewModelTest : ChatHarnessTest() {
     }
 
     @Test
-    fun sessionWarnings_reportAfterAdoption_andDeduplicateAcrossReplacement() =
+    fun sessionWarnings_replacePendingNotices_butDeduplicateAcrossAdoptions() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             val missing = h.createSession()
@@ -1033,6 +1033,9 @@ internal class ChatViewModelTest : ChatHarnessTest() {
             val signedOut = h.createSession()
             signedOut.appendMessage(UserMessage.ofText("Hello from another session"))
             signedOut.appendModelChange("openai", "gpt-4o")
+            val sameFallback = h.createSession()
+            sameFallback.appendMessage(UserMessage.ofText("Hello from a third session"))
+            sameFallback.appendModelChange("gone", "removed-model")
             h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
             h.settings.setActiveSessionId(missing.getSessionId())
             h.settingsManager.setEnabledModels(listOf("does-not-match-a-scoped-model"))
@@ -1046,18 +1049,52 @@ internal class ChatViewModelTest : ChatHarnessTest() {
                 first.sessionWarnings.map { it.res }
             )
             assertEquals("gone/removed-model", first.sessionWarnings.last().args.first())
-            first.sessionWarnings.forEach(vm::dismissSessionWarning)
 
+            // Switch before the snackbar finishes: neither queued notice follows the session.
             vm.switchSession(signedOut.getSessionId())
-            val next = vm.awaitState {
-                it.activeSessionId == signedOut.getSessionId() && it.sessionWarnings.isNotEmpty()
-            }
+            val next = vm.awaitState { it.activeSessionId == signedOut.getSessionId() }
+            val warningResources = next.sessionWarnings.map { it.res }
+            assertEquals(listOf(R.string.error_model_restore_using), warningResources)
             assertEquals("openai/gpt-4o", next.sessionWarnings.single().args.first())
-            vm.dismissSessionWarning(next.sessionWarnings.single())
 
-            vm.switchSession(missing.getSessionId())
-            val resumed = vm.awaitState { it.activeSessionId == missing.getSessionId() }
-            assertTrue(resumed.sessionWarnings.isEmpty())
+            // The first adoption already reported both diagnostics, even without dismissal.
+            vm.switchSession(sameFallback.getSessionId())
+            val repeated = vm.awaitState { it.activeSessionId == sameFallback.getSessionId() }
+            assertTrue(repeated.sessionWarnings.isEmpty())
+            vm.closeForTest()
+        }
+
+    @Test
+    fun sessionWarnings_failedAdoptionKeepsCurrentNotices_andDoesNotMarkNewOnes() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val current = h.createSession()
+            current.appendMessage(UserMessage.ofText("Current conversation"))
+            current.appendModelChange("gone", "first-model")
+            val target = h.createSession()
+            target.appendMessage(UserMessage.ofText("Target conversation"))
+            target.appendModelChange("gone", "second-model")
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+            h.settings.setActiveSessionId(current.getSessionId())
+
+            val vm = h.newViewModel()
+            val first = vm.awaitState { it.status == ChatStatus.Ready && it.sessionSummariesLoaded }
+            val currentWarning = first.sessionWarnings.single()
+            assertEquals("gone/first-model", currentWarning.args.first())
+
+            h.failingDataStore.failWrites = true
+            vm.switchSession(target.getSessionId())
+            val failed = vm.awaitState { it.error?.res == R.string.error_settings_save }
+            assertEquals(current.getSessionId(), failed.activeSessionId)
+            assertEquals(listOf(currentWarning), failed.sessionWarnings)
+
+            h.failingDataStore.failWrites = false
+            vm.switchSession(target.getSessionId())
+            val adopted = vm.awaitState { it.activeSessionId == target.getSessionId() }
+            val warnedModels = adopted.sessionWarnings.map { it.args.first() }
+            assertEquals(listOf("gone/second-model"), warnedModels)
+            vm.dismissSessionWarning(adopted.sessionWarnings.single())
+            vm.awaitState { it.sessionWarnings.isEmpty() }
             vm.closeForTest()
         }
 

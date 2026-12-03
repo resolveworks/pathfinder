@@ -803,9 +803,11 @@ class ChatViewModel(
         activeManager = manager
         streamingFold = null
         _streamingState.value = StreamingUiState()
+        val warnings = takeUnreportedSessionWarnings(result)
         _uiState.update {
             it.copy(
                 activeSessionId = manager.getSessionId(),
+                sessionWarnings = warnings,
                 startKey = if (resetNavigation) ChatNavKey else it.startKey,
                 navigationEpoch = if (resetNavigation) {
                     it.navigationEpoch + 1
@@ -826,7 +828,6 @@ class ChatViewModel(
                 draft = draft
             )
         }
-        reportSessionWarnings(result)
         return true
     }
 
@@ -860,8 +861,10 @@ class ChatViewModel(
         return result
     }
 
-    private fun reportSessionWarnings(result: CreateAgentSessionResult) {
-        val warnings = buildList {
+    // Adoption marks diagnostics reported, even if a snackbar never finishes.
+    // Only the pending display list is replaced when another runtime is adopted.
+    private fun takeUnreportedSessionWarnings(result: CreateAgentSessionResult): List<UiString> =
+        buildList {
             for (diagnostic in result.diagnostics) {
                 add(UiString(R.string.warning_model_scope, listOf(diagnostic.message)))
             }
@@ -876,12 +879,7 @@ class ChatViewModel(
                     )
                 }
             }
-        }.filter(reportedSessionWarnings::add)
-        if (warnings.isNotEmpty()) {
-            warnings.forEach { logger.warn(it.toString()) }
-            _uiState.update { it.copy(sessionWarnings = it.sessionWarnings + warnings) }
-        }
-    }
+        }.filter(reportedSessionWarnings::add).onEach { logger.warn(it.toString()) }
 
     /**
      * Rebuilds the bound session's agent for a prompt change, pi's restart
