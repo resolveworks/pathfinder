@@ -19,9 +19,11 @@ import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.UserMessage
+import works.resolve.pathfinder.ai.utils.MAX_SAFE_INTEGER
 import works.resolve.pathfinder.ai.utils.calculateContextTokens
 import works.resolve.pathfinder.codingagent.core.MessageEntry
 import works.resolve.pathfinder.codingagent.core.SessionEntry
+import works.resolve.pathfinder.codingagent.core.buildSessionProjection
 import works.resolve.pathfinder.codingagent.core.createBranchSummaryMessage
 import works.resolve.pathfinder.codingagent.core.createCompactionSummaryMessage
 
@@ -77,6 +79,51 @@ class CompactionTest {
         assertTrue(shouldCompact(95000, 100000, settings))
         assertFalse(shouldCompact(89000, 100000, settings))
         assertFalse(shouldCompact(95000, 100000, settings.copy(enabled = false)))
+    }
+
+    @Test
+    fun `wide reserve budget preserves the strict compaction threshold`() {
+        val settings = DEFAULT_COMPACTION_SETTINGS.copy(reserveTokens = Int.MAX_VALUE.toLong())
+        assertFalse(shouldCompact(0, Int.MAX_VALUE, settings))
+        assertTrue(shouldCompact(0, Int.MAX_VALUE, settings.copy(reserveTokens = 2_147_483_648L)))
+        assertTrue(shouldCompact(1, 100_000, settings.copy(reserveTokens = MAX_SAFE_INTEGER)))
+    }
+
+    @Test
+    fun `wide recent budget can retain the entire branch`() {
+        val first = createMessageEntry(createUserMessage("Earlier request"))
+        val latest = createMessageEntry(createUserMessage("Latest request"), first.id)
+        val entries = listOf(first, latest)
+
+        val result =
+            prepareCompaction(entries, DEFAULT_COMPACTION_SETTINGS.copy(keepRecentTokens = 1))
+        assertEquals(latest.id, (result as CompactionResult.Ok).value?.firstKeptEntryId)
+        assertEquals(
+            CompactionResult.Ok(null),
+            prepareCompaction(
+                entries,
+                DEFAULT_COMPACTION_SETTINGS.copy(keepRecentTokens = MAX_SAFE_INTEGER)
+            )
+        )
+    }
+
+    @Test
+    fun `both cut walks can reach a budget wider than Int`() {
+        // Reuse the same text: 16 messages of 2^27 estimated tokens reach 2^31.
+        val chunk = TextContent("x".repeat(65_536))
+        val message = UserMessage(content = List(8_192) { chunk })
+        val entries = buildList<MessageEntry> {
+            repeat(17) { add(createMessageEntry(message, lastOrNull()?.id)) }
+        }
+        val projectedEntries = buildSessionProjection(entries).entries
+        val budget = 2_147_483_648L
+        val expected = CutPointResult(1, -1, false)
+
+        assertEquals(expected, findCutPoint(entries, 0, entries.size, budget))
+        assertEquals(
+            expected,
+            findProjectedCutPoint(projectedEntries, 0, projectedEntries.size, budget)
+        )
     }
 
     @Test
@@ -238,7 +285,7 @@ class CompactionTest {
         // summary/4 count keeps the walk (1 + 100 + 1) under budget, so the
         // cut stays at the first cut point instead of landing on the summary
         // entry as the wrapped estimate would.
-        val result = findCutPoint(entries, 0, entries.size, wrappedTokens)
+        val result = findCutPoint(entries, 0, entries.size, wrappedTokens.toLong())
 
         assertEquals(0, result.firstKeptEntryIndex)
     }

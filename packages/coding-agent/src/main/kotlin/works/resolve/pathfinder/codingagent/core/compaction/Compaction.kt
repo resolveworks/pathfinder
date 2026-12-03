@@ -52,9 +52,8 @@ import works.resolve.pathfinder.codingagent.core.utils.combineUsage
 
 data class CompactionSettings(
     val enabled: Boolean,
-    /** Headroom held out of the context window for the summary request. */
-    val reserveTokens: Int,
-    val keepRecentTokens: Int
+    val reserveTokens: Long,
+    val keepRecentTokens: Long
 )
 
 val DEFAULT_COMPACTION_SETTINGS = CompactionSettings(
@@ -249,7 +248,7 @@ fun estimateProjectedContextTokens(
 
 fun shouldCompact(contextTokens: Int, contextWindow: Int, settings: CompactionSettings): Boolean {
     if (!settings.enabled) return false
-    return contextTokens > contextWindow - settings.reserveTokens
+    return settings.reserveTokens > contextWindow.toLong() - contextTokens
 }
 
 /**
@@ -321,14 +320,14 @@ fun findCutPoint(
     entries: List<SessionEntry>,
     startIndex: Int,
     endIndex: Int,
-    keepRecentTokens: Int
+    keepRecentTokens: Long
 ): CutPointResult {
     val cutPoints = findValidCutPoints(entries, startIndex, endIndex)
 
     if (cutPoints.isEmpty()) {
         return CutPointResult(startIndex, -1, false)
     }
-    var accumulatedTokens = 0
+    var accumulatedTokens = 0L
     var cutIndex = cutPoints[0]
 
     for (i in endIndex - 1 downTo startIndex) {
@@ -377,7 +376,7 @@ fun findProjectedCutPoint(
     entries: List<ProjectedSessionEntry>,
     startIndex: Int,
     endIndex: Int,
-    keepRecentTokens: Int
+    keepRecentTokens: Long
 ): CutPointResult {
     val cutPoints = mutableListOf<Int>()
     for (i in startIndex until endIndex) {
@@ -390,12 +389,12 @@ fun findProjectedCutPoint(
         return CutPointResult(startIndex, -1, false)
     }
 
-    var accumulatedTokens = 0
+    var accumulatedTokens = 0L
     var exceededBudget = false
     var cutIndex = cutPoints[0]
     for (i in endIndex - 1 downTo startIndex) {
-        val messageTokens = entries[i].messages.sumOf { estimateTokens(it) }
-        if (messageTokens == 0) continue
+        val messageTokens = entries[i].messages.sumOf { estimateTokens(it).toLong() }
+        if (messageTokens == 0L) continue
         accumulatedTokens += messageTokens
         if (accumulatedTokens >= keepRecentTokens) {
             exceededBudget = true
@@ -680,7 +679,7 @@ suspend fun generateSummary(
     currentMessages: List<Message>,
     models: Models,
     model: Model,
-    @Suppress("UNUSED_PARAMETER") reserveTokens: Int?,
+    @Suppress("UNUSED_PARAMETER") reserveTokens: Long?,
     customInstructions: String? = null,
     previousSummary: String? = null,
     thinkingLevel: ModelThinkingLevel? = null,
@@ -709,7 +708,7 @@ suspend fun generateSummaryWithUsage(
     currentMessages: List<Message>,
     models: Models,
     model: Model,
-    @Suppress("UNUSED_PARAMETER") reserveTokens: Int?,
+    @Suppress("UNUSED_PARAMETER") reserveTokens: Long?,
     customInstructions: String? = null,
     previousSummary: String? = null,
     thinkingLevel: ModelThinkingLevel? = null,

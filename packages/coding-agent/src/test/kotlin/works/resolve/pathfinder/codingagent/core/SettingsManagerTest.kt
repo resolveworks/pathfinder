@@ -18,6 +18,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import works.resolve.pathfinder.agent.QueueMode
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.ModelThinkingLevel
+import works.resolve.pathfinder.ai.utils.MAX_SAFE_INTEGER
 import works.resolve.pathfinder.codingagent.core.compaction.CompactionSettings as ResolvedCompactionSettings
 
 /**
@@ -225,10 +226,15 @@ class SettingsManagerTest {
         val manager = SettingsManager.fromStorage(storage)
 
         assertTrue(manager.drainErrors().isEmpty())
-        assertEquals(20000L, manager.getCompactionKeepRecentTokens())
+        assertEquals(20000L, manager.getCompactionSettings().keepRecentTokens)
+        assertEquals(
+            20000L,
+            manager.getCompactionSettings(model.copy(id = "other")).keepRecentTokens
+        )
+        assertEquals(16384L, manager.getCompactionReserveTokens(model))
 
         val error = assertFailsWith<IllegalStateException> {
-            manager.getCompactionKeepRecentTokens(model)
+            manager.getCompactionSettings(model)
         }
         assertEquals(
             "Invalid compaction.modelOverrides[\"anthropic/claude-sonnet\"].keepRecentTokens " +
@@ -263,20 +269,28 @@ class SettingsManagerTest {
     }
 
     @Test
-    fun longWideCompactionTokensAreAccepted() = runTest {
-        val storage = InMemorySettingsStorage()
-        writeStorage(
-            storage,
-            """{"compaction":{"reserveTokens":3000000000,"keepRecentTokens":20000}}"""
+    fun resolvedCompactionTokensAcceptTheFullSafeIntegerRange() = runTest {
+        val storage = InMemorySettingsStorage(
+            """
+            {
+              "compaction": {
+                "reserveTokens": 2147483648,
+                "keepRecentTokens": 9007199254740991,
+                "modelOverrides": {"anthropic/claude-sonnet": {"keepRecentTokens": 2147483649}}
+              }
+            }
+            """.trimIndent()
         )
         val manager = SettingsManager.fromStorage(storage)
 
-        assertEquals(3000000000L, manager.getCompactionReserveTokens())
-        assertEquals(20000L, manager.getCompactionKeepRecentTokens())
-
-        // Documented divergence: the resolved budgets are Int (the compaction
-        // arithmetic is), so a value beyond Int range throws when resolved.
-        assertFailsWith<IllegalStateException> { manager.getCompactionSettings() }
+        assertEquals(
+            ResolvedCompactionSettings(true, 2_147_483_648L, MAX_SAFE_INTEGER),
+            manager.getCompactionSettings()
+        )
+        assertEquals(
+            ResolvedCompactionSettings(true, 2_147_483_648L, 2_147_483_649L),
+            manager.getCompactionSettings(model)
+        )
     }
 
     @Test

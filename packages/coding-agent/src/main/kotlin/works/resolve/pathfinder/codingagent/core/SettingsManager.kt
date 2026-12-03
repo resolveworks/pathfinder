@@ -410,11 +410,11 @@ class SettingsManager private constructor(
 
     fun getCompactionReserveTokens(model: Model? = null): Long =
         getCompactionTokenSetting("reserveTokens", model)
-            ?: DEFAULT_COMPACTION_SETTINGS.reserveTokens.toLong()
+            ?: DEFAULT_COMPACTION_SETTINGS.reserveTokens
 
     fun getCompactionKeepRecentTokens(model: Model? = null): Long =
         getCompactionTokenSetting("keepRecentTokens", model)
-            ?: DEFAULT_COMPACTION_SETTINGS.keepRecentTokens.toLong()
+            ?: DEFAULT_COMPACTION_SETTINGS.keepRecentTokens
 
     private fun getCompactionTokenSetting(field: String, model: Model?): Long? {
         val compaction = settings.compaction?.values
@@ -433,28 +433,9 @@ class SettingsManager private constructor(
     fun getCompactionSettings(model: Model? = null): ResolvedCompactionSettings =
         ResolvedCompactionSettings(
             enabled = getCompactionEnabled(),
-            reserveTokens = resolvedCompactionBudget(
-                "reserveTokens",
-                getCompactionReserveTokens(model)
-            ),
-            keepRecentTokens = resolvedCompactionBudget(
-                "keepRecentTokens",
-                getCompactionKeepRecentTokens(model)
-            )
+            reserveTokens = getCompactionReserveTokens(model),
+            keepRecentTokens = getCompactionKeepRecentTokens(model)
         )
-
-    /**
-     * Divergence: resolved budgets are Int because the compaction arithmetic
-     * consuming them is; a pi-valid value beyond Int range throws here rather
-     * than truncate ([getCompactionReserveTokens]/[getCompactionKeepRecentTokens]
-     * return the full value).
-     */
-    private fun resolvedCompactionBudget(field: String, value: Long): Int {
-        check(value <= Int.MAX_VALUE) {
-            "compaction.$field setting $value exceeds the Int range of the resolved compaction budget."
-        }
-        return value.toInt()
-    }
 
     fun getBranchSummarySettings(): ResolvedBranchSummarySettings = ResolvedBranchSummarySettings(
         reserveTokens = settings.branchSummary?.reserveTokens ?: 16384L,
