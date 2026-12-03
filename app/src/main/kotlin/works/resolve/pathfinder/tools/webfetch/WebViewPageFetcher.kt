@@ -191,8 +191,9 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
             return PageContent(
                 url = finalUrl,
                 title = null,
-                markdown = text,
-                httpStatus = httpStatus
+                content = text,
+                httpStatus = httpStatus,
+                isPlainText = true
             )
         }
 
@@ -230,7 +231,7 @@ class WebViewPageFetcher(private val context: Context) : PageFetcher {
             return PageContent(
                 url = finalUrl,
                 title = title,
-                markdown = markdown.content,
+                content = markdown.content,
                 httpStatus = httpStatus
             )
         }

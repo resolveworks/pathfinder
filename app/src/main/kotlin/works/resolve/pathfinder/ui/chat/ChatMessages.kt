@@ -65,6 +65,7 @@ import com.mikepenz.markdown.model.rememberStreamingMarkdownState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -78,6 +79,7 @@ import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.utils.int
+import works.resolve.pathfinder.ai.utils.strictBoolean
 import works.resolve.pathfinder.ai.utils.truthyString
 import works.resolve.pathfinder.tools.webfetch.WebFetchTool
 import works.resolve.pathfinder.tools.websearch.WebSearchTool
@@ -536,14 +538,18 @@ internal enum class ToolResultFormat {
     MARKDOWN
 }
 
-/** The two Pathfinder-owned web tools render their result as Markdown;
- * everything else is [ToolResultFormat.MONO] — the port of pi's generic raw
- * terminal-output fallback. */
 internal object ToolResultRenderers {
-    private val MARKDOWN_TOOLS = setOf(WebSearchTool.NAME, WebFetchTool.NAME)
+    fun formatFor(toolName: String, details: JsonElement?): ToolResultFormat = when (toolName) {
+        WebSearchTool.NAME -> ToolResultFormat.MARKDOWN
 
-    fun formatFor(toolName: String): ToolResultFormat =
-        if (toolName in MARKDOWN_TOOLS) ToolResultFormat.MARKDOWN else ToolResultFormat.MONO
+        WebFetchTool.NAME -> {
+            val plainText =
+                (details as? JsonObject).strictBoolean(WebFetchTool.PLAIN_TEXT_DETAIL) == true
+            if (plainText) ToolResultFormat.MONO else ToolResultFormat.MARKDOWN
+        }
+
+        else -> ToolResultFormat.MONO
+    }
 }
 
 /**
@@ -683,7 +689,7 @@ private fun ToolCallItem(
                     }
                     output?.let {
                         ToolOutputBody(
-                            format = ToolResultRenderers.formatFor(call.name),
+                            format = ToolResultRenderers.formatFor(call.name, result.details),
                             output = it,
                             expanded = expanded,
                             isError = isError
@@ -704,9 +710,8 @@ private fun ToolCallItem(
 /**
  * The committed output under the call: collapsed, pi's fallback preview —
  * the first [TOOL_OUTPUT_PREVIEW_LINES] source lines — expanded, the whole
- * output in place. Both states render in the output's own format (Markdown
- * for the two web tools, monospace raw otherwise), so expanding only
- * reveals more of the same rendering, never a different one; the
+ * output in place. Both states render in the output's own format, so
+ * expanding only reveals more of the same rendering; the
  * remaining-lines notice is its own muted line (pi tones its notice down
  * separately from the output). Parsing is synchronous and content-keyed
  * like the committed blocks': the renderer's MarkdownState renders a blank

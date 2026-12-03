@@ -56,11 +56,17 @@ class WebViewPageFetcherTest {
     }
 
     @Test
-    fun `text extraction retains whitespace and punctuation without a title`() {
+    fun `text extraction marks plain text and preserves its body without a title`() {
         val encoded = "\"\\n  { \\\"title\\\": \\\"caf\\u00e9 <tag>&\\\" }\\t\\n\\n\""
         val page = WebViewPageFetcher.parseTextExtraction(REQUESTED_URL, FINAL_URL, encoded, 404)
         assertEquals(
-            PageContent(FINAL_URL, null, "\n  { \"title\": \"café <tag>&\" }\t\n\n", 404),
+            PageContent(
+                FINAL_URL,
+                null,
+                "\n  { \"title\": \"café <tag>&\" }\t\n\n",
+                404,
+                isPlainText = true
+            ),
             page
         )
     }
@@ -68,7 +74,7 @@ class WebViewPageFetcherTest {
     @Test
     fun `a rendered empty string is distinct from a missing text representation`() {
         val page = WebViewPageFetcher.parseTextExtraction(REQUESTED_URL, FINAL_URL, "\"\"", 200)
-        assertEquals("", page.markdown)
+        assertEquals("", page.content)
         for (encoded in listOf(null, "null", "{}", "42", "true")) {
             assertFailsWith<WebFetchException>("expected rejection of $encoded") {
                 WebViewPageFetcher.parseTextExtraction(REQUESTED_URL, FINAL_URL, encoded, 200)

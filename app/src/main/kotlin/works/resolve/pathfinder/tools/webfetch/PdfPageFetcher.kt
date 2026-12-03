@@ -39,14 +39,14 @@ class PdfPageFetcher(private val context: Context, private val client: OkHttpCli
             val finalUrl = it.request.url.toString()
             val file = withContext(Dispatchers.IO) { spoolToTempFile(it, url) }
             try {
-                val markdown = withTimeoutOrNull(EXTRACT_TIMEOUT_MS) {
+                val content = withTimeoutOrNull(EXTRACT_TIMEOUT_MS) {
                     extractText(finalUrl, file)
                 } ?: throw WebFetchException("Timed out extracting PDF from $url")
                 // The engine exposes no document title, so there is none to report.
                 return PageContent(
                     url = finalUrl,
                     title = null,
-                    markdown = markdown,
+                    content = content,
                     httpStatus = it.code
                 )
             } finally {

@@ -2,7 +2,7 @@ Pathfinder is a simple research agent: a chat app in which a language model sear
 
 Bring your own accounts and API keys. Pathfinder supports a wide range of inference providers, like DeepSeek, Qwen, Kimi, Mistral, and Z.AI, OpenRouter, Groq, Together, and Hugging Face; Anthropic, OpenAI, and GitHub Copilot subscriptions also work. Models can be switched mid-conversation.
 
-The agent's tools are web_search (Brave Search, Tavily, Serper, or Exa with your API key, or SearXNG with your instance URL) and web_fetch (renders the page and returns its readable content as markdown).
+The agent's tools are web_search (Brave Search, Tavily, Serper, or Exa with your API key, or SearXNG with your instance URL) and web_fetch (reads webpages, PDFs, and text documents).
 
 Conversations are stored on-device as plain JSONL. Any turn can branch into a new line of conversation; sessions can be searched and exported.
 

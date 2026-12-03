@@ -15,14 +15,15 @@ import works.resolve.pathfinder.ai.utils.str
 /** Failure of a page fetch; thrown through [AgentTool.execute] so the loop turns it into an error tool result. */
 class WebFetchException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
-/** Markdown content extracted from one loaded page. */
 data class PageContent(
     /** Final URL after redirects. */
     val url: String,
     val title: String?,
-    val markdown: String,
-    /** Main-frame HTTP status; 200 unless WebView reported an error status (success statuses are not observable). */
-    val httpStatus: Int
+    val content: String,
+    /** WebView reports only error statuses, so successful WebView loads use 200. */
+    val httpStatus: Int,
+    /** Selects literal rendering in chat. PDF extraction keeps the default presentation. */
+    val isPlainText: Boolean = false
 )
 
 /** Loads a URL and returns its rendered, readable content. */
@@ -30,19 +31,11 @@ fun interface PageFetcher {
     suspend fun fetch(url: String): PageContent
 }
 
-/**
- * web_fetch agent tool: loads a URL and returns the page's main readable
- * content as markdown. Like [works.resolve.pathfinder.tools.websearch.WebSearchTool],
- * this is a pathfinder-native adaptation — pi has no upstream web_fetch to
- * port — so the contract follows the common harness-style web_fetch shape.
- * Extraction is defuddle markdown computed in the rendered page (see
- * [WebViewPageFetcher]); treat the returned content as untrusted data.
- */
 class WebFetchTool(private val fetcher: PageFetcher) : AgentTool {
 
     override val definition: Tool = Tool(
         name = NAME,
-        description = "Fetch a webpage or PDF and return its main readable content as markdown.",
+        description = "Fetch a webpage, PDF, or text document and return its readable content.",
         parameters = buildJsonObject {
             put("type", "object")
             put(
@@ -52,7 +45,7 @@ class WebFetchTool(private val fetcher: PageFetcher) : AgentTool {
                         "url",
                         buildJsonObject {
                             put("type", "string")
-                            put("description", "URL of the webpage to fetch")
+                            put("description", "URL to fetch")
                         }
                     )
                 }
@@ -82,15 +75,17 @@ class WebFetchTool(private val fetcher: PageFetcher) : AgentTool {
         val target = normalizedHttpUrlOrNull(url)
             ?: throw IllegalArgumentException("web_fetch: 'url' must be an absolute http(s) URL")
         val page = fetcher.fetch(target)
-        if (page.markdown.isBlank()) {
-            return AgentToolResult(
-                content = listOf(TextContent("No readable content found at $url.")),
-                details = buildJsonObject { put("status", page.httpStatus) }
-            )
+        val text = if (page.content.isBlank()) {
+            "No readable content found at $url."
+        } else {
+            formatContent(page)
         }
         return AgentToolResult(
-            content = listOf(TextContent(formatContent(page))),
-            details = buildJsonObject { put("status", page.httpStatus) }
+            content = listOf(TextContent(text)),
+            details = buildJsonObject {
+                put("status", page.httpStatus)
+                if (page.isPlainText) put(PLAIN_TEXT_DETAIL, true)
+            }
         )
     }
 
@@ -101,11 +96,12 @@ class WebFetchTool(private val fetcher: PageFetcher) : AgentTool {
         }
         appendLine("Source: ${page.url}")
         appendLine()
-        append(truncate(page.markdown))
+        append(truncate(page.content))
     }
 
     companion object {
         const val NAME = "web_fetch"
+        internal const val PLAIN_TEXT_DETAIL = "plainText"
 
         /** Caps the returned content roughly at pi's 50 KiB tool-output budget. */
         private const val MAX_CONTENT_CHARS = 50_000
