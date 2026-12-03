@@ -369,10 +369,16 @@ class JsonlCodecTest {
     }
 
     @Test
-    fun `parseIso accepts Pi expanded years`() {
-        assertEquals(-62198755200000L, JsonlCodec.parseIso("-000001-01-01T00:00:00.000Z"))
-        assertEquals(253402300800000L, JsonlCodec.parseIso("+010000-01-01T00:00:00.000Z"))
-        assertEquals("0000-01-01T00:00:00.000Z", JsonlCodec.formatIso(-62167219200000L))
+    fun `round trips Pi expanded years`() {
+        val timestamps = mapOf(
+            -62198755200000L to "-000001-01-01T00:00:00.000Z",
+            -62167219200000L to "0000-01-01T00:00:00.000Z",
+            253402300800000L to "+010000-01-01T00:00:00.000Z"
+        )
+        for ((millis, iso) in timestamps) {
+            assertEquals(millis, JsonlCodec.parseIso(iso))
+            assertEquals(iso, JsonlCodec.formatIso(millis))
+        }
     }
 
     @Test

@@ -498,7 +498,13 @@ internal object JsonlCodec {
 
     private val isoFormatter = DateTimeFormatterBuilder().appendInstant(3).toFormatter()
 
-    fun formatIso(millis: Long): String = isoFormatter.format(Instant.ofEpochMilli(millis))
+    fun formatIso(millis: Long): String {
+        val iso = isoFormatter.format(Instant.ofEpochMilli(millis))
+        if (iso[0] != '+' && iso[0] != '-') return iso
+        // toISOString uses six digits for a signed year; java.time uses variable width.
+        val yearEnd = iso.indexOf('-', startIndex = 1)
+        return iso[0] + iso.substring(1, yearEnd).padStart(6, '0') + iso.substring(yearEnd)
+    }
 
     fun parseIso(value: String): Long? = try {
         OffsetDateTime.parse(value).toInstant().toEpochMilli()
