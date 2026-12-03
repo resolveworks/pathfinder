@@ -109,7 +109,7 @@ class ChatViewModel(
     /** Keeps the process in the foreground-service state for an OAuth login's browser leg. */
     private val loginProcessGuard: LoginProcessGuard,
     private val searchProviderService: SearchProviderService,
-    private val webSearchTool: WebSearchTool,
+    webSearchTools: Map<String, WebSearchTool>,
     /** The built-in persona; shown by the editor while no custom prompt is stored. */
     private val defaultSystemPrompt: String,
     /** Where bulk transcript parses run; the test harness keeps them on virtual time. */
@@ -167,7 +167,7 @@ class ChatViewModel(
     private val searchProviders = SearchProviderController(
         scope = viewModelScope,
         service = searchProviderService,
-        tool = webSearchTool,
+        toolsByProvider = webSearchTools,
         onError = { message, cause -> setError(message, cause) }
     )
 
@@ -408,8 +408,8 @@ class ChatViewModel(
         searchProviders.authPrompts(providerId)
 
     /**
-     * Stores a web-search provider's API key; only a confirmed non-blank
-     * save enables web_search on the bound session for the next run.
+     * Stores a web-search provider's credential; a confirmed non-blank save
+     * for the active provider enables web_search for subsequent model requests.
      */
     fun saveSearchProviderCredential(providerId: String, apiKeyInput: String) =
         searchProviders.saveCredential(providerId, apiKeyInput)
@@ -418,7 +418,7 @@ class ChatViewModel(
     fun removeSearchProviderCredential(providerId: String) =
         searchProviders.removeCredential(providerId)
 
-    /** Persists the active search provider; dispatch applies from the next tool call. */
+    /** Persists the active search provider for subsequent model requests. */
     fun setActiveSearchProvider(providerId: String) = searchProviders.setActive(providerId)
 
     /**
@@ -845,18 +845,15 @@ class ChatViewModel(
         return manager to result
     }
 
-    private suspend fun tryCreateAgent(sessionManager: SessionManager): CreateAgentSessionResult? {
-        val result = try {
+    private suspend fun tryCreateAgent(sessionManager: SessionManager): CreateAgentSessionResult? =
+        try {
             agentFactory.create(sessionManager)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             setError(UiString(R.string.error_config_invalid), e)
-            return null
+            null
         }
-        searchProviders.applyTo(result.session)
-        return result
-    }
 
     // Adoption marks diagnostics reported, even if a snackbar never finishes.
     // Only the pending display list is replaced when another runtime is adopted.
@@ -882,7 +879,7 @@ class ChatViewModel(
      * Rebuilds the bound session's agent for a prompt change, pi's restart
      * equivalent. A change during a run is skipped: it lands at the next
      * adoption (session switch or app restart), like pi's restart semantics.
-     * tryCreateAgent re-applies web_search credential gating to the rebuild.
+     * Binding the rebuild re-applies web_search credential gating.
      */
     private suspend fun recreateAgentForPromptChange() {
         val current = agent ?: return
@@ -895,6 +892,7 @@ class ChatViewModel(
     }
 
     private fun bindAgent(newAgent: AgentSession) {
+        searchProviders.applyTo(newAgent)
         agentStateJob?.cancel()
         agentEventsJob?.cancel()
         agentRunStateJob?.cancel()

@@ -18,8 +18,12 @@ providers you configure — there is no Pathfinder server in between.
   (Claude Pro/Max), OpenAI (ChatGPT Plus/Pro), GitHub Copilot, Kimi, xAI
   (Grok/X Premium), OpenRouter — or point it at most major providers and
   aggregators. Switch models mid-conversation.
-- **Tools**: `web_search` (Brave Search API — bring your own key) and
-  `web_fetch` (renders the page, returns its readable content as markdown).
+- **Tools**: `web_search` uses your API key for Brave Search, Tavily, Serper, or
+  Exa, or the URL of a SearXNG instance with JSON search enabled. Switching
+  search providers applies to subsequent model requests; tool calls for a
+  response already in flight stay with the provider advertised for that
+  response. `web_fetch` renders a page and returns its readable content as
+  markdown.
 - **Sessions**: stored on device as plain JSONL. Branch any turn into a new
   line of conversation, search across sessions, export or share them.
 - **Runtime**: automatic retries, automatic compaction when a conversation
@@ -29,9 +33,9 @@ providers you configure — there is no Pathfinder server in between.
 ## Privacy
 
 No analytics, crash reporting, or telemetry. Traffic goes only to the
-providers you configure, to Brave when search is set up, and to pages the
-agent fetches. Credentials are stored encrypted behind the Android Keystore
-and never leave the device except to authenticate with their provider.
+model and search providers you configure and to pages the agent fetches.
+Credentials are stored encrypted behind the Android Keystore and never leave
+the device except to authenticate with their provider.
 
 ## How it's built
 

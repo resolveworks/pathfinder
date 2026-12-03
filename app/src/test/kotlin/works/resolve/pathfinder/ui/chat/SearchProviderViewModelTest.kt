@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +30,11 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -81,6 +87,7 @@ import works.resolve.pathfinder.ai.auth.ProviderAuthService
 import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
 import works.resolve.pathfinder.ai.transport.TransportRequest
 import works.resolve.pathfinder.ai.transport.TransportResponse
+import works.resolve.pathfinder.ai.utils.obj
 import works.resolve.pathfinder.codingagent.core.AgentSession
 import works.resolve.pathfinder.codingagent.core.BranchSummaryEntry
 import works.resolve.pathfinder.codingagent.core.MessageEntry
@@ -94,10 +101,12 @@ import works.resolve.pathfinder.data.settings.SettingsRepository
 import works.resolve.pathfinder.runtime.AgentFactory
 import works.resolve.pathfinder.runtime.NativeAgentFactory
 import works.resolve.pathfinder.tools.webfetch.WebFetchTool
+import works.resolve.pathfinder.tools.websearch.BraveSearchExecutor
 import works.resolve.pathfinder.tools.websearch.SearchProviderService
+import works.resolve.pathfinder.tools.websearch.SearchTransport
+import works.resolve.pathfinder.tools.websearch.TavilySearchExecutor
 import works.resolve.pathfinder.tools.websearch.WebSearchTool
 
-/** Web-search feature: Brave search-provider credentials and the web_search tool's presence on sessions. */
 internal class SearchProviderViewModelTest : ChatHarnessTest() {
 
     @Test
@@ -353,7 +362,7 @@ internal class SearchProviderViewModelTest : ChatHarnessTest() {
             }
             assertTrue(WebSearchTool.NAME in h.createdAgents.single().getActiveToolNames())
 
-            // Every tryCreateAgent path synchronizes web_search.
+            // Binding a new session synchronizes web_search.
             vm.newSession()
             vm.awaitState { it.activeSessionId != firstId }
             val newAgent = h.createdAgents.single { it !== h.createdAgents.first() }
@@ -361,5 +370,93 @@ internal class SearchProviderViewModelTest : ChatHarnessTest() {
             assertEquals(WebSearchTool.NAME, newAgent.getActiveToolNames().last())
 
             vm.closeForTest()
+        }
+
+    @Test
+    fun searchSwitchMidStream_keepsAdvertisedExecutorUntilNextRequest() =
+        runTest(mainDispatcherRule.scheduler) {
+            MockWebServer().use { server ->
+                val h = harness()
+                val braveId = SearchProviderService.BRAVE_PROVIDER_ID
+                val tavilyId = SearchProviderService.TAVILY_PROVIDER_ID
+                h.searchProviders.saveApiKey(braveId, "initial-brave-key")
+                h.searchProviders.saveApiKey(tavilyId, "tavily-key")
+                val transport = SearchTransport(OkHttpClient())
+                val baseUrl = server.url("/").toString()
+                val vm = h.newViewModel(
+                    listOf(
+                        BraveSearchExecutor(transport, baseUrl),
+                        TavilySearchExecutor(transport, baseUrl)
+                    )
+                )
+                vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
+                vm.configure(apiKey = "k")
+                vm.awaitState { it.status == ChatStatus.Ready }
+                val session = h.createdAgents.single()
+
+                val finishResponse = CompletableDeferred<Unit>()
+                val call = ToolCall(
+                    id = "brave-call",
+                    name = WebSearchTool.NAME,
+                    arguments = buildJsonObject {
+                        put("query", "kotlin")
+                        put("freshness", "pw")
+                    }
+                )
+                h.scriptedStreams.add(
+                    flow {
+                        emit(AssistantMessageEvent.Start(h.assistant("")))
+                        finishResponse.await()
+                        emit(
+                            AssistantMessageEvent.Done(
+                                StopReason.TOOL_USE,
+                                h.assistant("", StopReason.TOOL_USE).copy(content = listOf(call))
+                            )
+                        )
+                    }
+                )
+                h.scriptedStreams.add(
+                    flowOf(AssistantMessageEvent.Done(StopReason.STOP, h.assistant("done")))
+                )
+                server.enqueue(MockResponse().setBody("""{"web":{"results":[]}}"""))
+                vm.onDraftChange("Search the web")
+                vm.send()
+                waitUntil { h.streamedTools.isNotEmpty() }
+                val first = h.streamedTools.single().single { it.name == WebSearchTool.NAME }
+                assertTrue(first.description.contains("Brave"))
+                assertEquals(
+                    setOf("query", "freshness"),
+                    (first.parameters as JsonObject).obj("properties")?.keys
+                )
+
+                vm.setActiveSearchProvider(tavilyId)
+                waitUntil {
+                    val active = session.state.value.tools.single {
+                        it.definition.name == WebSearchTool.NAME
+                    }
+                    active.definition.description.contains("Tavily")
+                }
+                h.searchProviders.saveApiKey(braveId, "rotated-brave-key")
+                finishResponse.complete(Unit)
+                waitUntil { h.streamedTools.size == 2 && session.isIdle }
+
+                val messages = session.state.value.messages
+                val result = messages.filterIsInstance<ToolResultMessage>().single()
+                assertFalse(result.isError)
+                val noResults = TextContent("No results found for \"kotlin\".")
+                assertEquals(listOf(noResults), result.content)
+                val request = checkNotNull(server.takeRequest(1, TimeUnit.SECONDS))
+                val url = checkNotNull(request.requestUrl)
+                assertEquals("/res/v1/web/search", url.encodedPath)
+                assertEquals("pw", url.queryParameter("freshness"))
+                assertEquals("rotated-brave-key", request.getHeader("X-Subscription-Token"))
+
+                val next = h.streamedTools.last().single { it.name == WebSearchTool.NAME }
+                assertTrue(next.description.contains("Tavily"))
+                val nextProperties = (next.parameters as JsonObject).obj("properties")
+                assertEquals(setOf("query"), nextProperties?.keys)
+
+                vm.closeForTest()
+            }
         }
 }

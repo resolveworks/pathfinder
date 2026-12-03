@@ -133,23 +133,17 @@ class PathfinderApplication : Application() {
         SearchProviderService(settingsRepository, credentials)
     }
 
-    /**
-     * The active provider and its key are resolved per call, so a setting or
-     * credential change mid-session lands on the next tool call.
-     */
-    val webSearchTool: WebSearchTool by lazy {
-        WebSearchTool(
-            executors = listOf(
-                BraveSearchExecutor(SearchTransport(okHttpClient)),
-                TavilySearchExecutor(SearchTransport(okHttpClient)),
-                SerperSearchExecutor(SearchTransport(okHttpClient)),
-                ExaSearchExecutor(SearchTransport(okHttpClient)),
-                SearXNGSearchExecutor(SearchTransport(okHttpClient))
-            ),
-            initialProviderId = runBlocking { searchProviderService.activeProviderId() },
-            activeProviderId = { searchProviderService.activeProviderId() },
-            credentialFor = { providerId -> searchProviderService.apiKey(providerId) }
-        )
+    private val webSearchTools: Map<String, WebSearchTool> by lazy {
+        val transport = SearchTransport(okHttpClient)
+        listOf(
+            BraveSearchExecutor(transport),
+            TavilySearchExecutor(transport),
+            SerperSearchExecutor(transport),
+            ExaSearchExecutor(transport),
+            SearXNGSearchExecutor(transport)
+        ).associate { executor ->
+            executor.providerId to WebSearchTool(executor, searchProviderService::apiKey)
+        }
     }
 
     /** Renders pages in a hidden WebView outside the default (user) WebView profile; PDFs go through androidx.pdf. */
@@ -191,7 +185,7 @@ class PathfinderApplication : Application() {
             webSocketSessions = codexWebSocketSessions,
             settingsManager = settingsManager,
             authRegistry = authRegistry,
-            tools = listOf(webSearchTool, webFetchTool),
+            tools = listOf(webFetchTool),
             promptConfig = {
                 val settings = settingsRepository.currentSettings()
                 PromptConfig(customPrompt = settings.customPrompt)
@@ -211,7 +205,7 @@ class PathfinderApplication : Application() {
                 agentFactory = agentFactory,
                 processScope = processScope,
                 searchProviderService = searchProviderService,
-                webSearchTool = webSearchTool,
+                webSearchTools = webSearchTools,
                 modelResolver = agentFactory::resolveModel,
                 appForegroundGate = appForegroundGate,
                 loginProcessGuard = loginProcessGuard,

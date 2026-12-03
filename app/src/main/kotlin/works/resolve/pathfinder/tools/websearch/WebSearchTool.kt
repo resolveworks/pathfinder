@@ -14,29 +14,13 @@ import works.resolve.pathfinder.ai.utils.str
 import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 import works.resolve.pathfinder.ai.utils.truncateErrorText
 
-/**
- * The web_search agent tool: dispatches each call to the active search
- * provider's [SearchExecutor]. Pathfinder-owned app tooling (pi has no
- * upstream web search): the parameter surface, result payload, and wording
- * are app decisions. The declared schema reflects the active executor's
- * native parameters — refreshed at apply time via [applySchema] and per call
- * when resolving, so a mid-session provider switch takes effect on the
- * next tool call without rebuilding the session.
- */
+/** Keeps the advertised schema and executor together in the agent's tool snapshot. */
 class WebSearchTool(
-    executors: List<SearchExecutor>,
-    initialProviderId: String,
-    private val activeProviderId: suspend () -> String,
+    private val executor: SearchExecutor,
     private val credentialFor: suspend (providerId: String) -> String?
 ) : AgentTool {
 
-    private val executorsById: Map<String, SearchExecutor> =
-        executors.associateBy { it.providerId }
-
-    @Volatile
-    private var currentDefinition: Tool = definitionFor(executorFor(initialProviderId))
-
-    override val definition: Tool get() = currentDefinition
+    override val definition: Tool = definitionFor(executor)
 
     override val label: String = "Web Search"
 
@@ -46,18 +30,6 @@ class WebSearchTool(
         "Use web_search when the user asks you to look up current information, facts, or content from the web."
     )
 
-    /**
-     * Re-declares the schema from [providerId]'s executor. Called when the
-     * active provider changes so the model never sees parameters the
-     * provider does not honor.
-     *
-     * @throws IllegalArgumentException for an unknown provider id.
-     */
-    fun applySchema(providerId: String) {
-        val executor = executorFor(providerId)
-        currentDefinition = definitionFor(executor)
-    }
-
     override suspend fun execute(
         toolCallId: String,
         arguments: JsonObject,
@@ -66,21 +38,17 @@ class WebSearchTool(
         val query = arguments.str("query")
             ?: throw IllegalArgumentException("web_search: missing required argument 'query'")
 
-        val executor = executorFor(activeProviderId()).also {
-            currentDefinition = definitionFor(it)
-        }
-
         val apiKey = credentialFor(executor.providerId)
         if (apiKey == null || apiKey.isBlank()) {
             return AgentToolResult(
                 content = listOf(TextContent(executor.missingKeyMessage)),
-                details = EMPTY_DETAILS
+                details = EMPTY_DETAILS,
+                isError = true
             )
         }
 
-        // The model never sees parameters the active provider has not
-        // declared; an argument beyond query and those names is invalid
-        // state and is never silently dropped.
+        // The schema validator permits extra properties by default, but
+        // the search provider must not silently ignore unsupported arguments.
         val declared = executor.parameters.mapTo(HashSet()) { it.name }
         arguments.keys.firstOrNull { it != "query" && it !in declared }?.let {
             throw IllegalArgumentException(
@@ -96,7 +64,8 @@ class WebSearchTool(
                     .ifEmpty { e.reasonPhrase }
             return AgentToolResult(
                 content = listOf(TextContent("Search failed (${e.code}): $reason")),
-                details = EMPTY_DETAILS
+                details = EMPTY_DETAILS,
+                isError = true
             )
         }
 
@@ -128,9 +97,6 @@ class WebSearchTool(
             details = buildJsonObject { put("resultCount", results.size) }
         )
     }
-
-    private fun executorFor(providerId: String): SearchExecutor = executorsById[providerId]
-        ?: throw IllegalArgumentException("Unknown search provider: $providerId")
 
     private fun definitionFor(executor: SearchExecutor): Tool = Tool(
         name = NAME,

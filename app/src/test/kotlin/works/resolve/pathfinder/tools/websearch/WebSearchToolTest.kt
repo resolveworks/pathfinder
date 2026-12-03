@@ -4,6 +4,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -32,9 +33,7 @@ class WebSearchToolTest {
         BraveSearchExecutor(SearchTransport(client), server.url("/").toString().removeSuffix("/"))
 
     private fun tool(): WebSearchTool = WebSearchTool(
-        executors = listOf(braveExecutor()),
-        initialProviderId = SearchProviderService.BRAVE_PROVIDER_ID,
-        activeProviderId = { SearchProviderService.BRAVE_PROVIDER_ID },
+        executor = braveExecutor(),
         credentialFor = { key }
     )
 
@@ -159,6 +158,7 @@ class WebSearchToolTest {
         server.enqueue(MockResponse().setBody("""{"web":{"results":[]}}"""))
         val result = tool().execute("t1", tool().prepare(args(query = "nothing")), {})
         assertEquals("No results found for \"nothing\".", resultText(result))
+        assertFalse(result.isError)
 
         server.enqueue(MockResponse().setBody("{}"))
         val malformed = assertFailsWith<IllegalStateException> {
@@ -185,6 +185,7 @@ class WebSearchToolTest {
         server.enqueue(MockResponse().setResponseCode(429).setBody("rate limited"))
         val result = tool().execute("t1", tool().prepare(args(query = "q")), {})
         assertEquals("Search failed (429): rate limited", resultText(result))
+        assertTrue(result.isError)
         assertEquals(2, server.requestCount)
         assertEquals("{}", result.details.toString())
     }
@@ -205,9 +206,11 @@ class WebSearchToolTest {
 
     @Test
     fun `missing api key returns stable message without a request`() = runBlocking<Unit> {
+        val tool = tool()
         key = null
-        val result = tool().execute("t1", tool().prepare(args(query = "q")), {})
+        val result = tool.execute("t1", tool.prepare(args(query = "q")), {})
         assertEquals("Error: No Brave Search API key is configured.", resultText(result))
+        assertTrue(result.isError)
         assertEquals(0, server.requestCount)
     }
 
@@ -217,9 +220,7 @@ class WebSearchToolTest {
         server.shutdown()
         val executor = BraveSearchExecutor(SearchTransport(client), url)
         val tool = WebSearchTool(
-            executors = listOf(executor),
-            initialProviderId = SearchProviderService.BRAVE_PROVIDER_ID,
-            activeProviderId = { SearchProviderService.BRAVE_PROVIDER_ID },
+            executor = executor,
             credentialFor = { key }
         )
         runBlocking {

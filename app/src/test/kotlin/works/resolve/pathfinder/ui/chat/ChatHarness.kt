@@ -71,6 +71,7 @@ import works.resolve.pathfinder.ai.auth.oauth.AppForegroundGate
 import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
 import works.resolve.pathfinder.ai.transport.TransportRequest
 import works.resolve.pathfinder.ai.transport.TransportResponse
+import works.resolve.pathfinder.ai.utils.getCurrentTools
 import works.resolve.pathfinder.codingagent.core.AgentSession
 import works.resolve.pathfinder.codingagent.core.DEFAULT_PREAMBLE
 import works.resolve.pathfinder.codingagent.core.SessionManager
@@ -80,6 +81,7 @@ import works.resolve.pathfinder.data.settings.SettingsRepository
 import works.resolve.pathfinder.runtime.AgentFactory
 import works.resolve.pathfinder.runtime.NativeAgentFactory
 import works.resolve.pathfinder.tools.websearch.BraveSearchExecutor
+import works.resolve.pathfinder.tools.websearch.SearchExecutor
 import works.resolve.pathfinder.tools.websearch.SearchProviderService
 import works.resolve.pathfinder.tools.websearch.SearchTransport
 import works.resolve.pathfinder.tools.websearch.WebSearchTool
@@ -185,23 +187,6 @@ internal class ChatHarness(
 
     val credentials = FakeCredentialStore()
 
-    private val fakeWebSearchTool: AgentTool = object : AgentTool {
-        override val definition =
-            Tool(
-                WebSearchTool.NAME,
-                "fake web search",
-                buildJsonObject {
-                    put("type", "object")
-                }
-            )
-        override val label = "Web Search"
-        override suspend fun execute(
-            toolCallId: String,
-            arguments: JsonObject,
-            onUpdate: (AgentToolResult) -> Unit
-        ) = AgentToolResult(content = listOf(TextContent("no results")))
-    }
-
     val oauthZai = FakeOAuthAuth()
     val oauthOnly = FakeOAuthAuth(
         name = "OAuth Only Account",
@@ -227,14 +212,6 @@ internal class ChatHarness(
     val settings = SettingsRepository(failingDataStore)
 
     val searchProviders = SearchProviderService(settings, credentials)
-
-    /** Real dispatcher wired to real service resolvers; never executed in tests. */
-    val webSearchTool = WebSearchTool(
-        executors = listOf(BraveSearchExecutor(SearchTransport(OkHttpClient()))),
-        initialProviderId = SearchProviderService.DEFAULT_PROVIDER_ID,
-        activeProviderId = { searchProviders.activeProviderId() },
-        credentialFor = { searchProviders.apiKey(it) }
-    )
 
     /** The shared manager all ViewModels and the factory write through. */
     val settingsManager: SettingsManager =
@@ -295,6 +272,7 @@ internal class ChatHarness(
     val createdManagers = mutableListOf<SessionManager>()
 
     val streamedModels = CopyOnWriteArrayList<Model>()
+    val streamedTools = CopyOnWriteArrayList<List<Tool>>()
 
     /**
      * Boundary fake: must never be reached — agent streams are scripted
@@ -359,14 +337,14 @@ internal class ChatHarness(
             // thinkingLevelMap) come from the generated catalog — never a
             // parallel hand-written Model.
             models = switchModels,
-            tools = listOf(fakeWebSearchTool),
             customPrompt = appSettings.customPrompt,
             // pi's restore presence check, wired like production.
             hasConfiguredAuth = { providerId -> switchModels.hasConfiguredAuth(providerId) },
             // Keep the prompt loop inside runTest's virtual clock: the
             // production default (Dispatchers.Default) is invisible to it.
             loopDispatcher = testDispatcher,
-            streamFn = StreamFn { requestedModel, _, _ ->
+            streamFn = StreamFn { requestedModel, context, _ ->
+                streamedTools.add(getCurrentTools(context.messages))
                 streamedModels.add(requestedModel)
                 val script = scriptedStreams.poll()
                     ?: flow { kotlinx.coroutines.awaitCancellation() }
@@ -381,7 +359,10 @@ internal class ChatHarness(
         }
     }
 
-    fun newViewModel(): ChatViewModel = ChatViewModel(
+    fun newViewModel(
+        searchExecutors: List<SearchExecutor> =
+            listOf(BraveSearchExecutor(SearchTransport(OkHttpClient())))
+    ): ChatViewModel = ChatViewModel(
         settingsStore = settings,
         settingsManager = settingsManager,
         catalog = works.resolve.pathfinder.ai.testing.TestCatalogs.CATALOG,
@@ -394,7 +375,9 @@ internal class ChatHarness(
         processScope = processScope,
         modelResolver = modelResolver,
         searchProviderService = searchProviders,
-        webSearchTool = webSearchTool,
+        webSearchTools = searchExecutors.associate { executor ->
+            executor.providerId to WebSearchTool(executor, searchProviders::apiKey)
+        },
         appForegroundGate = AppForegroundGate(),
         loginProcessGuard = LoginProcessGuard {},
         defaultSystemPrompt = DEFAULT_PREAMBLE,

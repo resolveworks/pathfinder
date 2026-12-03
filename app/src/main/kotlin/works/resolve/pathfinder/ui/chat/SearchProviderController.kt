@@ -25,7 +25,7 @@ import works.resolve.pathfinder.tools.websearch.WebSearchTool
 internal class SearchProviderController(
     private val scope: CoroutineScope,
     private val service: SearchProviderService,
-    private val tool: WebSearchTool,
+    private val toolsByProvider: Map<String, WebSearchTool>,
     private val onError: (message: UiString, cause: Throwable?) -> Unit
 ) {
     /** Live search-provider surface. */
@@ -50,7 +50,7 @@ internal class SearchProviderController(
      * SearXNG — the instance URL. Blank input, an unknown provider, or a
      * storage failure surfaces a static, secret-free error and changes
      * nothing. Only a confirmed non-blank save of the active provider
-     * enables web_search on the bound session for the next run.
+     * enables web_search on the bound session for subsequent model requests.
      */
     fun saveCredential(providerId: String, apiKeyInput: String) {
         scope.launch {
@@ -86,7 +86,7 @@ internal class SearchProviderController(
         }
     }
 
-    /** Persists the active search provider; the next tool call dispatches to it. */
+    /** Persists the provider selection for subsequent model requests. */
     fun setActive(providerId: String) {
         scope.launch {
             try {
@@ -137,22 +137,11 @@ internal class SearchProviderController(
         }
     }
 
-    /**
-     * Aligns one session's tool set with the active search provider:
-     * web_search is appended (last) only while that provider is configured,
-     * and its declared schema is rebuilt from the active provider's
-     * native parameters; the order and activation of every other tool is
-     * preserved exactly. Safe mid-stream: the agent snapshots its tool list
-     * per run, so an in-flight run keeps its own snapshot and the change
-     * lands on the next run. No `active_tools_change` session entry is
-     * appended — this runtime-only toggle is never persisted.
-     */
+    /** In-flight responses and their tool calls keep the provider already advertised to the model. */
     fun applyTo(session: AgentSession) {
         val state = _state.value
-        tool.applySchema(state.activeProviderId)
-        val names = session.getActiveToolNames().filter { it != WebSearchTool.NAME } +
-            listOfNotNull(WebSearchTool.NAME.takeIf { state.activeConfigured })
-        session.setActiveToolsByName(names)
+        val providerId = state.activeProviderId.takeIf { state.activeConfigured }
+        session.setActiveTool(WebSearchTool.NAME, providerId?.let(toolsByProvider::getValue))
     }
 
     private companion object {

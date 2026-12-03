@@ -260,8 +260,8 @@ class AgentSession(
         appendSystemPrompt = appendSystemPrompt
     )
 
-    /** Name→tool registry over the constructor list. */
-    private val toolRegistry: Map<String, AgentTool> = tools.associateBy { it.definition.name }
+    @Volatile
+    private var toolRegistry: Map<String, AgentTool> = tools.associateBy { it.definition.name }
 
     private val _events = MutableSharedFlow<AgentEvent>(extraBufferCapacity = EVENT_BUFFER_CAPACITY)
 
@@ -421,6 +421,18 @@ class AgentSession(
      */
     fun setActiveToolsByName(toolNames: List<String>) {
         agent.setTools(applyToolLoadout(toolNames))
+    }
+
+    /**
+     * Install or replace an app-owned active tool, or unregister it when [tool] is null.
+     * Replaces the instance rather than modifying it: in-flight requests and tool batches
+     * retain the old instance in their context snapshot.
+     */
+    fun setActiveTool(name: String, tool: AgentTool?) = synchronized(lock) {
+        require(tool == null || tool.definition.name == name)
+        toolRegistry = if (tool == null) toolRegistry - name else toolRegistry + (name to tool)
+        val names = getActiveToolNames()
+        setActiveToolsByName(if (tool == null) names - name else names + name)
     }
 
     private fun resolveTools(toolNames: List<String>): List<AgentTool> =

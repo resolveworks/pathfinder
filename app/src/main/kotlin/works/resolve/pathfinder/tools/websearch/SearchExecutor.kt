@@ -18,7 +18,7 @@ data class SearchResult(val title: String, val url: String, val snippet: String?
 
 /**
  * The provider answered non-2xx. Carries the raw error body so the
- * dispatcher applies the single shared truncation/formatting policy.
+ * tool applies the single shared truncation/formatting policy.
  */
 class SearchRequestException(val code: Int, val reasonPhrase: String?, val body: String) :
     Exception("Search request failed ($code)")
@@ -39,7 +39,7 @@ interface SearchExecutor {
 
     /**
      * The provider's own optional parameters, declared to the model as-is;
-     * the dispatcher's schema is `query` plus exactly these.
+     * the tool's schema is `query` plus exactly these.
      */
     val parameters: List<SearchParameter>
 
