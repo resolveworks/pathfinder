@@ -33,12 +33,14 @@ import works.resolve.pathfinder.ai.testing.fixedApiKeyAuth
 import works.resolve.pathfinder.ai.utils.Retry
 import works.resolve.pathfinder.ai.utils.RetryCallbacks
 import works.resolve.pathfinder.ai.utils.RetryPolicy
+import works.resolve.pathfinder.codingagent.core.BranchSummaryEntry
 import works.resolve.pathfinder.codingagent.core.COMPACTION_SUMMARY_PREFIX
 import works.resolve.pathfinder.codingagent.core.COMPACTION_SUMMARY_SUFFIX
 import works.resolve.pathfinder.codingagent.core.CompactionEntry
 import works.resolve.pathfinder.codingagent.core.MessageEntry
 import works.resolve.pathfinder.codingagent.core.SessionEntry
 import works.resolve.pathfinder.codingagent.core.buildSessionContext
+import works.resolve.pathfinder.codingagent.core.buildSessionProjection
 import works.resolve.pathfinder.codingagent.core.utils.combineUsage
 
 class CompactionLlmTest {
@@ -318,29 +320,58 @@ class CompactionLlmTest {
             )
         )!!
 
+        assertEquals(assistant.id, preparation.firstKeptEntryId)
+        assertTrue(preparation.isSplitTurn)
+        assertEquals(emptyList(), preparation.messagesToSummarize)
+        assertEquals(listOf(user.message), preparation.turnPrefixMessages)
         // The effective system prompt is counted once at chars/4, plus 1
         // token for the user text and 1 for the assistant text.
         assertEquals(1002, preparation.tokensBefore)
     }
 
     @Test
-    fun `tokensBefore estimates the projected compaction summary message`() {
-        val summary = "x".repeat(400) // 115 tokens at summary/3.5
+    fun `tokensBefore counts raw compaction summary plus replayed system prompt`() {
         val kept = createMessageEntry(createUserMessage("old"))
-        val compaction = createCompactionEntry(summary, kept.id, firstKeptEntryId = kept.id)
+        val compaction = createCompactionEntry("x".repeat(401), kept.id, firstKeptEntryId = kept.id)
+            .copy(systemMessage = SystemMessage(content = listOf(TextContent("prompt"))))
         val tail = createMessageEntry(createUserMessage("new"), compaction.id)
 
         val preparation = preparationValue(
             prepareCompaction(
                 listOf<SessionEntry>(kept, compaction, tail),
-                CompactionSettings(enabled = true, reserveTokens = 2000, keepRecentTokens = 1)
+                DEFAULT_COMPACTION_SETTINGS.copy(keepRecentTokens = 1)
             )
         )!!
 
-        // Context entries are [compaction, kept, tail]: pathfinder projects
-        // the summary as a wrapped user message, so its prefix and suffix are
-        // estimated with the message rather than the bare summary length.
-        assertEquals(129, preparation.tokensBefore)
+        assertEquals(105, preparation.tokensBefore) // 101 summary + 2 system + 2 user
+    }
+
+    @Test
+    fun `usage anchored after compaction counts trailing branch summary without its wrapper`() {
+        val kept = createMessageEntry(createAssistantMessage("retained", createMockUsage(1000, 0)))
+        val compaction = createCompactionEntry(
+            "previous summary",
+            kept.id,
+            firstKeptEntryId = kept.id
+        )
+            .copy(systemMessage = SystemMessage(content = listOf(TextContent("prompt"))))
+        val assistant = createMessageEntry(createAssistantMessage("answer"), compaction.id)
+        val branch = BranchSummaryEntry(
+            createId(),
+            assistant.id,
+            4L,
+            fromId = "gone",
+            summary = "x".repeat(401)
+        )
+        val tail = createMessageEntry(createUserMessage("next"), branch.id)
+        val entries = listOf<SessionEntry>(kept, compaction, assistant, branch, tail)
+
+        val estimate = estimateProjectedContextTokens(buildSessionProjection(entries), entries)
+        // Replayed system, summary, retained assistant, then the usage anchor.
+        assertEquals(3, estimate.lastUsageIndex)
+        assertEquals(150, estimate.usageTokens)
+        assertEquals(102, estimate.trailingTokens)
+        assertEquals(252, estimate.tokens)
     }
 
     @Test

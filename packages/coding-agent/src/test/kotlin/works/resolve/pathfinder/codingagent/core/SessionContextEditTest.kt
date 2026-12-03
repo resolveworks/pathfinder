@@ -179,6 +179,39 @@ class SessionContextEditTest {
     }
 
     @Test
+    fun `imported edits cannot replace summary content but can omit it`() {
+        val targets = listOf(
+            BranchSummaryEntry("s1", null, 1L, fromId = "gone", summary = "branch"),
+            CompactionEntry(
+                "s1",
+                null,
+                1L,
+                summary = "compaction",
+                firstKeptEntryId = "s1",
+                tokensBefore = 100,
+                systemMessage = SystemMessage(content = listOf(TextContent("prompt")))
+            )
+        )
+        val line = JsonlCodec.parseLine(
+            """{"type":"context_edit","id":"e1","parentId":"s1","targetId":"s1",
+                "timestamp":"2026-01-01T00:00:00.000Z","replacement":{"content":"replacement"}}"""
+        )
+        val edit = assertIs<ContextEditEntry>(assertIs<JsonlCodec.Line.Entry>(line).entry)
+
+        for (target in targets) {
+            assertEquals(
+                buildSessionProjection(listOf(target)).messages,
+                buildSessionProjection(listOf(target, edit)).messages
+            )
+
+            val omittedEntries = listOf(target, edit.copy(replacement = null))
+            val omitted = buildSessionProjection(omittedEntries)
+            assertTrue(omitted.messages.isEmpty())
+            assertEquals(0, estimateProjectedContextTokens(omitted, omittedEntries).tokens)
+        }
+    }
+
+    @Test
     fun `keeps edits branch-relative`() = runTest {
         val session = manager(createTempDirectory())
         session.appendMessage(user("original"))
@@ -272,6 +305,8 @@ class SessionContextEditTest {
                 )
             )
             assertEquals("second summary", preparation?.previousSummary)
+            // 4 summary + 2 retained + 6 answer + 225 tail, excluding the older summary.
+            assertEquals(237, preparation?.tokensBefore)
         }
 
     @Test

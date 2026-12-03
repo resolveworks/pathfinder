@@ -18,7 +18,6 @@ import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.SystemMessage
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ThinkingContent
-import works.resolve.pathfinder.ai.ThinkingLevel
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.Usage
@@ -38,15 +37,10 @@ import works.resolve.pathfinder.codingagent.core.BranchSummaryEntry
 import works.resolve.pathfinder.codingagent.core.CompactionEntry
 import works.resolve.pathfinder.codingagent.core.ContextEditEntry
 import works.resolve.pathfinder.codingagent.core.MessageEntry
-import works.resolve.pathfinder.codingagent.core.ModelChangeEntry
 import works.resolve.pathfinder.codingagent.core.ProjectedSessionEntry
-import works.resolve.pathfinder.codingagent.core.RawEntry
 import works.resolve.pathfinder.codingagent.core.SessionEntry
 import works.resolve.pathfinder.codingagent.core.SessionProjection
-import works.resolve.pathfinder.codingagent.core.ThinkingLevelEntry
 import works.resolve.pathfinder.codingagent.core.buildSessionProjection
-import works.resolve.pathfinder.codingagent.core.createBranchSummaryMessage
-import works.resolve.pathfinder.codingagent.core.createCompactionSummaryMessage
 import works.resolve.pathfinder.codingagent.core.sessionEntryToContextMessages
 import works.resolve.pathfinder.codingagent.core.utils.combineUsage
 
@@ -112,12 +106,7 @@ private fun estimateSystemChars(system: SystemMessage): Int {
     return chars
 }
 
-/**
- * pi's compaction-local estimator: chars/4, including the system prompt's
- * content, sections, and added tool definitions. Pathfinder has no custom or
- * bashExecution roles; summary entries are measured by [estimateEntryTokens]
- * because they project to wrapped user messages (Messages.kt).
- */
+/** pi's compaction-local estimator, including system prompt sections and added tools. */
 fun estimateTokens(message: Message): Int = ceil(
     when (message) {
         is SystemMessage -> estimateSystemChars(message)
@@ -191,52 +180,57 @@ fun estimateContextTokens(messages: List<Message>): ContextUsageEstimate {
     )
 }
 
+// Summary roles are already wrapped for the provider. Use the source entry to
+// size a visible summary without its wrapper, not to recover omitted messages.
+private fun estimateProjectedMessageTokens(entry: ProjectedSessionEntry, message: Message): Int {
+    if (message is UserMessage) {
+        when (val source = entry.sourceEntry) {
+            is BranchSummaryEntry -> return ceil(source.summary.length / 4.0).toInt()
+            is CompactionEntry -> return ceil(source.summary.length / 4.0).toInt()
+            else -> Unit
+        }
+    }
+    return estimateTokens(message)
+}
+
 /**
- * Estimate projected context without trusting usage captured before a later
- * edit or compaction. [estimateContextTokens]'s usage anchor is valid only if
- * its source entry lies after the latest invalidating entry on the branch;
- * otherwise the whole projection is estimated, with the effective system
- * message counted once in place of the per-message system entries.
+ * Use projected order for the usage anchor and trailing messages, but raw
+ * branch order to tell if that usage predates a later edit or compaction.
+ * Without a valid anchor, count the effective system prompt once.
  */
 fun estimateProjectedContextTokens(
     projection: SessionProjection,
     branchEntries: List<SessionEntry>
 ): ContextUsageEstimate {
-    val estimate = estimateContextTokens(projection.messages)
-    val lastUsageIndex = estimate.lastUsageIndex
-    if (lastUsageIndex != null) {
-        var projectedMessageIndex = 0
-        var usageEntryId: String? = null
-        for (entry in projection.entries) {
-            val nextMessageIndex = projectedMessageIndex + entry.messages.size
-            if (lastUsageIndex < nextMessageIndex) {
-                usageEntryId = entry.sourceEntry.id
-                break
+    var messageIndex = projection.messages.lastIndex
+    var trailingTokens = 0
+    estimate@ for (entry in projection.entries.asReversed()) {
+        for (message in entry.messages.asReversed()) {
+            val usage = getAssistantUsage(message)
+            if (usage != null) {
+                val usageEntryIndex = branchEntries.indexOfFirst { it.id == entry.sourceEntry.id }
+                val latestInvalidatingEntryIndex = branchEntries.indexOfLast {
+                    it is ContextEditEntry || it is CompactionEntry
+                }
+                if (usageEntryIndex <= latestInvalidatingEntryIndex) break@estimate
+                val usageTokens = calculateContextTokens(usage)
+                return ContextUsageEstimate(
+                    tokens = usageTokens + trailingTokens,
+                    usageTokens = usageTokens,
+                    trailingTokens = trailingTokens,
+                    lastUsageIndex = messageIndex
+                )
             }
-            projectedMessageIndex = nextMessageIndex
+            trailingTokens += estimateProjectedMessageTokens(entry, message)
+            messageIndex--
         }
-
-        val usageEntryIndex =
-            if (usageEntryId != null) {
-                branchEntries.indexOfFirst { it.id == usageEntryId }
-            } else {
-                -1
-            }
-        var latestInvalidatingEntryIndex = -1
-        for (i in branchEntries.indices.reversed()) {
-            val entry = branchEntries[i]
-            if (entry is ContextEditEntry || entry is CompactionEntry) {
-                latestInvalidatingEntryIndex = i
-                break
-            }
-        }
-        if (usageEntryIndex > latestInvalidatingEntryIndex) return estimate
     }
 
-    val currentSystem = getCurrentSystemMessage(projection.messages)
-    var tokens = if (currentSystem != null) estimateTokens(currentSystem) else 0
-    for (message in projection.messages) {
-        if (message.role != MessageRole.SYSTEM) tokens += estimateTokens(message)
+    var tokens = getCurrentSystemMessage(projection.messages)?.let(::estimateTokens) ?: 0
+    for (entry in projection.entries) {
+        for (message in entry.messages) {
+            if (message !is SystemMessage) tokens += estimateProjectedMessageTokens(entry, message)
+        }
     }
     return ContextUsageEstimate(
         tokens = tokens,
@@ -251,30 +245,6 @@ fun shouldCompact(contextTokens: Int, contextWindow: Int, settings: CompactionSe
     return settings.reserveTokens > contextWindow.toLong() - contextTokens
 }
 
-/**
- * pi's `sessionEntryToContextMessages`, flattened to the entry's single
- * context message: pathfinder entries project to at most one.
- */
-private fun entryContextMessages(entry: SessionEntry): List<Message> =
-    listOfNotNull(getMessageFromEntry(entry))
-
-/**
- * pi sums `estimateTokens` over an entry's context messages, where the
- * summary entries project dedicated branchSummary/compactionSummary roles;
- * pathfinder projects wrapped user messages, so the summary length is
- * measured at the entry instead. A compaction entry also replays its stored
- * system message.
- */
-internal fun estimateEntryTokens(entry: SessionEntry): Int = when (entry) {
-    is CompactionEntry ->
-        (entry.systemMessage?.let(::estimateTokens) ?: 0) +
-            ceil(entry.summary.length / 4.0).toInt()
-
-    is BranchSummaryEntry -> ceil(entry.summary.length / 4.0).toInt()
-
-    else -> entryContextMessages(entry).sumOf { estimateTokens(it) }
-}
-
 /** pi's switch omits system: prompt state is not a conversation cut point. */
 private fun isCutPointMessage(message: Message): Boolean = when (message.role) {
     MessageRole.USER, MessageRole.ASSISTANT -> true
@@ -283,80 +253,12 @@ private fun isCutPointMessage(message: Message): Boolean = when (message.role) {
 
 private fun isTurnStartMessage(message: Message): Boolean = message.role == MessageRole.USER
 
-private fun isTurnStartEntry(entry: SessionEntry): Boolean =
-    entry !is CompactionEntry && entryContextMessages(entry).any(::isTurnStartMessage)
-
-private fun findValidCutPoints(
-    entries: List<SessionEntry>,
-    startIndex: Int,
-    endIndex: Int
-): List<Int> {
-    val cutPoints = mutableListOf<Int>()
-    for (i in startIndex until endIndex) {
-        val entry = entries[i]
-        if (entry is CompactionEntry) continue
-        if (entryContextMessages(entry).any { isCutPointMessage(it) }) {
-            cutPoints.add(i)
-        }
-    }
-    return cutPoints
-}
-
-fun findTurnStartIndex(entries: List<SessionEntry>, entryIndex: Int, startIndex: Int): Int {
-    for (i in entryIndex downTo startIndex) {
-        if (isTurnStartEntry(entries[i])) return i
-    }
-    return -1
-}
-
-data class CutPointResult(
+internal data class CutPointResult(
     val firstKeptEntryIndex: Int,
     /** Turn-start entry index when the cut splits a turn, otherwise -1. */
     val turnStartIndex: Int,
     val isSplitTurn: Boolean
 )
-
-fun findCutPoint(
-    entries: List<SessionEntry>,
-    startIndex: Int,
-    endIndex: Int,
-    keepRecentTokens: Long
-): CutPointResult {
-    val cutPoints = findValidCutPoints(entries, startIndex, endIndex)
-
-    if (cutPoints.isEmpty()) {
-        return CutPointResult(startIndex, -1, false)
-    }
-    var accumulatedTokens = 0L
-    var cutIndex = cutPoints[0]
-
-    for (i in endIndex - 1 downTo startIndex) {
-        val messageTokens = estimateEntryTokens(entries[i])
-        if (messageTokens == 0) continue
-        accumulatedTokens += messageTokens
-        if (accumulatedTokens >= keepRecentTokens) {
-            // Prefer the closest valid cut point at or after this entry. If trailing
-            // tool results exceed the budget by themselves, keep their preceding
-            // assistant tool call instead of falling back to the first message.
-            cutIndex = cutPoints.firstOrNull { it >= i } ?: cutPoints[cutPoints.size - 1]
-            break
-        }
-    }
-    while (cutIndex > startIndex) {
-        val prevEntry = entries[cutIndex - 1]
-        if (prevEntry is CompactionEntry || entryContextMessages(prevEntry).isNotEmpty()) break
-        cutIndex--
-    }
-    val cutEntry = entries[cutIndex]
-    val startsTurn = isTurnStartEntry(cutEntry)
-    val turnStartIndex = if (startsTurn) -1 else findTurnStartIndex(entries, cutIndex, startIndex)
-
-    return CutPointResult(
-        firstKeptEntryIndex = cutIndex,
-        turnStartIndex = turnStartIndex,
-        isSplitTurn = !startsTurn && turnStartIndex != -1
-    )
-}
 
 private fun isProjectedTurnStart(entry: ProjectedSessionEntry): Boolean =
     entry.sourceEntry !is CompactionEntry && entry.messages.any(::isTurnStartMessage)
@@ -372,7 +274,7 @@ private fun findProjectedTurnStartIndex(
     return -1
 }
 
-fun findProjectedCutPoint(
+internal fun findProjectedCutPoint(
     entries: List<ProjectedSessionEntry>,
     startIndex: Int,
     endIndex: Int,
@@ -393,7 +295,10 @@ fun findProjectedCutPoint(
     var exceededBudget = false
     var cutIndex = cutPoints[0]
     for (i in endIndex - 1 downTo startIndex) {
-        val messageTokens = entries[i].messages.sumOf { estimateTokens(it).toLong() }
+        val entry = entries[i]
+        val messageTokens = entry.messages.sumOf {
+            estimateProjectedMessageTokens(entry, it).toLong()
+        }
         if (messageTokens == 0L) continue
         accumulatedTokens += messageTokens
         if (accumulatedTokens >= keepRecentTokens) {
@@ -454,27 +359,6 @@ const val SUMMARIZATION_SYSTEM_PROMPT =
         "\n" +
         "Do NOT continue the conversation. Do NOT respond to any questions in the conversation. " +
         "ONLY output the structured summary."
-
-private fun getMessageFromEntry(entry: SessionEntry): Message? = when (entry) {
-    is MessageEntry -> entry.message
-
-    // Upstream synthesizes dedicated branchSummary/compactionSummary agent
-    // messages here; pathfinder has no such roles, so both entries project
-    // to their LLM form — a wrapped user message (Messages.kt).
-    is BranchSummaryEntry -> createBranchSummaryMessage(
-        entry.summary,
-        entry.fromId,
-        entry.timestamp
-    )
-
-    is CompactionEntry -> createCompactionSummaryMessage(
-        entry.summary,
-        entry.tokensBefore,
-        entry.timestamp
-    )
-
-    is ModelChangeEntry, is ThinkingLevelEntry, is RawEntry, is ContextEditEntry -> null
-}
 
 /**
  * Compaction entries contribute no message: their stored summary re-enters

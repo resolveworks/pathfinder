@@ -4,9 +4,9 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import works.resolve.pathfinder.ai.AssistantMessage
@@ -21,11 +21,11 @@ import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.utils.MAX_SAFE_INTEGER
 import works.resolve.pathfinder.ai.utils.calculateContextTokens
+import works.resolve.pathfinder.codingagent.core.BranchSummaryEntry
 import works.resolve.pathfinder.codingagent.core.MessageEntry
 import works.resolve.pathfinder.codingagent.core.SessionEntry
 import works.resolve.pathfinder.codingagent.core.buildSessionProjection
 import works.resolve.pathfinder.codingagent.core.createBranchSummaryMessage
-import works.resolve.pathfinder.codingagent.core.createCompactionSummaryMessage
 
 class CompactionTest {
 
@@ -108,7 +108,7 @@ class CompactionTest {
     }
 
     @Test
-    fun `both cut walks can reach a budget wider than Int`() {
+    fun `projected cut walk can reach a budget wider than Int`() {
         // Reuse the same text: 16 messages of 2^27 estimated tokens reach 2^31.
         val chunk = TextContent("x".repeat(65_536))
         val message = UserMessage(content = List(8_192) { chunk })
@@ -119,7 +119,6 @@ class CompactionTest {
         val budget = 2_147_483_648L
         val expected = CutPointResult(1, -1, false)
 
-        assertEquals(expected, findCutPoint(entries, 0, entries.size, budget))
         assertEquals(
             expected,
             findProjectedCutPoint(projectedEntries, 0, projectedEntries.size, budget)
@@ -127,167 +126,89 @@ class CompactionTest {
     }
 
     @Test
-    fun `finds a cut point based on token differences`() {
-        val entries = mutableListOf<SessionEntry>()
-        var parentId: String? = null
-        for (i in 0 until 10) {
-            val user = createMessageEntry(createUserMessage("User $i"), parentId)
-            entries.add(user)
-            val assistant = createMessageEntry(
-                createAssistantMessage("Assistant $i", createMockUsage(0, 100, (i + 1) * 1000, 0)),
-                user.id
-            )
-            entries.add(assistant)
-            parentId = assistant.id
-        }
-
-        val result = findCutPoint(entries, 0, entries.size, 2500)
-        assertTrue(entries[result.firstKeptEntryIndex] is MessageEntry)
-    }
-
-    @Test
-    fun `covers cut-point and turn-start edge cases`() {
-        val thinking = works.resolve.pathfinder.codingagent.core.ThinkingLevelEntry(
-            id = createId(),
-            parentId = null,
-            timestamp = nextId.toLong(),
-            thinkingLevel = "high"
+    fun `keeps the tool call before oversized trailing tool results`() {
+        val oldUser = createMessageEntry(createUserMessage("old history"))
+        val oldAssistant = createMessageEntry(createAssistantMessage("old answer"), oldUser.id)
+        val currentUser =
+            createMessageEntry(createUserMessage("read the large file"), oldAssistant.id)
+        val toolCall = createMessageEntry(
+            createAssistantMessage("").copy(
+                content = listOf(
+                    ToolCall("call-1", "read", buildJsonObject { put("path", "big.txt") })
+                ),
+                stopReason = StopReason.TOOL_USE
+            ),
+            currentUser.id
         )
-        val modelChange = works.resolve.pathfinder.codingagent.core.ModelChangeEntry(
-            id = createId(),
-            parentId = thinking.id,
-            timestamp = nextId.toLong(),
-            provider = "openai",
-            modelId = "gpt-4"
-        )
-        assertEquals(
-            CutPointResult(firstKeptEntryIndex = 0, turnStartIndex = -1, isSplitTurn = false),
-            findCutPoint(listOf<SessionEntry>(thinking, modelChange), 0, 2, 1)
-        )
-
-        val branchSummary = works.resolve.pathfinder.codingagent.core.BranchSummaryEntry(
-            id = createId(),
-            parentId = modelChange.id,
-            timestamp = nextId.toLong(),
-            fromId = "branch",
-            summary = "branch summary"
-        )
-        assertEquals(1, findTurnStartIndex(listOf(thinking, branchSummary), 1, 0))
-        assertEquals(-1, findTurnStartIndex(listOf(thinking, modelChange), 1, 0))
-
-        assertEquals(0, findCutPoint(listOf(thinking, branchSummary), 0, 2, 1).firstKeptEntryIndex)
-
         val toolResult = createMessageEntry(
-            ToolResultMessage(
-                toolCallId = "call-1",
-                toolName = "read",
-                content = listOf(TextContent("tool output"))
-            )
-        )
-        assertEquals(
-            CutPointResult(firstKeptEntryIndex = 0, turnStartIndex = -1, isSplitTurn = false),
-            findCutPoint(listOf(toolResult), 0, 1, 1)
+            ToolResultMessage("call-1", "read", listOf(TextContent("x".repeat(8000)))),
+            toolCall.id
         )
 
-        val assistantOnly = createMessageEntry(createAssistantMessage("assistant"))
-        assertEquals(-1, findTurnStartIndex(listOf(assistantOnly), 0, 0))
-
-        val user = createMessageEntry(createUserMessage("user"))
-        val assistant = createMessageEntry(createAssistantMessage("assistant"), user.id)
-        val result = findCutPoint(listOf(user, assistant), 0, 2, 1)
-        assertEquals(0, result.turnStartIndex)
-        assertTrue(result.isSplitTurn)
-    }
-
-    @Test
-    fun `never cuts immediately after a compaction entry`() {
-        val user = createMessageEntry(createUserMessage("user"))
-        val compaction = works.resolve.pathfinder.codingagent.core.CompactionEntry(
-            id = createId(),
-            parentId = user.id,
-            timestamp = nextId.toLong(),
-            summary = "summary",
-            firstKeptEntryId = user.id,
-            tokensBefore = 1234
+        val result = prepareCompaction(
+            listOf(oldUser, oldAssistant, currentUser, toolCall, toolResult),
+            DEFAULT_COMPACTION_SETTINGS.copy(keepRecentTokens = 1000)
         )
-        val assistant = createMessageEntry(createAssistantMessage("assistant"), compaction.id)
-        assertEquals(
-            2,
-            findCutPoint(
-                listOf<SessionEntry>(user, compaction, assistant),
-                0,
-                3,
-                1
-            ).firstKeptEntryIndex
-        )
+        val preparation = assertNotNull((result as CompactionResult.Ok).value)
+        assertEquals(toolCall.id, preparation.firstKeptEntryId)
+        assertTrue(preparation.isSplitTurn)
+        assertEquals(listOf(oldUser.message, oldAssistant.message), preparation.messagesToSummarize)
+        assertEquals(listOf(currentUser.message), preparation.turnPrefixMessages)
     }
 
     @Test
     fun `system messages count tokens but are never cut points`() {
-        val system = createMessageEntry(
-            SystemMessage(content = listOf(TextContent("x".repeat(4000))))
-        )
-        val user0 = createMessageEntry(createUserMessage("a"), system.id)
-        val user1 = createMessageEntry(createUserMessage("b"), user0.id)
-        val assistant = createMessageEntry(createAssistantMessage("c"), user1.id)
-        val entries = listOf<SessionEntry>(system, user0, user1, assistant)
-
-        val result = findCutPoint(entries, 0, entries.size, 100)
-
-        // The system entry is counted by pi's estimator but is not a cut
-        // candidate (pi's cut-point switch omits system), so the cut stays at
-        // the first cut point rather than the system entry.
-        assertEquals(1, result.firstKeptEntryIndex)
-        assertEquals(user0.id, entries[result.firstKeptEntryIndex].id)
-    }
-
-    @Test
-    fun `summary entries estimate summary length over 4`() {
-        val summary = "x".repeat(401)
-        val compaction = works.resolve.pathfinder.codingagent.core.CompactionEntry(
-            id = createId(),
-            parentId = null,
-            timestamp = nextId.toLong(),
-            summary = summary,
-            firstKeptEntryId = "",
-            tokensBefore = 0
-        )
-        val branch = works.resolve.pathfinder.codingagent.core.BranchSummaryEntry(
-            id = createId(),
-            parentId = null,
-            timestamp = nextId.toLong(),
-            fromId = "branch",
-            summary = summary
-        )
-        assertEquals(101, estimateEntryTokens(compaction))
-        assertEquals(101, estimateEntryTokens(branch))
-        // The wrapped user-message projection overestimates both.
-        assertTrue(estimateTokens(createBranchSummaryMessage(summary, "from", 1L)) > 101)
-        assertTrue(estimateTokens(createCompactionSummaryMessage(summary, 0, 1L)) > 101)
-    }
-
-    @Test
-    fun `cut walk counts summary entries at summary length over 4`() {
-        val summary = "x".repeat(400) // 100 tokens at summary/4
-        val wrappedTokens = estimateTokens(createBranchSummaryMessage(summary, "from", 1L))
         val user0 = createMessageEntry(createUserMessage("a"))
-        val branch = works.resolve.pathfinder.codingagent.core.BranchSummaryEntry(
+        val system = createMessageEntry(
+            SystemMessage(content = listOf(TextContent("x".repeat(4000)))),
+            user0.id
+        )
+        val user1 = createMessageEntry(createUserMessage("b"), system.id)
+
+        val result = prepareCompaction(
+            listOf(user0, system, user1),
+            DEFAULT_COMPACTION_SETTINGS.copy(keepRecentTokens = 100)
+        )
+        val preparation = assertNotNull((result as CompactionResult.Ok).value)
+        assertEquals(user1.id, preparation.firstKeptEntryId)
+        assertEquals(listOf(user0.message), preparation.messagesToSummarize)
+        assertEquals(1002, preparation.tokensBefore)
+    }
+
+    @Test
+    fun `budgets a branch summary by raw length but passes its wrapper to summarization`() {
+        val user0 = createMessageEntry(createUserMessage("a"))
+        val branch = BranchSummaryEntry(
             id = createId(),
             parentId = user0.id,
             timestamp = nextId.toLong(),
             fromId = "gone",
-            summary = summary
+            summary = "x".repeat(400)
         )
         val user1 = createMessageEntry(createUserMessage("b"), branch.id)
         val entries = listOf<SessionEntry>(user0, branch, user1)
 
-        // Budget set to the wrapped projection's estimate: the entry-level
-        // summary/4 count keeps the walk (1 + 100 + 1) under budget, so the
-        // cut stays at the first cut point instead of landing on the summary
-        // entry as the wrapped estimate would.
-        val result = findCutPoint(entries, 0, entries.size, wrappedTokens.toLong())
+        // The entire conversation is 1 + 100 + 1 tokens before provider conversion.
+        assertEquals(
+            CompactionResult.Ok(null),
+            prepareCompaction(entries, DEFAULT_COMPACTION_SETTINGS.copy(keepRecentTokens = 103))
+        )
+        val cutAtSummary =
+            prepareCompaction(entries, DEFAULT_COMPACTION_SETTINGS.copy(keepRecentTokens = 101))
+        assertEquals(branch.id, (cutAtSummary as CompactionResult.Ok).value?.firstKeptEntryId)
 
-        assertEquals(0, result.firstKeptEntryIndex)
+        val result =
+            prepareCompaction(entries, DEFAULT_COMPACTION_SETTINGS.copy(keepRecentTokens = 1))
+        val preparation = assertNotNull((result as CompactionResult.Ok).value)
+        assertEquals(user1.id, preparation.firstKeptEntryId)
+        assertEquals(102, preparation.tokensBefore)
+        assertEquals(
+            listOf(
+                user0.message,
+                createBranchSummaryMessage(branch.summary, branch.fromId, branch.timestamp)
+            ),
+            preparation.messagesToSummarize
+        )
     }
 
     @Test
@@ -316,21 +237,9 @@ class CompactionTest {
         assertTrue(estimateTokens(UserMessage.ofText("plain user")) > 0)
         assertTrue(estimateTokens(assistantWithThinkingAndTool) > 0)
         assertTrue(estimateTokens(toolResultWithImage) > 1000)
-        // System content is counted at chars/4 (see estimateTokens in
-        // Compaction.kt); custom roles have no pathfinder counterpart, and the
-        // summary roles are estimated from their entries (estimateEntryTokens)
-        // — the wrapped user-message projections asserted here keep the
-        // message-level chars/4 estimate.
         assertEquals(
             1000,
             estimateTokens(SystemMessage(content = listOf(TextContent("x".repeat(4000)))))
-        )
-        assertTrue(estimateTokens(createBranchSummaryMessage("branch", "x", timestamp = 1L)) > 0)
-        assertTrue(
-            estimateTokens(
-                createCompactionSummaryMessage("compact", tokensBefore = 123, timestamp = 1L)
-            ) >
-                0
         )
 
         assertEquals(

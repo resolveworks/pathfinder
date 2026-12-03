@@ -383,6 +383,8 @@ private fun projectContextEntry(entry: SessionEntry, edit: ContextEditEntry?): L
     val messages = sessionEntryToContextMessages(entry)
     if (edit == null) return messages
     val replacement = edit.replacement ?: return emptyList()
+    // Wrapping summaries as user messages for the provider doesn't make them editable.
+    if (entry !is MessageEntry) return messages
     val content = when (val value = replacement.content) {
         is ContextEditableContent.Text -> listOf(TextContent(value.text))
         is ContextEditableContent.Blocks -> value.content
