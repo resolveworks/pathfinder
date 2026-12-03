@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonObject
 import works.resolve.pathfinder.ai.ConstrainedSamplingConfig
 import works.resolve.pathfinder.ai.SystemMessage
 import works.resolve.pathfinder.ai.Tool
+import works.resolve.pathfinder.ai.ToolReference
 
 class TranscriptTest {
 
@@ -78,6 +79,22 @@ class TranscriptTest {
     }
 
     @Test
+    fun toolStateChangesTreatChangedDefinitionsAsRemovalPlusAddition() {
+        val a = tool().copy(name = "a")
+        val b = tool().copy(name = "b")
+        val changedB = b.copy(description = "changed")
+        val c = tool().copy(name = "c")
+        assertEquals(
+            ToolStateChanges(listOf(changedB, c), listOf(ToolReference("a"), ToolReference("b"))),
+            getToolStateChanges(listOf(a, b), listOf(changedB, c))
+        )
+        assertEquals(
+            ToolStateChanges(emptyList(), emptyList()),
+            getToolStateChanges(listOf(a), listOf(a.copy()))
+        )
+    }
+
+    @Test
     fun resolveTranscriptToolsFoldsUpToTheLastNonAdditiveChange() {
         fun named(name: String, description: String = "$name tool") = Tool(
             name = name,
@@ -91,7 +108,7 @@ class TranscriptTest {
             SystemMessage(content = emptyList(), toolsAdded = listOf(base, drop), timestamp = 0),
             SystemMessage(
                 content = emptyList(),
-                toolsRemoved = listOf(works.resolve.pathfinder.ai.ToolReference("drop_tool")),
+                toolsRemoved = listOf(ToolReference("drop_tool")),
                 timestamp = 1
             ),
             SystemMessage(content = emptyList(), toolsAdded = listOf(drop), timestamp = 2),

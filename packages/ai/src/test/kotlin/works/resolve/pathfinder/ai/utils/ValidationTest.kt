@@ -401,6 +401,26 @@ class ValidationTest {
     }
 
     @Test
+    fun rejectsAnUnresolvedRefOnlyWhenItsPropertyIsPresent() {
+        val tool = Tool(
+            "echo",
+            "Echo tool",
+            Json.parseToJsonElement(
+                """{"type":"object","properties":{"t":{"${'$'}ref":"#/definitions/Missing"}}}"""
+            )
+        )
+        val empty = buildJsonObject {}
+        assertEquals(empty, validate(tool, empty))
+        val error = assertFailsWith<IllegalArgumentException> {
+            validate(tool, buildJsonObject { put("t", 1) })
+        }
+        assertEquals(
+            "  - t: unresolved reference #/definitions/Missing",
+            error.message?.lineSequence()?.elementAt(1)
+        )
+    }
+
+    @Test
     fun rejectsUnsupportedSchemaKeywordsLoudly() {
         val error = assertFailsWith<IllegalArgumentException> {
             validateValue("""{"type":"object","unevaluatedProperties":false}""", "{}")

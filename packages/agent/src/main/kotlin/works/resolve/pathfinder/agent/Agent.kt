@@ -32,7 +32,6 @@ import works.resolve.pathfinder.ai.utils.ClientIdentity
 import works.resolve.pathfinder.ai.utils.createInitialSystemMessage
 import works.resolve.pathfinder.ai.utils.getCurrentSystemMessage
 import works.resolve.pathfinder.ai.utils.getCurrentSystemPrompt
-import works.resolve.pathfinder.ai.utils.toToolDeclaration
 
 /** pi's PendingMessageQueue: mode-aware FIFO of messages awaiting delivery. */
 private class PendingMessageQueue(initialMode: QueueMode) {
@@ -153,7 +152,7 @@ class Agent(
             messages =
                 createInitialSystemMessage(
                     systemPrompt,
-                    tools.map { toToolDeclaration(it.definition) }
+                    tools.map { it.definition }
                 )?.let(::listOf) ?: emptyList(),
             tools = tools.toList()
         )

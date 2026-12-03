@@ -1,6 +1,7 @@
 package works.resolve.pathfinder.ai.utils
 
 import java.math.BigDecimal
+import java.math.BigInteger
 import java.math.MathContext
 import java.math.RoundingMode
 
@@ -56,10 +57,6 @@ private fun shortestRoundTrip(value: Double): BigDecimal {
  * to 0, accepts signed decimal/exponent literals, unsigned `0x`/`0o`/`0b`
  * radix literals, and `Infinity`/`NaN`; returns null where JS yields NaN.
  * JS rejects Java-only forms (`5f`, `5d`, hex-float, signed radix).
- *
- * Divergence, adversarial-only: radix literals longer than a double's
- * precision round per digit instead of once, so extreme literals can differ
- * in the last ulp from JS's single rounding.
  */
 fun jsParseNumberOrNull(raw: String): Double? {
     val text = trimJsWhitespace(raw)
@@ -69,18 +66,13 @@ fun jsParseNumberOrNull(raw: String): Double? {
         "-Infinity" -> return Double.NEGATIVE_INFINITY
         "NaN" -> return null
     }
-    radixLiteral.matchEntire(text)?.let { match ->
-        val literal = match.groupValues[1]
-        val radix = when (literal[1].lowercaseChar()) {
+    if (radixLiteral.matches(text)) {
+        val radix = when (text[1].lowercaseChar()) {
             'x' -> 16
             'o' -> 8
             else -> 2
         }
-        var value = 0.0
-        for (char in literal.substring(2)) {
-            value = value * radix + Character.digit(char, radix)
-        }
-        return value
+        return BigInteger(text.substring(2), radix).toDouble()
     }
     return if (decimalLiteral.matches(text)) text.toDoubleOrNull() else null
 }
@@ -115,7 +107,7 @@ fun trimJsWhitespaceEnd(raw: String): String {
 private fun isJsWhitespace(c: Char): Boolean =
     c in '\u0009'..'\u000D' || Character.isSpaceChar(c) || c == '\uFEFF'
 
-private val radixLiteral = Regex("""(0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+)""")
+private val radixLiteral = Regex("""0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+""")
 
 private val decimalLiteral = Regex("""[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?""")
 

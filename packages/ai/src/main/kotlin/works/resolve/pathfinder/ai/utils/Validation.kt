@@ -1,7 +1,5 @@
 package works.resolve.pathfinder.ai.utils
 
-import java.util.Collections
-import java.util.WeakHashMap
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -9,24 +7,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.ToolCall
-
-/**
- * One compiled validator per schema, as pi's `getValidator` WeakMap: tool
- * schemas are long-lived, so entries disappear with their tools. pi-ai
- * compiles with `formats`, `coerce: true` and `unresolvedRefs: "reject"`.
- */
-private val validatorCache = Collections.synchronizedMap(
-    WeakHashMap<JsonElement, SchemaValidator>()
-)
-
-private fun getValidator(schema: JsonElement): SchemaValidator {
-    synchronized(validatorCache) {
-        validatorCache[schema]?.let { return it }
-    }
-    val validator = SchemaValidator(schema, SchemaFormats.checks, UnresolvedRefs.REJECT)
-    synchronized(validatorCache) { validatorCache[schema] = validator }
-    return validator
-}
 
 /** A pi-schema error path (a JSON Pointer) as the dotted path the model sees. */
 private fun formatValidationPath(pointer: String): String {
@@ -58,7 +38,8 @@ fun validateToolArguments(tool: Tool, toolCall: ToolCall): JsonObject {
             "Tool \"${tool.name}\" parameters must be a JSON Schema object"
         )
     }
-    val validator = getValidator(schema)
+    // A JVM WeakHashMap cannot mirror pi's WeakMap: the validator strongly retains its schema.
+    val validator = SchemaValidator(schema, SchemaFormats.checks, UnresolvedRefs.REJECT)
     // A copy, so tools that modify their arguments never modify the tool call in the transcript.
     return when (val result = validator.parse(structuredClone(toolCall.arguments))) {
         is SchemaParseResult.Valid ->

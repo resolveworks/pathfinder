@@ -129,30 +129,10 @@ fun resolveTranscript(
     collapseSystemMessages(context)
 }
 
-/**
- * Strip executable and display-only fields from a tool before transcript comparison or
- * persistence.
- */
-fun toToolDeclaration(tool: Tool): Tool = Tool(
-    name = tool.name,
-    description = tool.description,
-    parameters = lenientJson.parseToJsonElement(
-        lenientJson.encodeToString(JsonElement.serializer(), tool.parameters)
-    ),
-    constrainedSampling = tool.constrainedSampling
-)
-
-/**
- * Whether two tools declare the same interface to the model.
- *
- * Both sides go through [toToolDeclaration] first: the JSON round-trip drops the
- * schema metadata keys (TypeBox's non-enumerable kind marks) and absent fields a
- * structural comparison would see, and builds both objects with the same key order,
- * so comparing the serialized declarations is exact. This avoids deep-equality over provider-shaped schemas.
- */
+/** Compare serialized declarations: unlike [JsonObject] equality, key order matters. */
 fun declarationsEqual(left: Tool, right: Tool): Boolean =
-    lenientJson.encodeToString(JsonElement.serializer(), toolToJson(toToolDeclaration(left))) ==
-        lenientJson.encodeToString(JsonElement.serializer(), toolToJson(toToolDeclaration(right)))
+    lenientJson.encodeToString(JsonElement.serializer(), toolToJson(left)) ==
+        lenientJson.encodeToString(JsonElement.serializer(), toolToJson(right))
 
 data class ToolStateChanges(val toolsAdded: List<Tool>, val toolsRemoved: List<ToolReference>)
 
@@ -164,7 +144,7 @@ fun getToolStateChanges(previous: List<Tool>, current: List<Tool>): ToolStateCha
         toolsAdded = current.filter { tool ->
             val previousTool = previousTools[tool.name]
             previousTool == null || !declarationsEqual(previousTool, tool)
-        }.map(::toToolDeclaration),
+        },
         toolsRemoved = previous.filter { tool ->
             val currentTool = currentTools[tool.name]
             currentTool == null || !declarationsEqual(tool, currentTool)

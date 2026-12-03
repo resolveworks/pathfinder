@@ -43,6 +43,14 @@ class JsNumbersTest {
     }
 
     @Test
+    fun `Number rounds a radix literal once while parseFloat stops at the prefix`() {
+        val literal = "0x2000000000000101"
+        // Just above the midpoint; per-digit rounding would lose the final bit and round down.
+        assertEquals(0x2000000000000200L.toDouble(), jsParseNumberOrNull(literal))
+        assertEquals(0.0, jsParseFloatOrNull(literal))
+    }
+
+    @Test
     fun `jsParseFloatOrNull matches JS parseFloat prefix semantics`() {
         assertEquals(42.0, jsParseFloatOrNull("42px"))
         assertEquals(42.0, jsParseFloatOrNull("  42  "))

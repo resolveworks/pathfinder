@@ -42,7 +42,6 @@ import works.resolve.pathfinder.ai.utils.getToolStateChanges
 import works.resolve.pathfinder.ai.utils.mergeClientIdentity
 import works.resolve.pathfinder.ai.utils.normalizeContext
 import works.resolve.pathfinder.ai.utils.parseStreamingJson
-import works.resolve.pathfinder.ai.utils.toToolDeclaration
 import works.resolve.pathfinder.ai.utils.validateToolArguments
 
 /**
@@ -425,7 +424,7 @@ private fun declareToolChanges(
     }
     val changes = getToolStateChanges(
         getCurrentTools(context.messages + baseline),
-        context.tools.map { toToolDeclaration(it.definition) }
+        context.tools.map { it.definition }
     )
     val unchanged = changes.toolsAdded.isEmpty() && changes.toolsRemoved.isEmpty()
 
