@@ -162,6 +162,27 @@ class BuildContextTest {
     }
 
     @Test
+    fun `projects a long history after compaction`() {
+        val entries = buildList {
+            add(msg("1", null, "user", "first"))
+            add(compaction("2", "1", "summary", "1"))
+            var parentId = "2"
+            repeat(200_000) { index ->
+                val id = "bulk-$index"
+                add(thinkingLevel(id, parentId, "high"))
+                parentId = id
+            }
+            add(msg("last", parentId, "user", "last"))
+        }
+
+        val projection = buildSessionProjection(entries)
+        assertEquals(entries.size, projection.entries.size)
+        assertEquals("high", projection.thinkingLevel)
+        assertEquals(listOf("first", "last"), projection.messages.drop(1).map(::text))
+        assertTrue("summary" in text(projection.messages.first()))
+    }
+
+    @Test
     fun `handles compaction keeping from first message`() {
         val entries = listOf(
             msg("1", null, "user", "first"),

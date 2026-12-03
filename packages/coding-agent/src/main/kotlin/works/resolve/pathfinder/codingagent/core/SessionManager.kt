@@ -3,7 +3,6 @@ package works.resolve.pathfinder.codingagent.core
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
@@ -16,11 +15,14 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.time.Clock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -1213,7 +1215,6 @@ internal object JsonlCodec {
  * entries.
  */
 class SessionManager private constructor(
-    private val dir: File,
     private val clock: Clock,
     private val ioDispatcher: CoroutineDispatcher,
     private val entryIdFactory: () -> String,
@@ -1271,20 +1272,23 @@ class SessionManager private constructor(
     /** pi's openSync "wx" for the lazy creation; truncation only rewrites an adopted empty file. */
     private fun writeFullFileLocked(exclusive: Boolean) {
         try {
-            dir.mkdirs()
+            val path = sessionFile!!.toPath()
+            path.parent?.let { Files.createDirectories(it) }
             val options = if (exclusive) {
-                setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+                arrayOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
             } else {
-                setOf(
+                arrayOf(
                     StandardOpenOption.CREATE,
                     StandardOpenOption.WRITE,
                     StandardOpenOption.TRUNCATE_EXISTING
                 )
             }
-            Files.newByteChannel(sessionFile!!.toPath(), options).use { channel ->
-                val out = StringBuilder(JsonlCodec.encodeHeaderLine(header))
-                for (entry in byId.values) out.append(encodeLine(entry))
-                channel.write(ByteBuffer.wrap(out.toString().toByteArray(StandardCharsets.UTF_8)))
+            Files.newOutputStream(
+                path,
+                *options
+            ).bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+                writer.write(JsonlCodec.encodeHeaderLine(header))
+                for (entry in byId.values) writer.write(encodeLine(entry))
             }
         } catch (e: Exception) {
             throw SessionError(SessionErrorCode.STORAGE, "Failed to create session file", e)
@@ -1622,7 +1626,7 @@ class SessionManager private constructor(
             val timestamp = clock.now().toEpochMilliseconds()
             val header = JsonlCodec.SessionHeader(id, timestamp)
             val file = File(dir, JsonlCodec.sessionFileName(timestamp, id))
-            return SessionManager(dir, clock, ioDispatcher, entryIdFactory, header, file, false)
+            return SessionManager(clock, ioDispatcher, entryIdFactory, header, file, false)
         }
 
         /** Loaded file state: header plus entries. */
@@ -1639,34 +1643,44 @@ class SessionManager private constructor(
          * signals a torn tail the caller may repair by appending the
          * missing newline.
          */
-        private fun loadFile(file: File): Pair<LoadedFile?, Boolean> {
+        private suspend fun loadFile(file: File): Pair<LoadedFile?, Boolean> {
             if (!file.exists()) return null to false
-            val text = file.readText(StandardCharsets.UTF_8)
-            var tornTail = false
-            if (!text.endsWith("\n")) {
-                val lastNewline = text.lastIndexOf('\n')
-                val pending = if (lastNewline == -1) text else text.substring(lastNewline + 1)
-                if (pending.isNotEmpty()) tornTail = true
-            }
+            val context = currentCoroutineContext()
             var header: JsonlCodec.SessionHeader? = null
             val entries = ArrayList<SessionEntry>()
-            // pi splits on \n only; a stray \r inside a line is JSON
-            // whitespace, not a line break — a \r-joined pair is one
-            // unparsable line, skipped whole.
-            for (line in text.split('\n')) {
-                val parsed = JsonlCodec.parseLine(line) ?: continue
+            fun acceptLine(line: String): Boolean {
+                val parsed = JsonlCodec.parseLine(line) ?: return true
                 if (header == null) {
-                    // Header-first validation: a non-header first valid
-                    // line makes the whole file invalid.
-                    if (parsed !is JsonlCodec.Line.Header) return null to false
+                    if (parsed !is JsonlCodec.Line.Header) return false
                     header = parsed.header
-                } else {
-                    when (parsed) {
-                        is JsonlCodec.Line.Header -> Unit
-                        is JsonlCodec.Line.Entry -> entries.add(parsed.entry)
+                } else if (parsed is JsonlCodec.Line.Entry) {
+                    entries.add(parsed.entry)
+                }
+                return true
+            }
+
+            // BufferedReader.readLine would also split on bare CR. Scan each
+            // newly decoded chunk once, even when a line spans many chunks.
+            val pending = StringBuilder()
+            file.reader(StandardCharsets.UTF_8).use { reader ->
+                val buffer = CharArray(8192)
+                while (true) {
+                    val count = reader.read(buffer)
+                    context.ensureActive()
+                    if (count < 0) break
+                    var start = 0
+                    for (i in 0 until count) {
+                        if (buffer[i] != '\n') continue
+                        pending.append(buffer, start, i - start)
+                        if (!acceptLine(pending.toString())) return null to false
+                        pending.setLength(0)
+                        start = i + 1
                     }
+                    pending.append(buffer, start, count - start)
                 }
             }
+            val tornTail = pending.isNotEmpty()
+            if (tornTail && !acceptLine(pending.toString())) return null to false
             return header?.let { LoadedFile(it, entries) } to tornTail
         }
 
@@ -1686,6 +1700,7 @@ class SessionManager private constructor(
         ): SessionManager = withContext(ioDispatcher) {
             val fileExists = file.exists()
             val (loaded, tornTail) = loadFile(file)
+            ensureActive()
             if (loaded == null && fileExists && file.length() > 0) {
                 throw SessionError(
                     SessionErrorCode.INVALID_ENTRY,
@@ -1706,7 +1721,6 @@ class SessionManager private constructor(
                 val id = idFactory()
                 assertValidSessionId(id)
                 SessionManager(
-                    file.parentFile,
                     clock,
                     ioDispatcher,
                     entryIdFactory,
@@ -1716,7 +1730,6 @@ class SessionManager private constructor(
                 )
             } else {
                 SessionManager(
-                    file.parentFile,
                     clock,
                     ioDispatcher,
                     entryIdFactory,
@@ -1767,21 +1780,22 @@ class SessionManager private constructor(
         }
 
         /**
-         * pi's buildSessionInfo: one streamed pass over the file, decoding
-         * line by line. Unlike [loadFile], never materializes the whole
-         * file; a file whose first valid line is not the header, or that
-         * fails to read, reads as null so one bad file cannot hide the
-         * others.
+         * Only retain listing metadata, not the session tree. A non-session
+         * or unreadable file reads as null so it cannot hide other sessions.
          */
         suspend fun buildSessionInfo(
             file: File,
             ioDispatcher: CoroutineDispatcher = Dispatchers.IO
         ): SessionInfo? = withContext(ioDispatcher) {
+            val context = currentCoroutineContext()
             try {
-                file.bufferedReader(StandardCharsets.UTF_8).useLines {
-                    buildSessionInfoFromLines(it, file)
-                }
+                file.bufferedReader(StandardCharsets.UTF_8).useLines { lines ->
+                    buildSessionInfoFromLines(lines.onEach { context.ensureActive() }, file)
+                }.also { context.ensureActive() }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
+                context.ensureActive()
                 null
             }
         }

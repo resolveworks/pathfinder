@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -92,6 +93,24 @@ class SessionManagerTest {
     }
 
     @Test
+    fun `create and opening a missing path defer directory creation until writing`() = runTest {
+        val dir = createTempDirectory()
+        val createdDir = File(dir, "create/nested")
+        val openedFile = File(dir, "open/nested/exact.jsonl")
+        val created = manager(createdDir)
+        val opened = SessionManager.open(openedFile, clock, ioDispatcher = testDispatcher())
+
+        for (session in listOf(created, opened)) {
+            session.appendModelChange("zai", "glm-4.6")
+            val file = session.getSessionFile()!!
+            assertFalse(file.parentFile!!.exists())
+            session.appendMessage(user("hello"))
+            assertEquals(3, file.readLines().size)
+        }
+        assertEquals(openedFile, opened.getSessionFile())
+    }
+
+    @Test
     fun `later entries append without rewriting earlier ones`() = runTest {
         val dir = createTempDirectory()
         val m = manager(dir)
@@ -146,6 +165,37 @@ class SessionManagerTest {
         val reopened = SessionManager.open(file, clock, ioDispatcher = testDispatcher())
         assertEquals(2, reopened.getEntries().size)
         assertTrue(file.readText().endsWith("\n"))
+    }
+
+    @Test
+    fun `open decodes a long unicode line and repairs an unterminated final line`() = runTest {
+        val file = File(createTempDirectory(), "large.jsonl")
+        val text = "café🌍".repeat(150_000)
+        val header = JsonlCodec.encodeHeaderLine(JsonlCodec.SessionHeader("large", 0L))
+        val first = JsonlCodec.encodeEntryLine(MessageEntry("a", null, 0L, user(text)))
+        val last = JsonlCodec.encodeEntryLine(MessageEntry("b", "a", 0L, user("tail")))
+        file.writeText(header + first + last.removeSuffix("\n"))
+
+        val opened = SessionManager.open(file, clock, ioDispatcher = testDispatcher())
+
+        assertEquals(listOf("a", "b"), opened.getBranch().map { it.id })
+        val firstMessage = assertIs<UserMessage>(opened.buildSessionContext().messages.first())
+        assertEquals(listOf(TextContent(text)), firstMessage.content)
+        assertEquals(header + first + last, file.readText())
+    }
+
+    @Test
+    fun `listing skips a large file with a non-session first entry`() = runTest {
+        val dir = createTempDirectory()
+        val entry = JsonlCodec.encodeEntryLine(MessageEntry("a", null, 0L, user("not a session")))
+        File(dir, "zzz.jsonl").writeText(entry + "x".repeat(1024 * 1024))
+        val valid = manager(dir)
+        valid.appendMessage(user("list me"))
+
+        val info = SessionManager.list(dir, ioDispatcher = testDispatcher()).single()
+
+        assertEquals(valid.getSessionId(), info.id)
+        assertEquals("list me", info.firstMessage)
     }
 
     @Test
