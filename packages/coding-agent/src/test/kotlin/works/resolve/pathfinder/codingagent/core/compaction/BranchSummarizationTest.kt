@@ -95,7 +95,7 @@ class BranchSummarizationTest {
         val root = messageEntry(user("root"))
         val session = sessionOf(listOf(root), root.id)
         val result =
-            collectEntriesForBranchSummary(session, oldLeafId = null, targetId = root.id)
+            collectEntriesForBranchSummary(session, oldLeafId = null, newLeafId = root.id)
         assertTrue(result.entries.isEmpty())
         assertNull(result.commonAncestorId)
     }
@@ -109,7 +109,7 @@ class BranchSummarizationTest {
         val session = sessionOf(listOf(root, a1, a2, b1), b1.id)
 
         val result =
-            collectEntriesForBranchSummary(session, oldLeafId = a2.id, targetId = b1.id)
+            collectEntriesForBranchSummary(session, oldLeafId = a2.id, newLeafId = b1.id)
 
         assertEquals(root.id, result.commonAncestorId)
         assertEquals(listOf<SessionEntry>(a1, a2), result.entries)
@@ -123,10 +123,24 @@ class BranchSummarizationTest {
         val session = sessionOf(listOf(root, a1, a2), a2.id)
 
         val result =
-            collectEntriesForBranchSummary(session, oldLeafId = a2.id, targetId = a1.id)
+            collectEntriesForBranchSummary(session, oldLeafId = a2.id, newLeafId = a1.id)
 
         assertEquals(a1.id, result.commonAncestorId)
         assertEquals(listOf<SessionEntry>(a2), result.entries)
+    }
+
+    @Test
+    fun `navigating to the root summarizes the entire old branch including compaction`() {
+        val root = messageEntry(user("root"))
+        val compaction = CompactionEntry(createId(), root.id, 0L, "summary", root.id, 100)
+        val reply = messageEntry(assistant("reply"), compaction.id)
+        val entries = listOf(root, compaction, reply)
+        val session = sessionOf(entries, reply.id)
+
+        val result = collectEntriesForBranchSummary(session, oldLeafId = reply.id, newLeafId = null)
+
+        assertNull(result.commonAncestorId)
+        assertEquals(entries, result.entries)
     }
 
     @Test
@@ -136,7 +150,7 @@ class BranchSummarizationTest {
         val session = sessionOf(listOf(root, a1), a1.id)
 
         val result =
-            collectEntriesForBranchSummary(session, oldLeafId = a1.id, targetId = a1.id)
+            collectEntriesForBranchSummary(session, oldLeafId = a1.id, newLeafId = a1.id)
 
         assertEquals(a1.id, result.commonAncestorId)
         assertTrue(result.entries.isEmpty())
@@ -149,7 +163,7 @@ class BranchSummarizationTest {
         val session = sessionOf(listOf(root, orphan), root.id)
 
         val result =
-            collectEntriesForBranchSummary(session, oldLeafId = orphan.id, targetId = root.id)
+            collectEntriesForBranchSummary(session, oldLeafId = orphan.id, newLeafId = root.id)
 
         assertNull(result.commonAncestorId)
         assertEquals(listOf<SessionEntry>(orphan), result.entries)

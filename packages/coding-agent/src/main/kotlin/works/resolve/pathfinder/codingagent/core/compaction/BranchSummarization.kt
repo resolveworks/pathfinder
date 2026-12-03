@@ -36,42 +36,27 @@ data class BranchPreparation(val messages: List<Message>, val totalTokens: Int)
 data class CollectEntriesResult(val entries: List<SessionEntry>, val commonAncestorId: String?)
 
 /**
- * pi's collectEntriesForBranchSummary: the old branch's entries from
- * (exclusive) the deepest common ancestor of [oldLeafId] and [targetId]
- * down to [oldLeafId], in chronological order. Does not stop at
- * compaction boundaries — those are included and their summaries become
- * context. A dangling parentId (corrupt session file) truncates the walk
- * like pi's `if (!entry) break` instead of failing it.
+ * Entries abandoned by moving to [newLeafId], excluding the deepest common
+ * ancestor but including compactions. A null new leaf means the root, not
+ * the current branch (the default of [ReadonlySessionManager.getBranch]).
  */
 fun collectEntriesForBranchSummary(
     session: ReadonlySessionManager,
     oldLeafId: String?,
-    targetId: String
+    newLeafId: String?
 ): CollectEntriesResult {
     if (oldLeafId == null) {
         return CollectEntriesResult(entries = emptyList(), commonAncestorId = null)
     }
-    val oldPath = session.getBranch(oldLeafId).mapTo(mutableSetOf()) { it.id }
-    // The target path is root-first, so scanning it backwards finds the
-    // deepest common ancestor.
-    val targetPath = session.getBranch(targetId)
-    var commonAncestorId: String? = null
-    for (index in targetPath.indices.reversed()) {
-        if (targetPath[index].id in oldPath) {
-            commonAncestorId = targetPath[index].id
-            break
-        }
-    }
-    val entries = mutableListOf<SessionEntry>()
-    var current: String? = oldLeafId
-    while (current != null && current != commonAncestorId) {
-        val entry = session.getEntry(current) ?: break
-        entries.add(entry)
-        current = entry.parentId
-    }
-    entries.reverse()
+    val oldPath = session.getBranch(oldLeafId)
+    if (newLeafId == null) return CollectEntriesResult(oldPath, commonAncestorId = null)
 
-    return CollectEntriesResult(entries = entries, commonAncestorId = commonAncestorId)
+    val newPathIds = session.getBranch(newLeafId).mapTo(mutableSetOf()) { it.id }
+    val commonAncestor = oldPath.indexOfLast { it.id in newPathIds }
+    return CollectEntriesResult(
+        entries = oldPath.subList(commonAncestor + 1, oldPath.size),
+        commonAncestorId = oldPath.getOrNull(commonAncestor)?.id
+    )
 }
 
 private fun getMessageFromEntry(entry: SessionEntry, edit: ContextEditEntry?): Message? =
@@ -126,15 +111,16 @@ fun prepareBranchEntries(entries: List<SessionEntry>, tokenBudget: Int = 0): Bra
             if ((entry is CompactionEntry || entry is BranchSummaryEntry) &&
                 totalTokens < tokenBudget * 0.9
             ) {
-                messages.add(0, message)
+                messages.add(message)
                 totalTokens += tokens
             }
             break
         }
 
-        messages.add(0, message)
+        messages.add(message)
         totalTokens += tokens
     }
+    messages.reverse()
 
     return BranchPreparation(messages = messages, totalTokens = totalTokens)
 }
