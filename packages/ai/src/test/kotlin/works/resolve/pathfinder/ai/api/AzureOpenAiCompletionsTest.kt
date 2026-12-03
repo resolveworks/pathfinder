@@ -188,6 +188,20 @@ class AzureOpenAiCompletionsTest {
     }
 
     @Test
+    fun `uses the system role on Azure without an explicit catalog override`() {
+        val transport = FakeTransport()
+        transport.enqueueResponse(completed())
+        val model = deepSeekModel().let {
+            it.copy(compat = it.compat.copy(supportsDeveloperRole = null))
+        }
+
+        run(transport, SimpleStreamOptions(apiKey = "test-key", env = baseEnv()), model)
+
+        val first = bodyOf(transport).getValue("messages").jsonArray.first().jsonObject
+        assertEquals("system", first.getValue("role").jsonPrimitive.content)
+    }
+
+    @Test
     fun `keeps mid-conversation system messages in place`() {
         val transport = FakeTransport()
         transport.enqueueResponse(completed())
@@ -374,7 +388,6 @@ class AzureOpenAiCompletionsTest {
         val model = deepSeekModel()
         assertEquals("openai-completions", model.api)
         assertEquals("azure", model.provider)
-        assertEquals(false, model.compat.supportsDeveloperRole)
         assertEquals(false, model.compat.supportsLongCacheRetention)
         assertTrue(model.compat.supportsMidConvoSystemMessages)
         assertFalse(model.compat.requiresThinkingAsText)

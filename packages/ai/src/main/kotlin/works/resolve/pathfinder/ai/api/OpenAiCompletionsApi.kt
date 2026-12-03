@@ -85,140 +85,11 @@ import works.resolve.pathfinder.ai.utils.sanitizeSurrogates
 import works.resolve.pathfinder.ai.utils.shortHash
 import works.resolve.pathfinder.ai.utils.str
 import works.resolve.pathfinder.ai.utils.strOrNull
-import works.resolve.pathfinder.ai.utils.strictDoubleOrNull
 import works.resolve.pathfinder.ai.utils.string
-import works.resolve.pathfinder.ai.utils.stringOrNull
 import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 import works.resolve.pathfinder.ai.utils.truthyString
 import works.resolve.pathfinder.ai.utils.withCauseDetail
 import works.resolve.pathfinder.telemetry.TelemetryContext
-
-/**
- * OpenRouter structured `reasoning_details`: one of `reasoning.summary`,
- * `reasoning.encrypted`, or `reasoning.text`, streamed as deltas that
- * consecutive text/summary entries merge into while encrypted entries stay
- * opaque and discrete. Accumulated details are serialized as a JSON array into
- * the thinking block's `thinkingSignature` slot and replayed as
- * `assistantMsg.reasoning_details` on the next request.
- */
-
-private fun isReasoningDetailObject(detail: JsonElement): Boolean = detail is JsonObject
-
-private fun hasValidCommonReasoningDetailFields(detail: JsonObject): Boolean {
-    val id = detail["id"]
-    if (id != null && id !is JsonNull && id.stringOrNull() == null) return false
-    val format = detail["format"]
-    if (format != null && format !is JsonNull && format.stringOrNull() == null) return false
-    val index = detail["index"]
-    // pi guards with `typeof index === "number"`: JSON null, strings, and
-    // quoted numerals are rejected; Infinity/NaN spellings pass.
-    if (index != null && index.strictDoubleOrNull() == null) return false
-    return true
-}
-
-internal fun isOpenAiReasoningDetail(detail: JsonElement): Boolean {
-    if (!isReasoningDetailObject(detail) ||
-        !hasValidCommonReasoningDetailFields(detail as JsonObject)
-    ) {
-        return false
-    }
-    return when (detail.string("type")) {
-        "reasoning.summary" -> detail.string("summary") != null
-
-        "reasoning.encrypted" -> detail.string("data") != null
-
-        "reasoning.text" ->
-            detail.string("text") != null &&
-                (
-                    detail["signature"] == null || detail["signature"] is JsonNull ||
-                        detail.string("signature") != null
-                    )
-
-        else -> false
-    }
-}
-
-internal fun parseOpenAIReasoningDetails(signature: String?): JsonArray? {
-    if (signature == null) return null
-    val parsed = try {
-        kotlinx.serialization.json.Json.parseToJsonElement(signature)
-    } catch (_: Exception) {
-        return null
-    }
-    if (parsed !is JsonArray || parsed.size == 0 || parsed.any { !isOpenAiReasoningDetail(it) }) {
-        return null
-    }
-    return parsed
-}
-
-/** Legacy format: an encrypted detail stored on a tool call's
- * `thoughtSignature` by older assistant messages. */
-internal fun parseLegacyEncryptedReasoningDetail(signature: String?): JsonObject? {
-    if (signature == null) return null
-    val parsed = try {
-        kotlinx.serialization.json.Json.parseToJsonElement(signature)
-    } catch (_: Exception) {
-        return null
-    }
-    if (parsed !is JsonObject || !isOpenAiReasoningDetail(parsed)) return null
-    if (parsed.string("type") != "reasoning.encrypted") return null
-    val id = parsed.string("id") ?: return null
-    val data = parsed.string("data") ?: return null
-    return if (id.isNotEmpty() && data.isNotEmpty()) parsed else null
-}
-
-/** JS `??=` semantics: a present-but-null value counts as missing. */
-private fun fillMissing(
-    target: MutableMap<String, JsonElement>,
-    key: String,
-    source: Map<String, JsonElement>
-) {
-    val current = target[key]
-    if ((target.containsKey(key) && current !is JsonNull)) return
-    val value = source[key]
-    if (value != null && value !is JsonNull) target[key] = value
-}
-
-private fun fillMissingCommonReasoningDetailFields(
-    target: MutableMap<String, JsonElement>,
-    source: Map<String, JsonElement>
-) {
-    fillMissing(target, "id", source)
-    // `||=`: also replaces an empty string.
-    val targetView = JsonObject(target)
-    val format = targetView.string("format")
-    if (format == null || format.isEmpty()) {
-        JsonObject(source).string("format")?.let { target["format"] = JsonPrimitive(it) }
-    }
-    fillMissing(target, "index", source)
-}
-
-internal fun appendOpenAIReasoningDetail(
-    details: MutableList<MutableMap<String, JsonElement>>,
-    detail: Map<String, JsonElement>
-) {
-    val lastDetail = details.lastOrNull()
-    // Reads go through JsonObject views of the mutable maps (shared strict surface).
-    val view = JsonObject(detail)
-    val lastView = lastDetail?.let(::JsonObject)
-    if (view.string("type") == "reasoning.text" && lastView?.string("type") == "reasoning.text") {
-        lastDetail!!["text"] = JsonPrimitive(lastView.string("text")!! + view.string("text")!!)
-        if (lastView.string("signature") == null || lastView.string("signature")!!.isEmpty()) {
-            view.string("signature")?.let { lastDetail["signature"] = JsonPrimitive(it) }
-        }
-        fillMissingCommonReasoningDetailFields(lastDetail, detail)
-        return
-    }
-    if (view.string("type") == "reasoning.summary" &&
-        lastView?.string("type") == "reasoning.summary"
-    ) {
-        lastDetail!!["summary"] =
-            JsonPrimitive(lastView.string("summary")!! + view.string("summary")!!)
-        fillMissingCommonReasoningDetailFields(lastDetail, detail)
-        return
-    }
-    details.add(LinkedHashMap(detail))
-}
 
 data class OpenAiCompletionsOptions(
     val apiKey: String? = null,
@@ -433,6 +304,7 @@ class OpenAiCompletionsApi(
                 state.stopReason =
                     if (state.hasToolCalls()) StopReason.TOOL_USE else StopReason.STOP
             }
+            state.flagOpenRouterEmptyStop()
             if (state.stopReason == StopReason.ERROR) {
                 throw ProviderStreamException(
                     state.errorMessage ?: "Provider returned an error stop reason"
@@ -447,9 +319,7 @@ class OpenAiCompletionsApi(
             emit(AssistantMessageEvent.Done(state.stopReason, state.snapshot()))
         } catch (error: Exception) {
             if (error is CancellationException) throw error
-            // The partial error message still carries the serialized reasoning
-            // details.
-            state.applyStreamedReasoningDetails()
+            state.applyStreamedReplayData()
             val finalMessage = state.snapshot().copy(
                 stopReason = StopReason.ERROR,
                 errorMessage = formatProviderError(error)
@@ -486,7 +356,7 @@ class OpenAiCompletionsApi(
         chunk.truthyString("id")
             ?.takeIf { state.responseId == null }
             ?.let { state.responseId = it }
-        chunk["model"].stringOrNull()
+        chunk.string("model")
             ?.takeIf { it.isNotEmpty() && it != model.id && state.responseModel == null }
             ?.let { state.responseModel = it }
 
@@ -500,15 +370,7 @@ class OpenAiCompletionsApi(
             choice.obj("usage")?.let { state.usage = parseChunkUsage(it, model) }
         }
 
-        choice
-            .truthyString("finish_reason")
-            ?.let { raw ->
-                state.rawStopReason = raw
-                val (stopReason, errorMessage) = mapStopReason(raw)
-                state.stopReason = stopReason
-                if (errorMessage != null) state.errorMessage = errorMessage
-                state.hasFinishReason = true
-            }
+        state.recordFinishReason(choice)
 
         val delta = choice.obj("delta") ?: return emptyList()
 
@@ -519,8 +381,8 @@ class OpenAiCompletionsApi(
         // fields do not double-count. opencode-go stores the delta field
         // "reasoning" under the signature "reasoning_content" — the field it
         // accepts on replay.
-        for (field in OpenAiCompletionsPayload.REASONING_FIELDS) {
-            val value = delta[field].strOrNull()
+        for (field in OPENAI_COMPLETIONS_REASONING_FIELDS) {
+            val value = delta.string(field)
             if (!value.isNullOrEmpty()) {
                 val thinkingSignature =
                     if (model.provider == "opencode-go" &&
@@ -535,13 +397,9 @@ class OpenAiCompletionsApi(
             }
         }
 
-        // reasoning_details deltas keep the provider replay data in the
-        // thinking signature slot; they are not user-visible stream deltas,
-        // so no thinking_delta is emitted.
+        delta.truthyString("reasoning_opaque")?.let { events += state.appendReasoningOpaque(it) }
         delta.arr("reasoning_details")?.forEach { element ->
-            if (element is JsonObject && isOpenAiReasoningDetail(element)) {
-                state.appendReasoningDetail(LinkedHashMap(element))
-            }
+            parseOpenAiReasoningDetail(element)?.let { events += state.appendReasoningDetail(it) }
         }
 
         // Reasoning is handled before content: some proxies (e.g. LiteLLM)
@@ -569,7 +427,8 @@ class OpenAiCompletionsApi(
             ?: 0
         val cacheWriteTokens = details?.int("cache_write_tokens") ?: 0
         val outputTokens = raw.int("completion_tokens") ?: 0
-        val reasoningTokens = raw.obj("completion_tokens_details")?.int("reasoning_tokens") ?: 0
+        val reasoningTokens = raw.obj("completion_tokens_details")?.int("reasoning_tokens")
+            ?.takeUnless { it == 0 } ?: raw.int("reasoning_tokens") ?: 0
 
         // cached_tokens counts cache-read hits; do not subtract cache writes
         // from it.
@@ -588,15 +447,6 @@ class OpenAiCompletionsApi(
         } else {
             catalogUsage
         }
-    }
-
-    private fun mapStopReason(reason: String): Pair<StopReason, String?> = when (reason) {
-        "stop", "end" -> StopReason.STOP to null
-        "length" -> StopReason.LENGTH to null
-        "function_call", "tool_calls" -> StopReason.TOOL_USE to null
-        "content_filter" -> StopReason.ERROR to "Provider finish_reason: content_filter"
-        "network_error" -> StopReason.ERROR to "Provider finish_reason: network_error"
-        else -> StopReason.ERROR to "Provider finish_reason: $reason"
     }
 
     private fun formatProviderError(error: Exception): String = when (error) {
@@ -730,9 +580,13 @@ internal class StreamingState(private val model: Model, private val timestampMs:
     private val thinking = StringBuilder()
     private var thinkingSignature: String? = null
 
-    // reasoning_details are replay metadata, kept in memory during streaming
-    // and serialized once when finalized.
-    private var streamedReasoningDetails: MutableList<MutableMap<String, JsonElement>>? = null
+    // Replay metadata is serialized only when the thinking block is finalized.
+    private var streamedReasoningDetails: MutableList<JsonObject>? = null
+    private var streamedReasoningField: String? = null
+    private var streamedReasoningOpaque: String? = null
+
+    private val isOpenRouter = isOpenRouterModel(model)
+    private var nativeFinishReason: String? = null
 
     var usage: Usage = Usage()
     var stopReason: StopReason = StopReason.PENDING
@@ -748,6 +602,44 @@ internal class StreamingState(private val model: Model, private val timestampMs:
 
     fun markDone() {
         done = true
+    }
+
+    fun recordFinishReason(choice: JsonObject) {
+        if (isOpenRouter) {
+            // A trailing chunk may repeat finish_reason without the native reason.
+            nativeFinishReason = choice.truthyString("native_finish_reason") ?: nativeFinishReason
+        }
+        val raw = choice.truthyString("finish_reason") ?: return
+        val (reason, error) = mapStopReason(raw)
+        val distinctNativeReason = nativeFinishReason?.takeUnless { it == raw }
+        rawStopReason = distinctNativeReason?.let { "$raw.$it" } ?: raw
+        stopReason = reason
+        if (error != null) {
+            errorMessage =
+                distinctNativeReason?.let { "$error (native_finish_reason: $it)" } ?: error
+        }
+        hasFinishReason = true
+    }
+
+    fun flagOpenRouterEmptyStop() {
+        val native = nativeFinishReason ?: return
+        if (stopReason != StopReason.STOP ||
+            !native.equals("malformed_response", ignoreCase = true)
+        ) {
+            return
+        }
+        if (trimJsWhitespace(text.toString()).isNotEmpty() || hasToolCalls()) return
+        stopReason = StopReason.ERROR
+        errorMessage = "OpenRouter returned an empty response (native_finish_reason: $native)"
+    }
+
+    private fun mapStopReason(reason: String): Pair<StopReason, String?> = when (reason) {
+        "stop", "end" -> StopReason.STOP to null
+        "length" -> StopReason.LENGTH to null
+        "function_call", "tool_calls" -> StopReason.TOOL_USE to null
+        "content_filter" -> StopReason.ERROR to "Provider finish_reason: content_filter"
+        "network_error" -> StopReason.ERROR to "Provider finish_reason: network_error"
+        else -> StopReason.ERROR to "Provider finish_reason: $reason"
     }
 
     fun start(): List<AssistantMessageEvent> = listOf(AssistantMessageEvent.Start(snapshot()))
@@ -778,6 +670,7 @@ internal class StreamingState(private val model: Model, private val timestampMs:
 
     fun appendThinking(delta: String, signature: String): List<AssistantMessageEvent> {
         val events = ensureThinkingBlock(signature)
+        streamedReasoningField = signature
         thinking.append(delta)
         invalidate(thinkingIndex)
         events.add(AssistantMessageEvent.ThinkingDelta(thinkingIndex, delta))
@@ -795,26 +688,30 @@ internal class StreamingState(private val model: Model, private val timestampMs:
         return events
     }
 
-    /**
-     * Opens the thinking block with an empty signature (overwritten at
-     * finish) and merges the delta into the accumulated reasoning details.
-     */
-    fun appendReasoningDetail(detail: MutableMap<String, JsonElement>) {
-        ensureThinkingBlock("")
-        val details = streamedReasoningDetails
-            ?: mutableListOf<MutableMap<String, JsonElement>>().also {
-                streamedReasoningDetails = it
-            }
-        appendOpenAIReasoningDetail(details, detail)
+    fun appendReasoningDetail(detail: JsonObject): List<AssistantMessageEvent> {
+        val events = ensureThinkingBlock("")
+        val details = streamedReasoningDetails ?: mutableListOf<JsonObject>().also {
+            streamedReasoningDetails = it
+        }
+        appendOpenAiReasoningDetail(details, detail)
+        return events
     }
 
-    /** Serializes the accumulated details into the thinking signature,
-     * including on the error path. */
-    fun applyStreamedReasoningDetails() {
-        streamedReasoningDetails?.let {
-            thinkingSignature = JsonArray(it.map { detail -> JsonObject(detail) }).toString()
-            if (thinkingIndex != -1) invalidate(thinkingIndex)
-        }
+    fun appendReasoningOpaque(opaque: String): List<AssistantMessageEvent> {
+        val events = ensureThinkingBlock("")
+        // Copilot replays the latest opaque segment with the concatenated reasoning text.
+        streamedReasoningOpaque = opaque
+        return events
+    }
+
+    fun applyStreamedReplayData() {
+        val signature = streamedReasoningDetails?.let {
+            CompletionsThinkingSignature.Details(JsonArray(it))
+        } ?: streamedReasoningOpaque?.let {
+            CompletionsThinkingSignature.Opaque(streamedReasoningField, it)
+        } ?: return
+        thinkingSignature = encodeThinkingSignature(signature)
+        invalidate(thinkingIndex)
     }
 
     fun appendToolCallDelta(
@@ -878,8 +775,7 @@ internal class StreamingState(private val model: Model, private val timestampMs:
 
     /** Emits the terminal event for every open block, exactly once per block. */
     fun finish(): List<AssistantMessageEvent> {
-        // Serialized reasoning details must be applied before thinking_end.
-        applyStreamedReasoningDetails()
+        applyStreamedReplayData()
         val events = mutableListOf<AssistantMessageEvent>()
         blocks.forEachIndexed { index, block ->
             when (block) {
@@ -945,9 +841,6 @@ internal class StreamingState(private val model: Model, private val timestampMs:
 }
 
 object OpenAiCompletionsPayload {
-
-    /** Reasoning delta fields some OpenAI-compatible servers use, in preference order. */
-    val REASONING_FIELDS = listOf("reasoning_content", "reasoning", "reasoning_text")
 
     fun buildRequestBody(
         model: Model,
@@ -1024,8 +917,7 @@ object OpenAiCompletionsPayload {
                     body["tool_stream"] = JsonPrimitive(true)
                 }
             }
-        } else if (hasToolHistory(context.messages)) {
-            // Some proxies require the tools param when history has tool calls.
+        } else if (compat.requiresToolsWithToolHistory && hasToolHistory(context.messages)) {
             mutableListOf()
         } else {
             null
@@ -1130,7 +1022,7 @@ object OpenAiCompletionsPayload {
                 return params.toMap()
             }
 
-            ThinkingFormat.DEEPSEEK -> {
+            ThinkingFormat.DEEPSEEK, ThinkingFormat.ANT_LING -> {
                 val params = mutableListOf<Pair<String, JsonElement>>()
                 val thinking = if (effort != null) {
                     "enabled"
@@ -1167,13 +1059,6 @@ object OpenAiCompletionsPayload {
                     effortParam()?.let { params.add(it) }
                 }
                 return params.toMap()
-            }
-
-            ThinkingFormat.ANT_LING -> {
-                if (effort == null) return null
-                // Requires an explicitly mapped string; no level-name fallback.
-                val mapped = map?.takeIf { it.isSpecified(effort) }?.forLevel(effort)
-                return mapped?.let { mapOf("reasoning" to buildJsonObject { put("effort", it) }) }
             }
 
             ThinkingFormat.BASETEN -> {
@@ -1395,9 +1280,9 @@ object OpenAiCompletionsPayload {
                 TranscriptToolSupport.NONE
             }
         )
-        val instructionRole = if (model.reasoning &&
-            compat.supportsDeveloperRole
-        ) {
+        val supportsDeveloperRole = compat.supportsDeveloperRole
+            ?: (model.provider == "openai" || model.baseUrl.contains("api.openai.com"))
+        val instructionRole = if (model.reasoning && supportsDeveloperRole) {
             "developer"
         } else {
             "system"
@@ -1628,19 +1513,11 @@ object OpenAiCompletionsPayload {
 
         val thinkingBlocks = msg.content.filter { it.type == ContentType.THINKING }
             .map { it as works.resolve.pathfinder.ai.ThinkingContent }
-        val nonEmptyThinking = thinkingBlocks.filter { it.thinking.isNotBlank() }
+        val nonEmptyThinking = thinkingBlocks.filter { trimJsWhitespace(it.thinking).isNotEmpty() }
         val toolCalls = msg.content.filter { it.type == ContentType.TOOL_CALL }
             .map { it as works.resolve.pathfinder.ai.ToolCall }
 
-        val signedReasoningDetails = thinkingBlocks.firstNotNullOfOrNull {
-            parseOpenAIReasoningDetails(it.thinkingSignature)
-        }
-        val legacyReasoningDetails = toolCalls.mapNotNull {
-            parseLegacyEncryptedReasoningDetail(it.thoughtSignature)
-        }
-        val preservedReasoningDetails: JsonElement? =
-            signedReasoningDetails
-                ?: legacyReasoningDetails.takeIf { it.isNotEmpty() }?.let { JsonArray(it) }
+        val reasoningReplay = resolveReasoningReplay(thinkingBlocks, toolCalls)
 
         if (compat.requiresThinkingAsText && nonEmptyThinking.isNotEmpty()) {
             val thinkingText =
@@ -1677,21 +1554,17 @@ object OpenAiCompletionsPayload {
                 }
         }
 
-        // The raw reasoning field is replayed only when no structured
-        // reasoning_details were preserved.
-        if (preservedReasoningDetails == null &&
-            !compat.requiresThinkingAsText && nonEmptyThinking.isNotEmpty()
-        ) {
-            // opencode-go accepts "reasoning_content", not the stored
-            // "reasoning" signature field.
-            var signature = nonEmptyThinking.first().thinkingSignature
-            if (model.provider == "opencode-go" && signature == "reasoning") {
-                signature = "reasoning_content"
+        if (!compat.requiresThinkingAsText && nonEmptyThinking.isNotEmpty()) {
+            var field = when (reasoningReplay) {
+                is CompletionsThinkingSignature.Field -> reasoningReplay.field
+                is CompletionsThinkingSignature.Opaque -> reasoningReplay.field
+                else -> null
             }
-            if (signature != null && signature in REASONING_FIELDS) {
-                // Replayed unsanitized, for exact parity with pi; only
-                // requiresThinkingAsText output is sanitized.
-                assistant[signature] =
+            if (model.provider == "opencode-go" && field == "reasoning") {
+                field = "reasoning_content"
+            }
+            if (field != null) {
+                assistant[field] =
                     JsonPrimitive(nonEmptyThinking.joinToString("\n") { it.thinking })
             }
         }
@@ -1738,7 +1611,15 @@ object OpenAiCompletionsPayload {
             )
         }
 
-        preservedReasoningDetails?.let { assistant["reasoning_details"] = it }
+        when (reasoningReplay) {
+            is CompletionsThinkingSignature.Details -> assistant["reasoning_details"] =
+                reasoningReplay.details
+
+            is CompletionsThinkingSignature.Opaque -> assistant["reasoning_opaque"] =
+                JsonPrimitive(reasoningReplay.opaque)
+
+            else -> Unit
+        }
 
         // DeepSeek-style endpoints reject replayed assistant messages without
         // reasoning_content when the model reasons; send an empty string.

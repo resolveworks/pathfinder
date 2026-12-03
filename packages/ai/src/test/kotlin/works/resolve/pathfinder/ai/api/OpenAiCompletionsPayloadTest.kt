@@ -349,7 +349,7 @@ class OpenAiCompletionsPayloadTest {
     }
 
     @Test
-    fun `tool history without active tools sends empty tools array`() {
+    fun `tool history without active tools sends empty tools array only when required`() {
         val context = normalizeContext(
             Context(
                 messages = listOf(
@@ -368,7 +368,10 @@ class OpenAiCompletionsPayloadTest {
                 )
             )
         )
-        val b = body(context)
+        assertFalse(body(context).containsKey("tools"))
+        val proxy = model.copy(compat = model.compat.copy(requiresToolsWithToolHistory = true))
+        val b = body(context, model = proxy)
+        assertEquals(JsonArray(emptyList()), b["tools"])
         val messages = b["messages"]!!.jsonArray
         assertEquals(3, messages.size)
         assertEquals(
@@ -1850,12 +1853,12 @@ class OpenAiCompletionsPayloadTest {
 
     @Test
     fun `omits tools field when context tools is empty or absent`() {
-        // `tools: []` must not be serialized — some backends (DashScope)
-        // reject the empty array; only tool history keeps an empty tools param.
+        val proxy = model.copy(compat = model.compat.copy(requiresToolsWithToolHistory = true))
         val empty = body(
             normalizeContext(
                 Context(messages = listOf(UserMessage.ofText("hi")), tools = emptyList())
-            )
+            ),
+            model = proxy
         )
         assertFalse(empty.containsKey("tools"))
         val absent = body(normalizeContext(Context(messages = listOf(UserMessage.ofText("hi")))))
@@ -1881,6 +1884,39 @@ class OpenAiCompletionsPayloadTest {
         assertEquals(
             "developer",
             b["messages"]!!.jsonArray[0].jsonObject["role"]!!.jsonPrimitive.content
+        )
+    }
+
+    @Test
+    fun `uses system for OpenRouter reasoning models unless developer role is opted in`() {
+        val routed = openaiModel.copy(
+            id = "openai/gpt-5.5",
+            provider = "openrouter",
+            baseUrl = "https://openrouter.ai/api/v1",
+            reasoning = true,
+            compat = openaiModel.compat.copy(
+                supportsDeveloperRole = null,
+                supportsMidConvoSystemMessages = true
+            )
+        )
+        val ctx = normalizeContext(
+            Context(
+                systemPrompt = "Follow instructions.",
+                messages = listOf(
+                    UserMessage.ofText("hi"),
+                    SystemMessage(listOf(TextContent("New instructions.")))
+                )
+            )
+        )
+        fun roles(model: works.resolve.pathfinder.ai.Model) = body(ctx, model = model)
+            .getValue("messages").jsonArray.map {
+                it.jsonObject.getValue("role").jsonPrimitive.content
+            }
+
+        assertEquals(listOf("system", "user", "system"), roles(routed))
+        assertEquals(
+            listOf("developer", "user", "developer"),
+            roles(routed.copy(compat = routed.compat.copy(supportsDeveloperRole = true)))
         )
     }
 

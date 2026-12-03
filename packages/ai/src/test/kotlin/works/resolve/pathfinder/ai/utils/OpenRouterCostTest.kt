@@ -89,6 +89,22 @@ class OpenRouterCostTest {
     }
 
     @Test
+    fun `keeps the catalog total when upstream cost components overflow`() {
+        val initial = usage()
+        val value = applyOpenRouterReportedCost(
+            initial,
+            reported(
+                """{"cost":0.1,"is_byok":true,"cost_details":{
+                  "upstream_inference_cost":null,
+                  "upstream_inference_prompt_cost":1e308,
+                  "upstream_inference_completions_cost":1e308
+                }}"""
+            )
+        )
+        assertEquals(initial, value)
+    }
+
+    @Test
     fun `keeps the catalog total when OpenRouter's accounting is incomplete`() {
         val missingCost = applyOpenRouterReportedCost(
             usage(),

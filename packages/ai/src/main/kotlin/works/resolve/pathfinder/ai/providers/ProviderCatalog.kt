@@ -422,6 +422,7 @@ private data class CompatDto(
     val requiresToolResultName: Boolean? = null,
     val requiresAssistantAfterToolResult: Boolean? = null,
     val requiresNonNullAssistantContent: Boolean? = null,
+    val requiresToolsWithToolHistory: Boolean? = null,
     val requiresThinkingAsText: Boolean? = null,
     val thinkingFormat: String? = null,
     val zaiToolStream: Boolean? = null,
@@ -459,7 +460,7 @@ private data class CompatDto(
     fun toDomain(where: String, detectedCacheControlFormat: CacheControlFormat?) =
         OpenAiCompletionsCompat(
             supportsStore = supportsStore ?: true,
-            supportsDeveloperRole = supportsDeveloperRole ?: true,
+            supportsDeveloperRole = supportsDeveloperRole,
             supportsReasoningEffort = supportsReasoningEffort ?: true,
             supportsUsageInStreaming = supportsUsageInStreaming ?: true,
             supportsFinishReason = supportsFinishReason ?: true,
@@ -468,6 +469,7 @@ private data class CompatDto(
             requiresToolResultName = requiresToolResultName ?: false,
             requiresAssistantAfterToolResult = requiresAssistantAfterToolResult ?: false,
             requiresNonNullAssistantContent = requiresNonNullAssistantContent ?: false,
+            requiresToolsWithToolHistory = requiresToolsWithToolHistory ?: false,
             requiresThinkingAsText = requiresThinkingAsText ?: false,
             thinkingFormat =
                 thinkingFormat?.let { parseThinkingFormat(it, where) } ?: ThinkingFormat.OPENAI,

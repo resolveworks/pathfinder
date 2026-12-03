@@ -319,7 +319,8 @@ class OpenAiCompletionsStreamTest {
             val events = api(
                 transport
             ).stream(model, context, OpenAiCompletionsOptions(apiKey = "test-key")).toList()
-            // reasoning_details deltas open the thinking block but never emit deltas.
+            assertIs<AssistantMessageEvent.ThinkingStart>(events[1])
+            // Replay metadata opens the thinking block but never emits deltas.
             assertEquals(0, events.filterIsInstance<AssistantMessageEvent.ThinkingDelta>().size)
             val done = assertIs<AssistantMessageEvent.Done>(events.last())
             val thinking = assertIs<ThinkingContent>(done.message.content[0])
@@ -351,12 +352,79 @@ class OpenAiCompletionsStreamTest {
         }
 
     @Test
+    fun `Copilot replays the latest opaque segment alongside concatenated reasoning`() = runTest {
+        val copilot = model.copy(provider = "github-copilot")
+        val transport = FakeTransport()
+        transport.enqueueResponse(
+            sse(
+                """{"choices":[{"delta":{"reasoning_text":"think ","reasoning_opaque":"old"}}]}""",
+                """{"choices":[{"delta":{"reasoning_text":"again"}}]}""",
+                """{"choices":[{"delta":{"reasoning_opaque":"latest","content":"answer"},"finish_reason":"stop"}]}""",
+                "[DONE]"
+            )
+        )
+        val events = api(
+            transport
+        ).stream(copilot, context, OpenAiCompletionsOptions(apiKey = "test-key")).toList()
+        assertEquals(
+            listOf("think ", "again"),
+            events.filterIsInstance<AssistantMessageEvent.ThinkingDelta>().map {
+                it.delta
+            }
+        )
+        val message = assertIs<AssistantMessageEvent.Done>(events.last()).message
+        val thinking = assertIs<ThinkingContent>(message.content.first())
+        assertEquals("think again", thinking.thinking)
+        assertEquals(
+            """{"field":"reasoning_text","reasoning_opaque":"latest"}""",
+            thinking.thinkingSignature
+        )
+
+        val replayContext =
+            normalizeContext(Context(messages = listOf(UserMessage.ofText("hi"), message)))
+        val replay = OpenAiCompletionsPayload.convertMessages(copilot, replayContext).last()
+        assertEquals("latest", replay.getValue("reasoning_opaque").jsonPrimitive.content)
+        assertEquals("think again", replay.getValue("reasoning_text").jsonPrimitive.content)
+        val otherModel = OpenAiCompletionsPayload.convertMessages(
+            copilot.copy(id = "other"),
+            replayContext
+        ).last()
+        assertNull(otherModel["reasoning_opaque"])
+        assertNull(otherModel["reasoning_text"])
+    }
+
+    @Test
+    fun `metadata-only opaque thinking emits a start and survives a stream error`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueResponse(
+            sse(
+                """{"choices":[{"delta":{"reasoning_opaque":"replay","content":"answer"}}]}""",
+                """{"choices":[{"delta":{},"finish_reason":"network_error"}]}""",
+                "[DONE]"
+            )
+        )
+        val events = api(
+            transport
+        ).stream(model, context, OpenAiCompletionsOptions(apiKey = "test-key")).toList()
+        assertIs<AssistantMessageEvent.ThinkingStart>(events[1])
+        assertIs<AssistantMessageEvent.TextStart>(events[2])
+        assertTrue(events.none { it is AssistantMessageEvent.ThinkingDelta })
+        val message = assertIs<AssistantMessageEvent.Error>(events.last()).error
+        val thinking = assertIs<ThinkingContent>(message.content.first())
+        assertEquals("", thinking.thinking)
+        assertEquals("""{"reasoning_opaque":"replay"}""", thinking.thinkingSignature)
+    }
+
+    @Test
     fun `consecutive text and summary reasoning_details deltas merge before replay`() = runTest {
         val transport = FakeTransport()
         transport.enqueueResponse(
             sse(
                 """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"The","index":0}]}}]}""",
-                """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":" user wants the time.","signature":"sha256:text-signature","format":"openai-responses-v1","index":0}]}}]}""",
+                """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":" user wants the time.","index":0}]}}]}""",
+                """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":null,"signature":"sha256:text-signature","format":"openai-responses-v1","index":0}]}}]}""",
+                """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":" separate.","index":1,"provider_extension":"kept"}]}}]}""",
+                """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","signature":"ignored","format":null}]}}]}""",
                 """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":"Looked","index":0}]}}]}""",
                 """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":" up time.","format":"openai-responses-v1","index":0}]}}]}""",
                 """{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","id":"call_1","data":"encrypted-signature"}]}}]}""",
@@ -375,6 +443,7 @@ class OpenAiCompletionsStreamTest {
         val expected = """
             [
               {"type":"reasoning.text","text":"The user wants the time.","index":0,"signature":"sha256:text-signature","format":"openai-responses-v1"},
+              {"type":"reasoning.text","text":" separate.","index":1,"provider_extension":"kept"},
               {"type":"reasoning.summary","summary":"Looked up time.","index":0,"format":"openai-responses-v1"},
               {"type":"reasoning.encrypted","id":"call_1","data":"encrypted-signature"},
               {"type":"reasoning.summary","summary":"After encrypted block.","format":"openai-responses-v1","index":0}
@@ -399,7 +468,7 @@ class OpenAiCompletionsStreamTest {
             val transport = FakeTransport()
             transport.enqueueResponse(
                 sse(
-                    """{"choices":[{"delta":{"reasoning":"I should call the read tool.","reasoning_details":[$signedText]}}]}""",
+                    """{"choices":[{"delta":{"reasoning":"I should call the read tool.","reasoning_opaque":"ignored","reasoning_details":[$signedText]}}]}""",
                     """{"choices":[{"delta":{"reasoning_details":[$encrypted,$summary]}}]}""",
                     """{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]}}]}""",
                     """{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}""",
@@ -582,7 +651,7 @@ class OpenAiCompletionsStreamTest {
         transport.enqueueResponse(
             sse(
                 """{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}""",
-                """{"usage":{"prompt_tokens":110,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":10,"cache_write_tokens":5},"completion_tokens_details":{"reasoning_tokens":30}}}""",
+                """{"usage":{"prompt_tokens":110,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":10,"cache_write_tokens":5},"completion_tokens_details":{"reasoning_tokens":30},"reasoning_tokens":32}}""",
                 "[DONE]"
             )
         )
@@ -600,6 +669,88 @@ class OpenAiCompletionsStreamTest {
         // glm-5.2 reference rates: input 1.4, output 4.4, cacheRead 0.26 per M
         assertEquals(95 * 1.4 / 1_000_000, usage.cost.input, 1e-12)
         assertEquals(50 * 4.4 / 1_000_000, usage.cost.output, 1e-12)
+    }
+
+    @Test
+    fun `falls back to top-level reasoning usage when nested reasoning usage is zero`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueResponse(
+            sse(
+                """{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}""",
+                """{"usage":{"prompt_tokens":12,"completion_tokens":10,"completion_tokens_details":{"reasoning_tokens":0},"reasoning_tokens":8}}""",
+                "[DONE]"
+            )
+        )
+        val done = assertIs<AssistantMessageEvent.Done>(
+            api(
+                transport
+            ).stream(model, context, OpenAiCompletionsOptions(apiKey = "test-key")).toList().last()
+        )
+        assertEquals(8, done.message.usage.reasoning)
+        assertEquals(10, done.message.usage.output)
+        assertEquals(22, done.message.usage.totalTokens)
+    }
+
+    @Test
+    fun `OpenRouter flags malformed empty stops but keeps stops with visible text`() = runTest {
+        val routed = model.copy(provider = "openrouter", baseUrl = "https://proxy.test/v1")
+        for (content in listOf(" ", "answer")) {
+            val transport = FakeTransport()
+            transport.enqueueResponse(
+                sse(
+                    """{"choices":[{"delta":{"content":"$content","reasoning":"thought"}}]}""",
+                    """{"choices":[{"delta":{},"finish_reason":"stop","native_finish_reason":"malformed_response"}]}""",
+                    """{"choices":[{"delta":{},"finish_reason":"stop"}]}""",
+                    "[DONE]"
+                )
+            )
+            val terminal = api(
+                transport
+            ).stream(routed, context, OpenAiCompletionsOptions(apiKey = "test-key")).toList().last()
+            val message = if (content == " ") {
+                assertIs<AssistantMessageEvent.Error>(terminal).error.also {
+                    assertEquals(
+                        "OpenRouter returned an empty response " +
+                            "(native_finish_reason: malformed_response)",
+                        it.errorMessage
+                    )
+                }
+            } else {
+                val done = assertIs<AssistantMessageEvent.Done>(terminal)
+                assertNull(done.message.errorMessage)
+                done.message
+            }
+            assertEquals("stop.malformed_response", message.rawStopReason)
+        }
+    }
+
+    @Test
+    fun `native error detail is appended only for OpenRouter endpoints`() = runTest {
+        for ((baseUrl, expected) in listOf(
+            "https://eu.openrouter.ai/api/v1" to true,
+            model.baseUrl to false
+        )) {
+            val transport = FakeTransport()
+            transport.enqueueResponse(
+                sse(
+                    """{"choices":[{"delta":{},"finish_reason":"error","native_finish_reason":"MALFORMED_FUNCTION_CALL"}]}""",
+                    "[DONE]"
+                )
+            )
+            val endpointModel = model.copy(baseUrl = baseUrl)
+            val terminal = api(
+                transport
+            ).stream(
+                endpointModel,
+                context,
+                OpenAiCompletionsOptions(apiKey = "test-key")
+            ).toList().last()
+            val error = assertIs<AssistantMessageEvent.Error>(terminal).error
+            val native = "MALFORMED_FUNCTION_CALL"
+            val suffix = if (expected) " (native_finish_reason: $native)" else ""
+            assertEquals(if (expected) "error.$native" else "error", error.rawStopReason)
+            assertEquals("Provider finish_reason: error$suffix", error.errorMessage)
+        }
     }
 
     @Test

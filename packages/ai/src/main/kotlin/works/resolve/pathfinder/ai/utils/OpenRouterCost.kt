@@ -33,7 +33,7 @@ fun applyOpenRouterReportedCost(usage: Usage, reported: JsonObject): Usage {
                     ?: return usage
                 val completions = details["upstream_inference_completions_cost"]
                     .reportedCostOrNull() ?: return usage
-                prompt + completions
+                (prompt + completions).takeIf { it.isFinite() } ?: return usage
             } else {
                 upstreamElement.reportedCostOrNull() ?: return usage
             }

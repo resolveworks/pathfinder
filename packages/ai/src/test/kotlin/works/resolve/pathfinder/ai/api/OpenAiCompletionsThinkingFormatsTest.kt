@@ -199,34 +199,19 @@ class OpenAiCompletionsThinkingFormatsTest {
     }
 
     @Test
-    fun `ant-ling sends reasoning only with explicit mapped effort`() {
-        val b = body(
-            model(
-                ThinkingFormat.ANT_LING,
-                map = ThinkingLevelMap.of(ModelThinkingLevel.HIGH to "high")
-            ),
-            ModelThinkingLevel.HIGH
-        )
-        assertEquals("high", b["reasoning"]!!.jsonObject["effort"]!!.jsonPrimitive.content)
-    }
-
-    @Test
-    fun `ant-ling sends nothing without mapping even when effort set`() {
-        // No map: pi's ant-ling branch has no level-name fallback.
-        val b = body(model(ThinkingFormat.ANT_LING), ModelThinkingLevel.HIGH)
-        assertFalse(b.containsKey("reasoning"))
-        assertFalse(b.containsKey("reasoning_effort"))
-    }
-
-    @Test
-    fun `ant-ling sends nothing without effort`() {
-        val b = body(
-            model(
-                ThinkingFormat.ANT_LING,
-                map = ThinkingLevelMap.of(ModelThinkingLevel.HIGH to "high")
-            )
-        )
-        assertFalse(b.containsKey("reasoning"))
+    fun `ant-ling compatibility alias emits the same toggle as deepseek`() {
+        for (format in listOf(ThinkingFormat.ANT_LING, ThinkingFormat.DEEPSEEK)) {
+            val m = model(format, supportsReasoningEffort = false)
+            for ((effort, expected) in listOf(
+                ModelThinkingLevel.HIGH to "enabled",
+                null to "disabled"
+            )) {
+                val b = body(m, effort)
+                assertEquals(expected, b["thinking"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+                assertFalse(b.containsKey("reasoning"))
+                assertFalse(b.containsKey("reasoning_effort"))
+            }
+        }
     }
 
     private fun basetenModel() = model(
@@ -322,15 +307,11 @@ class OpenAiCompletionsThinkingFormatsTest {
     }
 
     @Test
-    fun `openrouter and ant-ling never emit reasoning_effort`() {
-        for (format in listOf(ThinkingFormat.OPENROUTER, ThinkingFormat.ANT_LING)) {
-            for (effort in listOf(null, ModelThinkingLevel.HIGH)) {
-                val b = body(model(format), effort)
-                assertFalse(
-                    b.containsKey("reasoning_effort"),
-                    "$format must not send reasoning_effort"
-                )
-            }
+    fun `openrouter never emits reasoning_effort`() {
+        for (effort in listOf(null, ModelThinkingLevel.HIGH)) {
+            assertFalse(
+                body(model(ThinkingFormat.OPENROUTER), effort).containsKey("reasoning_effort")
+            )
         }
     }
 

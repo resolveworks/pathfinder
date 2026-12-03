@@ -167,7 +167,7 @@ class ProviderCatalogTest {
 
         val compat = model.compat
         assertFalse(compat.supportsStore)
-        assertFalse(compat.supportsDeveloperRole)
+        assertEquals(false, compat.supportsDeveloperRole)
         assertFalse(compat.supportsReasoningEffort)
         assertFalse(compat.supportsUsageInStreaming)
         assertFalse(compat.supportsFinishReason)
@@ -472,6 +472,25 @@ class ProviderCatalogTest {
         assertEquals(MaxTokensField.MAX_COMPLETION_TOKENS, model.compat.maxTokensField)
         assertTrue(model.compat.supportsStore)
         assertEquals("https://p.test", model.baseUrl, "model baseUrl falls back to the provider's")
+    }
+
+    @Test
+    fun `completions catalog decodes instruction role and tool history overrides`() {
+        val catalog = ProviderCatalog.parse(
+            """
+            {"providers":[{"id":"p","name":"P","baseUrl":"https://p.test","models":[
+              {"id":"a","name":"A","api":"openai-completions","contextWindow":4096,"maxTokens":4096,
+               "compat":{"supportsDeveloperRole":true,"requiresToolsWithToolHistory":true}},
+              {"id":"b","name":"B","api":"openai-completions","contextWindow":4096,"maxTokens":4096}
+            ]}]}
+            """
+        )
+        val explicit = catalog.getModel("p", "a")!!.compat
+        assertEquals(true, explicit.supportsDeveloperRole)
+        assertTrue(explicit.requiresToolsWithToolHistory)
+        val default = catalog.getModel("p", "b")!!.compat
+        assertNull(default.supportsDeveloperRole)
+        assertFalse(default.requiresToolsWithToolHistory)
     }
 
     @Test
