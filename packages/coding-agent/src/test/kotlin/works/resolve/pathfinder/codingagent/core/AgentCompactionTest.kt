@@ -1029,7 +1029,7 @@ class AgentCompactionTest {
         assertEquals("terminated", scheduled.errorMessage)
         assertEquals(
             listOf(
-                AgentEvent.SummarizationSource.Compaction(AgentEvent.CompactionReason.THRESHOLD)
+                AgentEvent.SummarizationSource(AgentEvent.CompactionReason.THRESHOLD)
             ),
             events.filterIsInstance<AgentEvent.SummarizationRetryAttemptStart>().map { it.source }
         )

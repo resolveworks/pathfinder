@@ -5,7 +5,6 @@ import kotlin.time.Clock
 import kotlin.time.DurationUnit
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -117,14 +116,6 @@ private class PreparedToolCall(
 
 private class ImmediateToolCallOutcome(val result: AgentToolResult, val isError: Boolean) :
     ToolCallPreparation
-
-private typealias FinalizedToolCallOutcome = AgentToolCallOutcome
-
-private class ExecutedToolCallOutcome(
-    val result: AgentToolResult,
-    val isError: Boolean,
-    val durationMs: Long
-)
 
 /**
  * Turn loop: streams one assistant turn, executes its tool batch, appends
@@ -612,7 +603,7 @@ private class ToolBatchProgress {
 
     private val startedIds = HashSet<String>()
     private val preparedIds = HashSet<String>()
-    private val outcomes = HashMap<String, FinalizedToolCallOutcome>()
+    private val outcomes = HashMap<String, AgentToolCallOutcome>()
     private val endedIds = HashSet<String>()
     private val resultMessages = HashMap<String, ToolResultMessage>()
 
@@ -620,7 +611,7 @@ private class ToolBatchProgress {
 
     fun recordPrepared(toolCallId: String) = synchronized(lock) { preparedIds.add(toolCallId) }
 
-    fun recordOutcome(finalized: FinalizedToolCallOutcome) = synchronized(lock) {
+    fun recordOutcome(finalized: AgentToolCallOutcome) = synchronized(lock) {
         outcomes[finalized.toolCall.id] = finalized
     }
 
@@ -634,7 +625,7 @@ private class ToolBatchProgress {
 
     fun isPrepared(toolCallId: String): Boolean = synchronized(lock) { toolCallId in preparedIds }
 
-    fun outcome(toolCallId: String): FinalizedToolCallOutcome? = synchronized(lock) {
+    fun outcome(toolCallId: String): AgentToolCallOutcome? = synchronized(lock) {
         outcomes[toolCallId]
     }
 
@@ -652,21 +643,21 @@ private suspend fun recoverAbortedToolBatch(
     config: AgentLoopConfig,
     emit: suspend (AgentEvent) -> Unit,
     mode: ToolExecutionMode,
-    failure: (ToolCall) -> FinalizedToolCallOutcome
+    failure: (ToolCall) -> AgentToolCallOutcome
 ): ExecutedToolCallBatch {
-    suspend fun finish(toolCall: ToolCall): FinalizedToolCallOutcome {
+    suspend fun finish(toolCall: ToolCall): AgentToolCallOutcome {
         val outcome = progress.outcome(toolCall.id) ?: failure(toolCall)
         if (!progress.isEnded(toolCall.id)) emitToolExecutionEnd(outcome, emit, progress)
         return outcome
     }
 
-    suspend fun result(outcome: FinalizedToolCallOutcome): ToolResultMessage =
+    suspend fun result(outcome: AgentToolCallOutcome): ToolResultMessage =
         progress.resultMessage(outcome.toolCall.id)
             ?: createToolResultMessage(outcome, config.clock).also {
                 emitToolResultMessage(it, emit, progress)
             }
 
-    val finalizedCalls = mutableListOf<FinalizedToolCallOutcome>()
+    val finalizedCalls = mutableListOf<AgentToolCallOutcome>()
     val messages = if (mode == ToolExecutionMode.PARALLEL) {
         // Preflight's immediate failures end before execution, and all execution ends
         // precede the source-ordered result messages.
@@ -711,7 +702,7 @@ private suspend fun failToolCallsFromTruncatedMessage(
     return ExecutedToolCallBatch(messages = messages, terminate = false)
 }
 
-private fun truncatedToolCall(toolCall: ToolCall) = FinalizedToolCallOutcome(
+private fun truncatedToolCall(toolCall: ToolCall) = AgentToolCallOutcome(
     toolCall = toolCall,
     result = createErrorToolResult(
         "Tool call \"${toolCall.name}\" was not executed: the response hit the " +
@@ -721,7 +712,7 @@ private fun truncatedToolCall(toolCall: ToolCall) = FinalizedToolCallOutcome(
     isError = true
 )
 
-private fun abortedToolCall(toolCall: ToolCall) = FinalizedToolCallOutcome(
+private fun abortedToolCall(toolCall: ToolCall) = AgentToolCallOutcome(
     toolCall = toolCall,
     result = createErrorToolResult("Operation aborted"),
     isError = true
@@ -751,7 +742,7 @@ private suspend fun executeToolCallsSequential(
     emit: suspend (AgentEvent) -> Unit,
     progress: ToolBatchProgress
 ): ExecutedToolCallBatch {
-    val finalizedCalls = mutableListOf<FinalizedToolCallOutcome>()
+    val finalizedCalls = mutableListOf<AgentToolCallOutcome>()
     val messages = mutableListOf<ToolResultMessage>()
 
     for (toolCall in toolCalls) {
@@ -761,10 +752,10 @@ private suspend fun executeToolCallsSequential(
         val preparation = prepareToolCall(context, toolCall)
         val finalized = when (preparation) {
             is ImmediateToolCallOutcome ->
-                FinalizedToolCallOutcome(toolCall, preparation.result, preparation.isError)
+                AgentToolCallOutcome(toolCall, preparation.result, preparation.isError)
 
             is PreparedToolCall ->
-                executeAndFinalizePreparedToolCall(preparation, emit)
+                executePreparedToolCall(preparation, emit)
         }
 
         emitToolExecutionEnd(finalized, emit, progress)
@@ -796,7 +787,7 @@ private suspend fun executeToolCallsParallel(
     emit: suspend (AgentEvent) -> Unit,
     progress: ToolBatchProgress
 ): ExecutedToolCallBatch {
-    val finalizedEntries = mutableListOf<suspend () -> FinalizedToolCallOutcome>()
+    val finalizedEntries = mutableListOf<suspend () -> AgentToolCallOutcome>()
 
     for (toolCall in toolCalls) {
         currentCoroutineContext().ensureActive()
@@ -805,7 +796,7 @@ private suspend fun executeToolCallsParallel(
         val preparation = prepareToolCall(context, toolCall)
         if (preparation is ImmediateToolCallOutcome) {
             val finalized =
-                FinalizedToolCallOutcome(toolCall, preparation.result, preparation.isError)
+                AgentToolCallOutcome(toolCall, preparation.result, preparation.isError)
             emitToolExecutionEnd(finalized, emit, progress)
             finalizedEntries.add { finalized }
             continue
@@ -813,7 +804,7 @@ private suspend fun executeToolCallsParallel(
         check(preparation is PreparedToolCall)
         progress.recordPrepared(toolCall.id)
         finalizedEntries.add {
-            val finalized = executeAndFinalizePreparedToolCall(preparation, emit)
+            val finalized = executePreparedToolCall(preparation, emit)
             emitToolExecutionEnd(finalized, emit, progress)
             finalized
         }
@@ -836,7 +827,7 @@ private suspend fun executeToolCallsParallel(
 }
 
 /** pi's rule: terminate only when the batch is non-empty and every result sets it. */
-private fun shouldTerminateToolBatch(finalizedCalls: List<FinalizedToolCallOutcome>): Boolean =
+private fun shouldTerminateToolBatch(finalizedCalls: List<AgentToolCallOutcome>): Boolean =
     finalizedCalls.isNotEmpty() && finalizedCalls.all { it.result.terminate == true }
 
 /**
@@ -881,27 +872,14 @@ private suspend fun prepareToolCall(
     }
 }
 
-/**
- * Executes a prepared tool call and finalizes it.
- *
- * Updates flow through a per-execution unbounded [Channel] into a collector
- * coroutine: the non-suspending [AgentToolUpdateCallback] `trySend`s (a
- * send after settlement is dropped) and the collector emits
- * `tool_execution_update`s in callback order. The channel is closed and the
- * collector joined once `execute` settles, so accepted updates always drain
- * before the end event is emitted.
- *
- * Divergence: pi catches every `execute` exception as a tool failure; here
- * [CancellationException] is rethrown so the run loop finalizes the aborted
- * batch with an "Operation aborted" error result, mirroring pi's abort path.
- */
-private suspend fun executeAndFinalizePreparedToolCall(
+/** Drain accepted progress updates before returning the outcome; ignore callbacks after settlement. */
+private suspend fun executePreparedToolCall(
     prepared: PreparedToolCall,
     emit: suspend (AgentEvent) -> Unit
-): FinalizedToolCallOutcome {
+): AgentToolCallOutcome = coroutineScope {
     currentCoroutineContext().ensureActive()
     val updates = Channel<AgentToolResult>(Channel.UNLIMITED)
-    val collector = CoroutineScope(currentCoroutineContext()).launch {
+    launch {
         for (partialResult in updates) {
             emit(
                 AgentEvent.ToolExecutionUpdate(
@@ -915,38 +893,28 @@ private suspend fun executeAndFinalizePreparedToolCall(
     }
 
     val startedAt = TimeSource.Monotonic.markNow()
-    val elapsedMs = {
-        startedAt.elapsedNow().toDouble(DurationUnit.MILLISECONDS).roundToLong()
-    }
-    val executed = try {
+    fun elapsedMs() = startedAt.elapsedNow().toDouble(DurationUnit.MILLISECONDS).roundToLong()
+    try {
         val result = prepared.tool.execute(
             prepared.toolCall.id,
             prepared.arguments
         ) { partialResult ->
             updates.trySend(partialResult)
         }
-        val durationMs = elapsedMs()
-        updates.close()
-        collector.join()
-        ExecutedToolCallOutcome(result, isError = result.isError, durationMs = durationMs)
+        AgentToolCallOutcome(prepared.toolCall, result, result.isError, elapsedMs())
     } catch (cancellation: CancellationException) {
+        updates.cancel(cancellation)
         throw cancellation
     } catch (error: Throwable) {
-        val durationMs = elapsedMs()
-        updates.close()
-        collector.join()
-        ExecutedToolCallOutcome(
+        AgentToolCallOutcome(
+            toolCall = prepared.toolCall,
             result = createErrorToolResult(error.message ?: error.toString()),
             isError = true,
-            durationMs = durationMs
+            durationMs = elapsedMs()
         )
+    } finally {
+        updates.close()
     }
-    return FinalizedToolCallOutcome(
-        toolCall = prepared.toolCall,
-        result = executed.result,
-        isError = executed.isError,
-        durationMs = executed.durationMs
-    )
 }
 
 private fun createErrorToolResult(message: String): AgentToolResult = AgentToolResult(
@@ -971,7 +939,7 @@ private const val ABORT_ERROR_MESSAGE = "Request was aborted"
 
 // Delivery and recovery bookkeeping must finish together: the sink can suspend after committing state.
 private suspend fun emitToolExecutionEnd(
-    finalized: FinalizedToolCallOutcome,
+    finalized: AgentToolCallOutcome,
     emit: suspend (AgentEvent) -> Unit,
     progress: ToolBatchProgress
 ): Unit = withContext(NonCancellable) {
@@ -989,7 +957,7 @@ private suspend fun emitToolExecutionEnd(
 }
 
 private fun createToolResultMessage(
-    finalized: FinalizedToolCallOutcome,
+    finalized: AgentToolCallOutcome,
     clock: Clock
 ): ToolResultMessage = ToolResultMessage(
     toolCallId = finalized.toolCall.id,

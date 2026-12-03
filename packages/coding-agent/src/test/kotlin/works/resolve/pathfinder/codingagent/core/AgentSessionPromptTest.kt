@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
+import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -20,6 +21,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import works.resolve.pathfinder.agent.Agent
 import works.resolve.pathfinder.agent.AgentEvent
+import works.resolve.pathfinder.agent.AgentTool
+import works.resolve.pathfinder.agent.AgentToolResult
 import works.resolve.pathfinder.agent.StreamFn
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
@@ -29,6 +32,8 @@ import works.resolve.pathfinder.ai.Provider
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ThinkingLevel
+import works.resolve.pathfinder.ai.Tool
+import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.auth.ApiKeyCredential
 import works.resolve.pathfinder.ai.auth.AuthResult
@@ -38,6 +43,7 @@ import works.resolve.pathfinder.ai.testing.FauxProvider
 import works.resolve.pathfinder.ai.testing.testApiKeyAuth
 import works.resolve.pathfinder.ai.testing.testProviderAuth
 import works.resolve.pathfinder.ai.utils.contentText
+import works.resolve.pathfinder.ai.utils.getCurrentTools
 
 class AgentSessionPromptTest {
 
@@ -94,6 +100,69 @@ class AgentSessionPromptTest {
         session.prompt("new prompt")
 
         assertEquals(1, requests)
+    }
+
+    @Test
+    fun `a tool replacement during input persistence applies to the next declaration`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val arguments = JsonObject(emptyMap())
+        val executed = mutableListOf<String>()
+        fun tool(version: String): AgentTool = object : AgentTool {
+            override val definition = Tool("lookup", version, arguments)
+            override val label = "Lookup"
+
+            override suspend fun execute(
+                toolCallId: String,
+                arguments: JsonObject,
+                onUpdate: (AgentToolResult) -> Unit
+            ): AgentToolResult {
+                executed.add(version)
+                return AgentToolResult(listOf(TextContent(version)))
+            }
+        }
+        val original = tool("original")
+        val replacement = tool("replacement")
+        val declared = mutableListOf<String>()
+        val agent = Agent(
+            FauxProvider().model,
+            streamFn = StreamFn { _, context, _ ->
+                declared += getCurrentTools(context.messages).single().description
+                val reply = if (declared.size == 1) {
+                    fauxAssistant().copy(
+                        stopReason = StopReason.TOOL_USE,
+                        content = listOf(ToolCall("call", "lookup", arguments))
+                    )
+                } else {
+                    fauxAssistant()
+                }
+                flowOf(AssistantMessageEvent.Done(reply.stopReason, reply))
+            }
+        )
+        var onAppend: (() -> Unit)? = null
+        var nextId = 0
+        val manager = SessionManager.create(
+            createTempDirectory("prompt-test").toFile(),
+            ioDispatcher = dispatcher,
+            entryIdFactory = {
+                onAppend?.invoke()
+                "e${nextId++}"
+            }
+        )
+        val session = AgentSession(
+            agent = agent,
+            manager = manager,
+            settingsManager = SettingsManager.inMemory(),
+            tools = listOf(original),
+            loopDispatcher = dispatcher
+        )
+        onAppend = {
+            onAppend = null
+            session.setActiveTool("lookup", replacement)
+        }
+        session.prompt("look it up")
+
+        assertEquals(listOf("original", "replacement"), declared)
+        assertEquals(listOf("original"), executed)
     }
 
     @Test

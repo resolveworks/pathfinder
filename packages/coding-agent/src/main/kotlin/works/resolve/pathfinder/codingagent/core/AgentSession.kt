@@ -302,14 +302,11 @@ class AgentSession(
     private fun installAgentRequestProjection() {
         val previousPrepareRequest = agent.prepareRequest
         agent.prepareRequest = { request ->
-            // The input events have finished persisting. The projected transcript
-            // declares the tools for the model; the live loadout supplies executors.
             val projection = manager.buildSessionProjection()
             val state = agent.state.value
-            val canonicalContext = request.context.copy(
-                messages = projection.messages,
-                tools = state.tools
-            )
+            // Input delivery may suspend. Keep the executors that produced the
+            // persisted declarations even if an app setting changed during delivery.
+            val canonicalContext = request.context.copy(messages = projection.messages)
             val previous = previousPrepareRequest?.invoke(
                 request.copy(
                     context = canonicalContext,
@@ -334,12 +331,13 @@ class AgentSession(
     private fun installAgentNextTurnRefresh() {
         agent.prepareNextTurnWithContext = { turn ->
             val context = compactBeforeNextAssistantResponse(turn.context)
-            val updateMessage = preparePromptAndToolLoadout(getActiveToolNames(), context.messages)
+            val state = agent.state.value
+            val updateMessage = prepareSystemPromptUpdate(state.tools, context.messages)
             AgentLoopTurnUpdate(
-                context = context.copy(tools = agent.state.value.tools.toList()),
+                context = context.copy(tools = state.tools),
                 messages = updateMessage?.let(::listOf),
-                model = agent.state.value.model,
-                thinkingLevel = agent.state.value.thinkingLevel
+                model = state.model,
+                thinkingLevel = state.thinkingLevel
             )
         }
     }
@@ -449,29 +447,14 @@ class AgentSession(
         return resolveTools((kept + requested).distinct())
     }
 
-    /**
-     * pi's _preparePromptAndToolLoadout: apply the prompt and tool loadout
-     * for the next request. Sets the executable tools from [toolNames]
-     * (deduped, registry-filtered) and returns a system message patching
-     * the prompt sections the model currently has (replayed from
-     * [messages]), or null when the prompt is unchanged. Tool changes are
-     * declared by the agent loop before the request.
-     *
-     * Divergence: pi threads a mutable normalized-options object —
-     * extensions edit it in before_agent_start and may force a prompt that
-     * replaces the provider's leading system message without being
-     * recorded. Pathfinder has no producer for either, so the loadout is
-     * the live tool set and the transcript always records section patches.
-     */
-    private fun preparePromptAndToolLoadout(
-        toolNames: List<String>,
-        messages: List<Message> = agent.state.value.messages
+    /** The loop adds the tool declaration delta to the prompt section patch. */
+    private fun prepareSystemPromptUpdate(
+        tools: List<AgentTool>,
+        messages: List<Message>
     ): SystemMessage? {
-        val activeTools = applyToolLoadout(toolNames)
-        agent.setTools(activeTools)
         val sections = diffSystemPromptSections(
             getCurrentSystemMessage(messages)?.sections ?: emptyMap(),
-            buildSystemPromptSections(activeTools, promptConfig)
+            buildSystemPromptSections(tools, promptConfig)
         )
         return sections?.let {
             SystemMessage(
@@ -592,7 +575,8 @@ class AgentSession(
             recordThinkingLevel()
 
             val promptMessage = UserMessage.ofText(text, clock.now().toEpochMilliseconds())
-            val updateMessage = preparePromptAndToolLoadout(getActiveToolNames())
+            val state = agent.state.value
+            val updateMessage = prepareSystemPromptUpdate(state.tools, state.messages)
             listOfNotNull(updateMessage, promptMessage)
         } catch (e: Throwable) {
             releaseRunSlot()
@@ -1629,7 +1613,7 @@ class AgentSession(
                     thinkingLevel = agent.thinkingLevel,
                     retry = retryPolicy(),
                     callbacks = summarizationRetryCallbacks(
-                        AgentEvent.SummarizationSource.Compaction(reason)
+                        AgentEvent.SummarizationSource(reason)
                     ),
                     clock = clock
                 )

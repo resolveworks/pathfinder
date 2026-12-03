@@ -375,11 +375,7 @@ sealed class AgentEvent {
      */
     enum class CompactionReason { MANUAL, THRESHOLD, OVERFLOW }
 
-    sealed interface SummarizationSource {
-        data object BranchSummary : SummarizationSource
-
-        data class Compaction(val reason: CompactionReason) : SummarizationSource
-    }
+    data class SummarizationSource(val reason: CompactionReason)
 
     /**
      * Payload of [AgentEvent.CompactionEnd]. Pi's `firstKeptEntryId` is not
