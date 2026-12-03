@@ -280,19 +280,53 @@ class SettingsManagerTest {
     }
 
     @Test
-    fun unrepresentableCompactionValuesFailTheLoad() = runTest {
-        val storage = InMemorySettingsStorage()
-        writeStorage(storage, """{"compaction":{"reserveTokens":1.5}}""")
-        val unparseable = SettingsManager.fromStorage(storage)
-        assertEquals(1, unparseable.drainErrors().size)
+    fun malformedCompactionBudgetsDoNotBlockUnrelatedReadsAndSaves() = runTest {
+        val storage = InMemorySettingsStorage(
+            """{"defaultModel":"claude-sonnet","compaction":{"reserveTokens":1.5}}"""
+        )
+        val manager = SettingsManager.fromStorage(storage)
 
-        val overrides = InMemorySettingsStorage()
-        writeStorage(
-            overrides,
+        assertTrue(manager.drainErrors().isEmpty())
+        assertEquals("claude-sonnet", manager.getDefaultModel())
+        assertEquals(20000L, manager.getCompactionKeepRecentTokens())
+        val error = assertFailsWith<IllegalStateException> { manager.getCompactionReserveTokens() }
+        assertEquals(
+            "Invalid compaction.reserveTokens setting: 1.5. Expected a non-negative safe integer.",
+            error.message
+        )
+
+        manager.setCompactionEnabled(false)
+        val saved = parseField(readStorage(storage), "compaction")
+        assertEquals("false", saved["enabled"].toString())
+        assertEquals("1.5", saved["reserveTokens"].toString())
+    }
+
+    @Test
+    fun invalidOverrideShapesFailOnlyForTheMatchingModel() = runTest {
+        val storage = InMemorySettingsStorage(
             """{"compaction":{"modelOverrides":{"anthropic/claude-sonnet":7}}}"""
         )
-        val nonObject = SettingsManager.fromStorage(overrides)
-        assertEquals(1, nonObject.drainErrors().size)
+        val manager = SettingsManager.fromStorage(storage)
+
+        assertTrue(manager.drainErrors().isEmpty())
+        assertEquals(16384L, manager.getCompactionReserveTokens())
+        assertEquals(16384L, manager.getCompactionReserveTokens(model.copy(id = "other")))
+        val error =
+            assertFailsWith<IllegalStateException> { manager.getCompactionReserveTokens(model) }
+        assertEquals(
+            "Invalid compaction.modelOverrides[\"anthropic/claude-sonnet\"] setting: 7. Expected an object.",
+            error.message
+        )
+    }
+
+    @Test
+    fun compactionAcceptsIntegralJsonNumbersRegardlessOfTheirNotation() = runTest {
+        val storage = InMemorySettingsStorage(
+            """{"compaction":{"reserveTokens":16384.0,"keepRecentTokens":2e4}}"""
+        )
+        val manager = SettingsManager.fromStorage(storage)
+        assertEquals(16384L, manager.getCompactionReserveTokens())
+        assertEquals(20000L, manager.getCompactionKeepRecentTokens())
     }
 
     @Test

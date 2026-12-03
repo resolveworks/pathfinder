@@ -9,6 +9,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import works.resolve.pathfinder.agent.QueueMode
 import works.resolve.pathfinder.agent.queueModeFromWire
 import works.resolve.pathfinder.ai.Model
@@ -19,8 +21,10 @@ import works.resolve.pathfinder.ai.utils.MAX_SAFE_INTEGER
 import works.resolve.pathfinder.ai.utils.boolean
 import works.resolve.pathfinder.ai.utils.int
 import works.resolve.pathfinder.ai.utils.long
+import works.resolve.pathfinder.ai.utils.obj
 import works.resolve.pathfinder.ai.utils.str
-import works.resolve.pathfinder.ai.utils.strictLong
+import works.resolve.pathfinder.ai.utils.strOrNull
+import works.resolve.pathfinder.ai.utils.strictDoubleOrNull
 import works.resolve.pathfinder.codingagent.core.compaction.CompactionSettings as ResolvedCompactionSettings
 import works.resolve.pathfinder.codingagent.core.compaction.DEFAULT_COMPACTION_SETTINGS
 import works.resolve.pathfinder.codingagent.core.utils.stripBom
@@ -57,25 +61,41 @@ data class CompactionModelOverride(
     val keepRecentTokens: Long? = null
 )
 
-/** pi's settings-manager `CompactionSettings`: the raw optional stored shape. */
-data class CompactionSettings(
-    val enabled: Boolean? = null,
-    val reserveTokens: Long? = null,
-    val keepRecentTokens: Long? = null,
-    val modelOverrides: Map<String, CompactionModelOverride>? = null
-)
+/** Keep raw budgets so an invalid value fails only when its matching field is read. */
+@ConsistentCopyVisibility
+data class CompactionSettings internal constructor(internal val values: JsonObject) {
+    constructor(
+        enabled: Boolean? = null,
+        reserveTokens: Long? = null,
+        keepRecentTokens: Long? = null,
+        modelOverrides: Map<String, CompactionModelOverride>? = null
+    ) : this(
+        buildJsonObject {
+            enabled?.let { put("enabled", it) }
+            reserveTokens?.let { put("reserveTokens", it) }
+            keepRecentTokens?.let { put("keepRecentTokens", it) }
+            modelOverrides?.let { overrides ->
+                put(
+                    "modelOverrides",
+                    JsonObject(
+                        overrides.mapValues { (_, override) ->
+                            buildJsonObject {
+                                override.reserveTokens?.let { put("reserveTokens", it) }
+                                override.keepRecentTokens?.let { put("keepRecentTokens", it) }
+                            }
+                        }
+                    )
+                )
+            }
+        }
+    )
+}
 
 /** pi's `BranchSummarySettings`: the raw optional stored shape. */
 data class BranchSummarySettings(val reserveTokens: Long? = null, val skipPrompt: Boolean? = null)
 
 /** pi's `getBranchSummarySettings` return shape: budgets with defaults applied. */
 data class ResolvedBranchSummarySettings(val reserveTokens: Long, val skipPrompt: Boolean)
-
-/** pi's `DEFAULT_COMPACTION_TOKEN_SETTINGS` (per-field built-in defaults). */
-private val DEFAULT_COMPACTION_TOKEN_SETTINGS = mapOf(
-    "reserveTokens" to 16384L,
-    "keepRecentTokens" to 20000L
-)
 
 /**
  * Atomic read-modify-write access to persisted settings content.
@@ -123,7 +143,7 @@ private fun encodeSettings(settings: Settings): JsonObject = JsonObject(
             )
         }
         settings.enabledModels?.let { put("enabledModels", JsonArray(it.map(::JsonPrimitive))) }
-        settings.compaction?.let { put("compaction", encodeCompaction(it)) }
+        settings.compaction?.let { put("compaction", it.values) }
         settings.branchSummary?.let { put("branchSummary", encodeBranchSummary(it)) }
         settings.retry?.let { put("retry", encodeRetry(it)) }
         settings.steeringMode?.let { put("steeringMode", JsonPrimitive(it.wire)) }
@@ -145,7 +165,7 @@ private fun encodeField(settings: Settings, field: String): JsonElement? = when 
 
     "enabledModels" -> settings.enabledModels?.let { JsonArray(it.map(::JsonPrimitive)) }
 
-    "compaction" -> settings.compaction?.let(::encodeCompaction)
+    "compaction" -> settings.compaction?.values
 
     "branchSummary" -> settings.branchSummary?.let(::encodeBranchSummary)
 
@@ -157,27 +177,6 @@ private fun encodeField(settings: Settings, field: String): JsonElement? = when 
 
     else -> throw IllegalStateException("Unknown settings field: $field")
 }
-
-private fun encodeCompaction(compaction: CompactionSettings): JsonObject = JsonObject(
-    buildMap {
-        compaction.enabled?.let { put("enabled", JsonPrimitive(it)) }
-        compaction.reserveTokens?.let { put("reserveTokens", JsonPrimitive(it)) }
-        compaction.keepRecentTokens?.let { put("keepRecentTokens", JsonPrimitive(it)) }
-        compaction.modelOverrides?.let { overrides ->
-            put(
-                "modelOverrides",
-                JsonObject(overrides.mapValues { (_, override) -> encodeModelOverride(override) })
-            )
-        }
-    }
-)
-
-private fun encodeModelOverride(override: CompactionModelOverride): JsonObject = JsonObject(
-    buildMap {
-        override.reserveTokens?.let { put("reserveTokens", JsonPrimitive(it)) }
-        override.keepRecentTokens?.let { put("keepRecentTokens", JsonPrimitive(it)) }
-    }
-)
 
 private fun encodeBranchSummary(branchSummary: BranchSummarySettings): JsonObject = JsonObject(
     buildMap {
@@ -198,15 +197,7 @@ private fun encodeRetry(retry: RetrySettings): JsonObject = JsonObject(
 /**
  * Tolerant decode: unknown fields and non-object roots yield defaults, and
  * thinking-level or queue-mode values that don't map to a known value read as
- * absent (the stored strings survive saves). Compaction token budgets are validated
- * lazily when read, like pi's `getCompactionTokenSetting`; decode only
- * requires each present budget to be an integral number a Long can hold.
- * Values pi rejects at read time (negative, beyond the safe-integer range)
- * load fine here, and reading them throws with pi's message. Values no Long
- * can represent (fractions, non-numbers, non-object model-override entries)
- * fail the whole load instead of being surfaced lazily — the typed shape
- * cannot carry them. Branch-summary fields are unvalidated raw optionals, as
- * in pi; retry is decoded resolved (absent stored keys default at read) while
+ * absent (the stored strings survive saves). Retry is decoded resolved;
  * per-key persistence keeps the stored optionals untouched.
  */
 private fun decodeSettings(content: String): Settings {
@@ -221,7 +212,7 @@ private fun decodeSettings(content: String): Settings {
         enabledModels = (obj["enabledModels"] as? JsonArray)?.mapNotNull {
             (it as? JsonPrimitive)?.content
         },
-        compaction = (obj["compaction"] as? JsonObject)?.let(::decodeCompaction),
+        compaction = obj.obj("compaction")?.let(::CompactionSettings),
         branchSummary = (obj["branchSummary"] as? JsonObject)?.let(::decodeBranchSummary),
         retry = (obj["retry"] as? JsonObject)?.let(::decodeRetry),
         steeringMode = obj.str("steeringMode")?.let(::queueModeFromWire),
@@ -235,34 +226,6 @@ private fun decodeModelThinkingLevels(obj: JsonObject): Map<String, ModelThinkin
     }
 }
 
-private fun decodeCompaction(obj: JsonObject) = CompactionSettings(
-    enabled = obj.boolean("enabled"),
-    reserveTokens = obj.tokenField(setting = "compaction.reserveTokens", key = "reserveTokens"),
-    keepRecentTokens = obj.tokenField(
-        setting = "compaction.keepRecentTokens",
-        key = "keepRecentTokens"
-    ),
-    modelOverrides = (obj["modelOverrides"] as? JsonObject)?.let(::decodeModelOverrides)
-)
-
-private fun decodeModelOverrides(obj: JsonObject): Map<String, CompactionModelOverride> =
-    obj.mapValues { (key, element) ->
-        val entry = element as? JsonObject
-            ?: throw IllegalStateException(
-                "Invalid compaction.modelOverrides[\"$key\"] setting: $element. Expected an object."
-            )
-        CompactionModelOverride(
-            reserveTokens = entry.tokenField(
-                setting = "compaction.modelOverrides[\"$key\"].reserveTokens",
-                key = "reserveTokens"
-            ),
-            keepRecentTokens = entry.tokenField(
-                setting = "compaction.modelOverrides[\"$key\"].keepRecentTokens",
-                key = "keepRecentTokens"
-            )
-        )
-    }
-
 private fun decodeBranchSummary(obj: JsonObject) = BranchSummarySettings(
     reserveTokens = obj.long("reserveTokens"),
     skipPrompt = obj.boolean("skipPrompt")
@@ -275,12 +238,17 @@ private fun decodeRetry(obj: JsonObject) = RetrySettings(
     maxAgentDelayMs = obj.long("maxAgentDelayMs") ?: DEFAULT_MAX_AGENT_RETRY_DELAY_MS
 )
 
-/** An integral stored number, or null when absent; range semantics validate at read like pi. */
-private fun JsonObject.tokenField(setting: String, key: String): Long? {
-    if (key !in this) return null
-    return strictLong(key) ?: throw IllegalStateException(
-        "Invalid $setting setting: ${this[key]}. Expected a non-negative safe integer."
-    )
+private fun JsonElement?.compactionTokenValue(setting: String): Long? {
+    if (this == null) return null
+    val number = strictDoubleOrNull()
+    if (number == null || number !in 0.0..MAX_SAFE_INTEGER.toDouble() ||
+        number % 1.0 != 0.0
+    ) {
+        throw IllegalStateException(
+            "Invalid $setting setting: ${strOrNull() ?: this}. Expected a non-negative safe integer."
+        )
+    }
+    return number.toLong()
 }
 
 /**
@@ -430,47 +398,36 @@ class SettingsManager private constructor(
         mutateFields("enabledModels") { it.copy(enabledModels = patterns?.toList()) }
     }
 
-    fun getCompactionEnabled(): Boolean = settings.compaction?.enabled ?: true
+    fun getCompactionEnabled(): Boolean = settings.compaction?.values.boolean("enabled")
+        ?: DEFAULT_COMPACTION_SETTINGS.enabled
 
     suspend fun setCompactionEnabled(enabled: Boolean) {
         mutateNestedKey("compaction", "enabled") { s ->
-            s.copy(compaction = (s.compaction ?: CompactionSettings()).copy(enabled = enabled))
+            val values = s.compaction?.values.orEmpty() + ("enabled" to JsonPrimitive(enabled))
+            s.copy(compaction = CompactionSettings(JsonObject(values)))
         }
     }
 
     fun getCompactionReserveTokens(model: Model? = null): Long =
         getCompactionTokenSetting("reserveTokens", model)
+            ?: DEFAULT_COMPACTION_SETTINGS.reserveTokens.toLong()
 
     fun getCompactionKeepRecentTokens(model: Model? = null): Long =
         getCompactionTokenSetting("keepRecentTokens", model)
+            ?: DEFAULT_COMPACTION_SETTINGS.keepRecentTokens.toLong()
 
-    /** pi's `getCompactionTokenSetting`: validate lazily, then override, ordinary, built-in default. */
-    private fun getCompactionTokenSetting(field: String, model: Model? = null): Long {
-        val compaction = settings.compaction
-        val ordinary = when (field) {
-            "reserveTokens" -> compaction?.reserveTokens
-            else -> compaction?.keepRecentTokens
-        }
-        if (ordinary != null && (ordinary < 0 || ordinary > MAX_SAFE_INTEGER)) {
+    private fun getCompactionTokenSetting(field: String, model: Model?): Long? {
+        val compaction = settings.compaction?.values
+        val ordinary = compaction?.get(field).compactionTokenValue("compaction.$field")
+        val modelKey = model?.let { "${it.provider}/${it.id}" } ?: return ordinary
+        val entry = compaction.obj("modelOverrides")?.get(modelKey) ?: return ordinary
+        val setting = "compaction.modelOverrides[\"$modelKey\"]"
+        if (entry !is JsonObject) {
             throw IllegalStateException(
-                "Invalid compaction.$field setting: $ordinary. Expected a non-negative safe integer."
+                "Invalid $setting setting: ${entry.strOrNull() ?: entry}. Expected an object."
             )
         }
-        val modelKey = model?.let { "${it.provider}/${it.id}" }
-        val entry = modelKey?.let { compaction?.modelOverrides?.get(it) }
-        val override = entry?.let {
-            when (field) {
-                "reserveTokens" -> it.reserveTokens
-                else -> it.keepRecentTokens
-            }
-        }
-        if (override != null && (override < 0 || override > MAX_SAFE_INTEGER)) {
-            throw IllegalStateException(
-                "Invalid compaction.modelOverrides[\"$modelKey\"].$field setting: $override. " +
-                    "Expected a non-negative safe integer."
-            )
-        }
-        return override ?: ordinary ?: DEFAULT_COMPACTION_TOKEN_SETTINGS.getValue(field)
+        return entry[field].compactionTokenValue("$setting.$field") ?: ordinary
     }
 
     fun getCompactionSettings(model: Model? = null): ResolvedCompactionSettings =
