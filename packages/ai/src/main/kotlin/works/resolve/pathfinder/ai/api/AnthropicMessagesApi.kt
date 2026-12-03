@@ -1853,34 +1853,29 @@ internal fun convertTools(
 private fun missingSseField(eventName: String, field: String): ProviderStreamException =
     ProviderStreamException("Anthropic $eventName event is missing required field \"$field\"")
 
-/**
- * Accumulates the streamed response. Blocks are keyed by the upstream
- * `index` field; events interleave freely.
- */
+/** Open blocks are keyed by the provider's `index` field; events can interleave. */
 internal class AnthropicStreamState(
     private val model: Model,
     private val timestampMs: Long,
     private val isOAuth: Boolean = false
 ) {
     private sealed interface Block {
-        val streamIndex: Int
-
         /** Last immutable [Content] rendered for this block; null when stale. */
         var built: Content?
     }
 
-    private class Text(override val streamIndex: Int) : Block {
+    private class Text : Block {
         val text = StringBuilder()
         override var built: Content? = null
     }
 
-    private class Thinking(override val streamIndex: Int, val redacted: Boolean) : Block {
+    private class Thinking(val redacted: Boolean) : Block {
         val thinking = StringBuilder()
         var signature = ""
         override var built: Content? = null
     }
 
-    private class Tool(override val streamIndex: Int) : Block {
+    private class Tool : Block {
         var id = ""
         var name = ""
 
@@ -1970,21 +1965,21 @@ internal class AnthropicStreamState(
             ?: throw missingSseField("content_block_start", "content_block")
         val type = contentBlock.str("type")
         val block: Block = when (type) {
-            "text" -> Text(index).apply {
+            "text" -> Text().apply {
                 contentBlock["text"].strOrNull()?.let { text.append(it) }
             }
 
-            "thinking" -> Thinking(index, redacted = false).apply {
+            "thinking" -> Thinking(redacted = false).apply {
                 contentBlock["thinking"].strOrNull()?.let { thinking.append(it) }
                 contentBlock["signature"].strOrNull()?.let { signature = it }
             }
 
-            "redacted_thinking" -> Thinking(index, redacted = true).apply {
+            "redacted_thinking" -> Thinking(redacted = true).apply {
                 thinking.append("[Reasoning redacted]")
                 signature = contentBlock["data"].strOrNull() ?: ""
             }
 
-            "tool_use" -> Tool(index).apply {
+            "tool_use" -> Tool().apply {
                 id = contentBlock["id"].strOrNull() ?: ""
                 var blockName = contentBlock["name"].strOrNull() ?: ""
                 if (isOAuth) blockName = fromClaudeCodeName(blockName, tools)
@@ -2059,7 +2054,7 @@ internal class AnthropicStreamState(
 
     fun onContentBlockStop(event: JsonObject): List<AssistantMessageEvent> {
         val index = event.int("index") ?: throw missingSseField("content_block_stop", "index")
-        val blockIndex = byStreamIndex[index] ?: return emptyList()
+        val blockIndex = byStreamIndex.remove(index) ?: return emptyList()
         return when (val block = blocks[blockIndex]) {
             is Text -> listOf(
                 AssistantMessageEvent.TextEnd(blockIndex, block.text.toString(), snapshot())

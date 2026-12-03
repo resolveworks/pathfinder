@@ -249,6 +249,58 @@ class GoogleGenerativeAiStreamTest {
     }
 
     @Test
+    fun `sse error after text fails without retry even after STOP`() = runTest {
+        val envelope =
+            """{"error":{"code":503,"status":"UNAVAILABLE","message":"Try again later"}}"""
+        for (finishReason in listOf(null, "STOP")) {
+            val finish = finishReason?.let { ",\"finishReason\":\"$it\"" }.orEmpty()
+            val transport = FakeTransport()
+            transport.enqueueResponse(
+                sse(
+                    """{"candidates":[{"content":{"parts":[{"text":"partial"}]}$finish}]}""",
+                    envelope,
+                    """{"candidates":[{"content":{"parts":[{"text":"ignored"}]},"finishReason":"STOP"}]}"""
+                )
+            )
+            val events = api(transport).stream(
+                model,
+                context,
+                GoogleGenerativeAiApi.GoogleOptions(apiKey = "test-key", maxRetries = 1)
+            ).toList()
+
+            assertEquals(
+                listOf(
+                    AssistantMessageEvent.Start::class,
+                    AssistantMessageEvent.TextStart::class,
+                    AssistantMessageEvent.TextDelta::class,
+                    AssistantMessageEvent.Error::class
+                ),
+                events.map { it::class }
+            )
+            val error = assertIs<AssistantMessageEvent.Error>(events.last())
+            assertEquals(StopReason.ERROR, error.reason)
+            assertEquals(finishReason, error.error.rawStopReason)
+            assertEquals(listOf(TextContent("partial")), error.error.content)
+            assertEquals("got status: UNAVAILABLE. $envelope", error.error.errorMessage)
+            assertEquals(1, transport.requests.size)
+        }
+    }
+
+    @Test
+    fun `sse error envelope requires a numeric error code in the SDK range`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueResponse(
+            sse(
+                """{"error":{"code":"503","status":"UNAVAILABLE"}}""",
+                """{"error":{"code":200,"status":"OK"}}""",
+                """{"error":{"code":600}}""",
+                """{"candidates":[{"finishReason":"STOP"}]}"""
+            )
+        )
+        assertIs<AssistantMessageEvent.Done>(events(transport).last())
+    }
+
+    @Test
     fun `prompt blocks report the reason, message and safety ratings instead of an incomplete stream`() =
         runTest {
             val transport = FakeTransport()

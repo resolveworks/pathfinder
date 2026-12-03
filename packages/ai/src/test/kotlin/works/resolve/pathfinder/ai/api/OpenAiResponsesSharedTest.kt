@@ -860,30 +860,41 @@ class OpenAiResponsesSharedTest {
     }
 
     @Test
-    fun `azure backfills encrypted_content from the terminal response`() {
-        val s = state()
-        s.onEvent(
-            event(
-                """{"type":"response.output_item.added","output_index":0,
-                    "item":{"type":"reasoning","id":"rs_1","summary":[]}}"""
-            )
+    fun `azure backfills missing and empty encrypted content only from nonempty terminal content`() {
+        val encrypted = JsonPrimitive("ENC")
+        val empty = JsonPrimitive("")
+        val fixtures = listOf(
+            Triple(null, encrypted, encrypted),
+            Triple(JsonNull, encrypted, encrypted),
+            Triple(empty, encrypted, encrypted),
+            Triple(null, empty, null),
+            Triple(null, JsonNull, null)
         )
-        s.onEvent(
-            event(
-                """{"type":"response.output_item.done","output_index":0,
-                    "item":{"type":"reasoning","id":"rs_1","summary":[]}}"""
+        for ((stored, terminal, expected) in fixtures) {
+            val s = state(model(provider = "azure-openai", api = "azure-openai-responses"))
+            val item = buildJsonObject {
+                put("type", "reasoning")
+                put("id", "rs_1")
+                put("summary", JsonArray(emptyList()))
+                stored?.let { put("encrypted_content", it) }
+            }
+            s.onEvent(
+                event("""{"type":"response.output_item.done","output_index":0,"item":$item}""")
             )
-        )
-        s.onEvent(
-            event(
-                """{"type":"response.completed","response":{"status":"completed",
-                    "output":[{"type":"reasoning","id":"rs_1","encrypted_content":"ENC"}]}}"""
+            s.onEvent(
+                event(
+                    """{"type":"response.completed","response":{"status":"completed",
+                        "output":[{"type":"reasoning","id":"rs_1","encrypted_content":$terminal}]}}"""
+                )
             )
-        )
-        val snapshot = s.partialSnapshot()
-        val thinking = snapshot.content.single() as ThinkingContent
-        val signature = json.parseToJsonElement(thinking.thinkingSignature!!).jsonObject
-        assertEquals("ENC", signature["encrypted_content"]!!.jsonPrimitive.content)
+            val thinking = assertIs<ThinkingContent>(s.partialSnapshot().content.single())
+            val signature = json.parseToJsonElement(thinking.thinkingSignature!!).jsonObject
+            assertEquals(
+                expected,
+                signature["encrypted_content"],
+                "stored=$stored, terminal=$terminal"
+            )
+        }
     }
 
     @Test

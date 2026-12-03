@@ -1113,7 +1113,7 @@ object OpenAiResponsesShared {
             for (element in responseOutput ?: return) {
                 val item = element as? JsonObject ?: continue
                 if (item.string("type") != "reasoning") continue
-                val encrypted = item.string("encrypted_content") ?: continue
+                val encrypted = item.truthyString("encrypted_content") ?: continue
                 val block = item.string("id")?.let { reasoningBlocksById[it] } ?: continue
                 val stored = block.thinkingSignature ?: continue
                 val storedItem = try {
@@ -1121,7 +1121,7 @@ object OpenAiResponsesShared {
                 } catch (_: Exception) {
                     null
                 } ?: continue
-                if (storedItem["encrypted_content"] != null) continue
+                if (storedItem.truthyString("encrypted_content") != null) continue
                 block.thinkingSignature = buildJsonObject {
                     storedItem.forEach { (k, v) -> put(k, v) }
                     put("encrypted_content", encrypted)

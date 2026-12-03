@@ -43,7 +43,6 @@ import works.resolve.pathfinder.ai.toModelThinkingLevel
 import works.resolve.pathfinder.ai.toToolChoice
 import works.resolve.pathfinder.ai.transport.ProviderHttpException
 import works.resolve.pathfinder.ai.transport.ResponseHeadersTimeoutException
-import works.resolve.pathfinder.ai.transport.SseEvent
 import works.resolve.pathfinder.ai.transport.TransportRequest
 import works.resolve.pathfinder.ai.transport.TransportResponse
 import works.resolve.pathfinder.ai.transport.WebSocketCloseException
@@ -484,10 +483,7 @@ class OpenAICodexResponsesApi(
                         )
                     val mapped = mapCodexEvent(obj) { endTurn = it }
                         ?: return@transformWhile true
-                    processSseEvent(
-                        works.resolve.pathfinder.ai.transport.SseEvent(mapped.first.toString()),
-                        state
-                    )?.forEach { emit(it) }
+                    state.onEvent(mapped.first).forEach { emit(it) }
                     !mapped.second
                 }
             )
@@ -673,7 +669,7 @@ class OpenAICodexResponsesApi(
                     startedOutput = true
                     onStart()
                 }
-                processSseEvent(SseEvent(mapped.first.toString()), state)?.forEach { emit(it) }
+                state.onEvent(mapped.first).forEach { emit(it) }
                 if (mapped.second) break
             }
             if (useCachedContext && entry != null) {

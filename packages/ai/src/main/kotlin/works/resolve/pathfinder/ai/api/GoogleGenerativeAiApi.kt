@@ -59,6 +59,7 @@ import works.resolve.pathfinder.ai.utils.optionsToString
 import works.resolve.pathfinder.ai.utils.redactedSecret
 import works.resolve.pathfinder.ai.utils.sanitizeSurrogates
 import works.resolve.pathfinder.ai.utils.strOrNull
+import works.resolve.pathfinder.ai.utils.strictDouble
 import works.resolve.pathfinder.ai.utils.truthyString
 import works.resolve.pathfinder.ai.utils.withCauseDetail
 import works.resolve.pathfinder.telemetry.TelemetryContext
@@ -384,6 +385,16 @@ internal object GoogleStreamEngine {
             }
             if (chunk !is JsonObject) {
                 throw ProviderStreamException("Malformed SSE JSON payload: expected a JSON object")
+            }
+
+            // An HTTP 200 can carry a terminal API error in the stream, even after STOP.
+            val error = chunk.obj("error")
+            val code = error.strictDouble("code")
+            if (error != null && code != null && code >= 400 && code < 600) {
+                val status = error["status"]
+                throw ProviderStreamException(
+                    "got status: ${status.strOrNull() ?: status ?: "undefined"}. $chunk"
+                )
             }
 
             receivedChunkCount++

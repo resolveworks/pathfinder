@@ -680,14 +680,6 @@ internal fun Flow<SseEvent>.processOpenAiResponsesSse(
     true
 }
 
-internal fun processSseEvent(
-    event: SseEvent,
-    state: OpenAiResponsesShared.ResponsesStreamState
-): List<AssistantMessageEvent>? {
-    if (event.data.trim() == "[DONE]") return null
-    return processResponsesSseData(parseResponsesSseData(event.data), state)
-}
-
 private fun parseResponsesSseData(data: String): JsonElement = try {
     responsesJson.parseToJsonElement(data)
 } catch (error: Exception) {

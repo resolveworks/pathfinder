@@ -366,7 +366,7 @@ class AnthropicMessagesStreamTest {
     }
 
     @Test
-    fun `interleaved tool and thinking blocks route by upstream index`() = runTest {
+    fun `interleaved tool and thinking blocks route only while open`() = runTest {
         val transport = FakeTransport()
         transport.enqueueNamedResponse(
             messageStart(),
@@ -382,7 +382,10 @@ class AnthropicMessagesStreamTest {
                 """{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"th\":1}"}}""",
             "content_block_stop" to """{"type":"content_block_stop","index":1}""",
             "content_block_delta" to
+                """{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"late"}}""",
+            "content_block_delta" to
                 """{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"s"}}""",
+            "content_block_stop" to """{"type":"content_block_stop","index":1}""",
             "content_block_stop" to """{"type":"content_block_stop","index":0}""",
             messageDelta(stopReason = "tool_use"),
             messageStop
@@ -399,9 +402,14 @@ class AnthropicMessagesStreamTest {
         assertEquals("toolu_1", call.id)
         assertEquals("edit", call.name)
         assertEquals(buildJsonObject { put("path", 1) }, call.arguments)
+        assertNull(call.argumentsError)
+        assertEquals(
+            listOf("{\"pa", "th\":1}"),
+            events.filterIsInstance<AssistantMessageEvent.ToolCallDelta>().map { it.delta }
+        )
         val toolEnd = events.filterIsInstance<AssistantMessageEvent.ToolCallEnd>().single()
         assertEquals(1, toolEnd.contentIndex)
-        assertEquals(buildJsonObject { put("path", 1) }, toolEnd.toolCall.arguments)
+        assertEquals(call, toolEnd.toolCall)
     }
 
     @Test
