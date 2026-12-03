@@ -11,6 +11,7 @@
     <string name="chat_compacting">Compacting…</string>
     <string name="chat_queued">Queued: %1$s</string>
     <string name="chat_compacted">Compacted</string>
+    <string name="chat_copy_message">Copy message</string>
 
     <string name="action_new_chat">New chat</string>
     <string name="action_share_session">Share session</string>

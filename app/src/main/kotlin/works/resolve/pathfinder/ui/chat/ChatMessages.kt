@@ -1,5 +1,6 @@
 package works.resolve.pathfinder.ui.chat
 
+import android.content.ClipData
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,7 +13,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.contextmenu.builder.item
+import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.selection.rememberSelectionState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -25,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -33,6 +38,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -57,6 +64,7 @@ import com.mikepenz.markdown.model.StreamingMarkdownState
 import com.mikepenz.markdown.model.rememberStreamingMarkdownState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -252,9 +260,10 @@ private fun UserMessageItem(message: UserMessage, modifier: Modifier = Modifier)
         ) {
             // pi renders user markdown literally (markers preserved, not
             // parsed), so the bubble stays plain text.
-            SelectionContainer {
+            val text = remember(message.content) { message.content.textContent() }
+            CopyableMessage(text = text) {
                 Text(
-                    text = message.content.textContent(),
+                    text = text,
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSecondaryContainer,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
@@ -404,9 +413,8 @@ private fun AssistantMessageItem(
     showThinking: Boolean,
     modifier: Modifier = Modifier
 ) {
-    // One container per message: selection spans a single reply, not the
-    // transcript.
-    SelectionContainer(modifier = modifier.fillMaxWidth()) {
+    val text = remember(message.content) { message.content.textContent() }
+    CopyableMessage(text = text, modifier = modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -421,6 +429,38 @@ private fun AssistantMessageItem(
             }
         }
     }
+}
+
+private object CopyMessageMenuKey
+
+@Composable
+private fun CopyableMessage(
+    text: String,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val selection = rememberSelectionState()
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    val label = stringResource(R.string.chat_copy_message)
+    SelectionContainer(
+        state = selection,
+        // Extend the selection toolbar instead of competing for its long press.
+        modifier = if (text.isNotBlank()) {
+            modifier.appendTextContextMenuComponents {
+                item(key = CopyMessageMenuKey, label = label) {
+                    scope.launch {
+                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(null, text)))
+                    }
+                    selection.clear()
+                    close()
+                }
+            }
+        } else {
+            modifier
+        },
+        content = content
+    )
 }
 
 /**
