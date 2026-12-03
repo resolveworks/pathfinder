@@ -6,25 +6,6 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-/** One step of a [JsonChange] path: an object member key or an array index. */
-sealed interface JsonPathSegment {
-    data class Key(val key: String) : JsonPathSegment
-
-    data class Index(val index: Int) : JsonPathSegment
-}
-
-/** A path from the root value: member keys and array indices. */
-typealias JsonPath = List<JsonPathSegment>
-
-/** One change a piece of text made to the value; see [StreamingJsonParser]. */
-sealed interface JsonChange {
-    val path: JsonPath
-
-    data class Set(override val path: JsonPath, val value: JsonElement) : JsonChange
-
-    data class Append(override val path: JsonPath, val text: String) : JsonChange
-}
-
 /** Where a value sits in its parent; absent for a value in an invalid position, which is read but dropped. */
 private sealed interface Slot {
     data object Root : Slot
@@ -75,14 +56,7 @@ private enum class FramePhase { KEY, COLON, VALUE, COMMA }
 private enum class StringTarget { KEY, VALUE }
 
 /** An open object or array. Its [container] is never handed out while open; snapshots get copies. */
-private class Frame(
-    val container: Container,
-    val slot: Slot?,
-    /** Where the container sits, when its changes are reported. */
-    val path: JsonPath?,
-    /** Whether changes inside it are reported; when not, its whole value is reported as it closes. */
-    val reportsInside: Boolean
-) {
+private class Frame(val container: Container, val slot: Slot?) {
     /** Objects: the key read last, where the member value goes. */
     var key: String? = null
 
@@ -91,39 +65,14 @@ private class Frame(
 }
 
 /** An unterminated string. */
-private class OpenString(
-    val target: StringTarget,
-    val slot: Slot?,
-    /** Where a value string sits, when its changes are reported. */
-    val path: JsonPath?,
-    /** The change this string extends, while it is the newest change of the piece. */
-    var change: OpenChange? = null
-) {
+private class OpenString(val target: StringTarget, val slot: Slot?) {
     val text = StringBuilder()
 
     /** Escape read so far: "" for none, otherwise a backslash and up to five more characters. */
     var escape = ""
 }
 
-/** A change still being extended by the piece being read. */
-private sealed class OpenChange {
-    abstract val path: JsonPath
-
-    abstract fun toJsonChange(): JsonChange
-
-    class Set(override val path: JsonPath, var value: JsonElement) : OpenChange() {
-        override fun toJsonChange(): JsonChange = JsonChange.Set(path, value)
-    }
-
-    class Append(override val path: JsonPath, var text: String) : OpenChange() {
-        override fun toJsonChange(): JsonChange = JsonChange.Append(path, text)
-    }
-}
-
 private class Pending(val slot: Slot, val value: JsonElement)
-
-// Changes are reported at most this deep, so a path costs O(1) to build.
-private const val MAX_REPORTED_DEPTH = 32
 
 // Copy credit per append and per appended character. The floor keeps small documents fresh at every snapshot.
 private const val CREDIT_PER_APPEND = 256
@@ -154,10 +103,10 @@ private val SIMPLE_ESCAPES: Map<Char, Char> = mapOf(
 /**
  * Incremental, tolerant parsing of JSON text that arrives in pieces, such as streamed tool-call arguments.
  *
- * [StreamingJsonParser.append] reads each piece once, so a stream costs time and memory linear in its length, and
- * [StreamingJsonParser.snapshot] returns the value of the text read so far. Snapshots are plain JSON values and never
- * change once returned: the parser copies the containers that are still open (the "open path") into every new snapshot
- * and shares completed containers and strings. The rules for incomplete text follow [parseStreamingJson]:
+ * [StreamingJsonParser.append] reads only the new piece, and [StreamingJsonParser.snapshot] returns the value of the
+ * text read so far. Snapshots never change once returned: the parser copies the containers that are still open (the
+ * "open path") into each new snapshot and shares completed containers and strings. The rules for incomplete text
+ * follow [parseStreamingJson]:
  *
  * - An unterminated string shows the characters read so far; an unterminated escape is held back until complete.
  * - An unterminated container shows the members and elements read so far.
@@ -174,17 +123,10 @@ private val SIMPLE_ESCAPES: Map<Char, Char> = mapOf(
  * (it was trimmed), a string that contains a raw control character or an invalid escape stays visible while it streams
  * (it was dropped until the document was complete), and `NaN` and `Infinity` words are dropped.
  *
- * [StreamingJsonParser.append] also returns the changes the piece made, for a writer that keeps its own copy of the
- * value and applies them instead of re-assigning snapshots: [JsonChange.Set] when a key, an array item or a finished
- * value appears (a new string is set once with its first text, a container empty), [JsonChange.Append] when the piece
- * extended an open string. Unterminated numbers and literals are not reported until they end. A container nested more
- * than 32 levels deep is reported as one `Set` of its whole value when it closes, so paths stay short.
- *
  * Cost: copying the open path costs its member and element count. Each [StreamingJsonParser.append] earns copy credit
  * proportional to its length plus a constant; [StreamingJsonParser.snapshot] spends it and returns the previous
- * snapshot while the open path costs more than the credit. So a document that keeps a very large container open
- * (thousands of elements) shows a preview that lags a little behind the text, and no input makes the total work grow
- * faster than the text.
+ * snapshot while the open path costs more than the credit. This bounds container copying at the cost of a preview
+ * that can lag behind the text while a large container is open.
  */
 class StreamingJsonParser {
     private var root: JsonElement? = null
@@ -200,16 +142,8 @@ class StreamingJsonParser {
     private var dirty = false
     private var snapshot: JsonElement? = null
 
-    /** Changes of the piece being read. */
-    private val changes = ArrayList<OpenChange>()
-
-    /**
-     * Read the next piece of text; returns the changes it made, in order. Costs time linear in [text]'s length.
-     */
-    fun append(text: String): List<JsonChange> {
+    fun append(text: String) {
         credit += CREDIT_PER_APPEND + CREDIT_PER_CHARACTER * text.length
-        changes.clear()
-        openString?.change = null
         var index = 0
         while (index < text.length && !done) {
             val open = openString
@@ -224,7 +158,6 @@ class StreamingJsonParser {
                 }
             }
         }
-        return changes.map { it.toJsonChange() }
     }
 
     /**
@@ -344,37 +277,12 @@ class StreamingJsonParser {
             frame.container is Container.Members &&
             (frame.phase == FramePhase.KEY || frame.phase == FramePhase.COMMA)
         ) {
-            openString = OpenString(StringTarget.KEY, slot = null, path = null)
+            openString = OpenString(StringTarget.KEY, slot = null)
             return
         }
         val slot = valueSlot()
-        val path = reportedPath(slot)
-        val open = OpenString(StringTarget.VALUE, slot, path)
         if (slot != null) dirty = true
-        if (path != null) open.change = report(OpenChange.Set(path, JsonPrimitive("")))
-        openString = open
-    }
-
-    /** The path of a value at [slot] in the innermost open container, when its changes are reported. */
-    private fun reportedPath(slot: Slot?): JsonPath? = when (slot) {
-        null -> null
-
-        is Slot.Root -> emptyList()
-
-        is Slot.Member -> {
-            val frame = stack.last()
-            if (frame.reportsInside) frame.path!! + JsonPathSegment.Key(slot.key) else null
-        }
-
-        is Slot.Element -> {
-            val frame = stack.last()
-            if (frame.reportsInside) frame.path!! + JsonPathSegment.Index(slot.index) else null
-        }
-    }
-
-    private fun report(change: OpenChange): OpenChange {
-        changes.add(change)
-        return change
+        openString = OpenString(StringTarget.VALUE, slot)
     }
 
     /** Continue an escape with [char]; returns false when [char] is not part of it and must be read normally. */
@@ -412,22 +320,7 @@ class StreamingJsonParser {
 
     private fun appendString(open: OpenString, text: String) {
         open.text.append(text)
-        if (open.target != StringTarget.VALUE) return
-        if (open.slot != null) dirty = true
-        val path = open.path ?: return
-        // Extend this string's newest change while nothing came after it; otherwise report an append.
-        val change = open.change
-        if (change != null && changes.lastOrNull() === change) {
-            when (change) {
-                is OpenChange.Set ->
-                    change.value =
-                        JsonPrimitive((change.value as JsonPrimitive).content + text)
-
-                is OpenChange.Append -> change.text += text
-            }
-            return
-        }
-        open.change = report(OpenChange.Append(path, text))
+        if (open.target == StringTarget.VALUE && open.slot != null) dirty = true
     }
 
     private fun endString(open: OpenString) {
@@ -449,11 +342,7 @@ class StreamingJsonParser {
         scalar = ""
         scalarSlot = null
         val value = scalarValue(token)
-        if (value != null) {
-            place(slot, value)
-            val path = reportedPath(slot)
-            if (path != null) report(OpenChange.Set(path, value))
-        }
+        if (value != null) place(slot, value)
         valueEnded(stack.lastOrNull())
     }
 
@@ -474,26 +363,20 @@ class StreamingJsonParser {
 
     private fun openContainer(container: Container) {
         val slot = valueSlot()
-        val path = reportedPath(slot)
-        // A fresh, empty value: the working container keeps changing, and a change never does.
+        // Reserve the slot and its copy cost now; snapshots override it with the open child's copy.
         place(
             slot,
             if (container is Container.Members) JsonObject(emptyMap()) else JsonArray(emptyList())
         )
-        stack.add(Frame(container, slot, path, path != null && path.size < MAX_REPORTED_DEPTH))
+        stack.add(Frame(container, slot))
         pathCost += 1
         dirty = true
-        if (path != null) report(OpenChange.Set(path, emptyContainer(container)))
     }
 
     private fun closeContainer() {
         val frame = stack.removeLastOrNull() ?: return
         pathCost -= frame.container.size + 1
         dirty = true
-        // Too deep to report inside: the whole value, final now that it is closed.
-        if (frame.path != null && !frame.reportsInside) {
-            report(OpenChange.Set(frame.path, frame.container.copy(emptyList())))
-        }
         place(frame.slot, frame.container.copy(emptyList()))
         valueEnded(stack.lastOrNull())
     }
@@ -571,9 +454,6 @@ class ToolCallArgumentsStream {
     /** The result of [replace]: the missing piece when the text continued, and its partial arguments. */
     data class Replacement(val delta: String?, val arguments: JsonObject)
 
-    /** The raw argument text received so far. */
-    val text: String get() = rawText
-
     /** Append a piece of argument text; returns the partial arguments, a new object whenever they changed. */
     fun append(delta: String): JsonObject {
         rawText += delta
@@ -607,9 +487,6 @@ class ToolCallArgumentsStream {
         return arguments
     }
 }
-
-private fun emptyContainer(container: Container): JsonElement =
-    if (container is Container.Members) JsonObject(emptyMap()) else JsonArray(emptyList())
 
 private fun isDelimiter(char: Char): Boolean = char == ' ' ||
     char == '\t' ||

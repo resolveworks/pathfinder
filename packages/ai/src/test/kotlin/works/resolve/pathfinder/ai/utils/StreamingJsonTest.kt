@@ -2,7 +2,6 @@ package works.resolve.pathfinder.ai.utils
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -332,133 +331,69 @@ class StreamingJsonTest {
         }
     }
 
-    // --- Changes ---
-
     @Test
-    fun reportsANumberThatEndsAndAStringThatStartsInOnePieceInOrder() {
+    fun endsANumberAndStartsAStringInOnePiece() {
         val parser = StreamingJsonParser()
-        assertEquals(
-            listOf(JsonChange.Set(emptyList(), JsonObject(emptyMap()))),
-            parser.append("{\"n\":1")
-        )
-        assertEquals(
-            listOf(
-                JsonChange.Set(listOf(JsonPathSegment.Key("n")), JsonPrimitive(12.0)),
-                JsonChange.Set(listOf(JsonPathSegment.Key("s")), JsonPrimitive("ab"))
-            ),
-            parser.append("2,\"s\":\"ab")
-        )
-        assertEquals(
-            listOf(JsonChange.Append(listOf(JsonPathSegment.Key("s")), "c")),
-            parser.append("c\",\"t\":tru")
-        )
-        assertEquals(
-            listOf(JsonChange.Set(listOf(JsonPathSegment.Key("t")), JsonPrimitive(true))),
-            parser.append("e}")
-        )
-        assertEquals(emptyList<JsonChange>(), parser.append(" {\"ignored\":1}"))
+        parser.append("{\"n\":1")
+        assertJson(json("{\"n\":1}"), parser.snapshot())
+        parser.append("2,\"s\":\"ab")
+        assertJson(json("{\"n\":12,\"s\":\"ab\"}"), parser.snapshot())
+        parser.append("c\",\"t\":tru")
+        assertJson(json("{\"n\":12,\"s\":\"abc\",\"t\":true}"), parser.snapshot())
+        parser.append("e}")
+        assertJson(json("{\"n\":12,\"s\":\"abc\",\"t\":true}"), parser.snapshot())
     }
 
     @Test
-    fun reportsNestedObjectsAndArraysAsEmptyContainersThenTheirMembersAndItems() {
+    fun showsNestedObjectsAndArraysAsTheyGrow() {
         val parser = StreamingJsonParser()
-        assertEquals(
-            listOf(
-                JsonChange.Set(emptyList(), JsonObject(emptyMap())),
-                JsonChange.Set(listOf(JsonPathSegment.Key("a")), JsonArray(emptyList())),
-                JsonChange.Set(
-                    listOf(JsonPathSegment.Key("a"), JsonPathSegment.Index(0)),
-                    JsonPrimitive(1.0)
-                ),
-                JsonChange.Set(
-                    listOf(JsonPathSegment.Key("a"), JsonPathSegment.Index(1)),
-                    JsonObject(emptyMap())
-                ),
-                JsonChange.Set(
-                    listOf(
-                        JsonPathSegment.Key("a"),
-                        JsonPathSegment.Index(1),
-                        JsonPathSegment.Key("b")
-                    ),
-                    JsonArray(emptyList())
-                ),
-                JsonChange.Set(
-                    listOf(
-                        JsonPathSegment.Key("a"),
-                        JsonPathSegment.Index(1),
-                        JsonPathSegment.Key("b"),
-                        JsonPathSegment.Index(0)
-                    ),
-                    JsonPrimitive("x")
-                )
-            ),
-            parser.append("{\"a\":[1,{\"b\":[\"x\"")
-        )
-        assertEquals(
-            listOf(
-                JsonChange.Set(
-                    listOf(
-                        JsonPathSegment.Key("a"),
-                        JsonPathSegment.Index(1),
-                        JsonPathSegment.Key("b"),
-                        JsonPathSegment.Index(1)
-                    ),
-                    JsonPrimitive("y")
-                )
-            ),
-            parser.append(",\"y")
-        )
-        assertEquals(
-            listOf(
-                JsonChange.Append(
-                    listOf(
-                        JsonPathSegment.Key("a"),
-                        JsonPathSegment.Index(1),
-                        JsonPathSegment.Key("b"),
-                        JsonPathSegment.Index(1)
-                    ),
-                    "z"
-                ),
-                JsonChange.Set(listOf(JsonPathSegment.Key("a")), JsonPrimitive("again"))
-            ),
-            parser.append("z\"]}],\"a\":\"again\"}")
-        )
+        parser.append("{\"a\":[1,{\"b\":[\"x\"")
+        assertJson(json("{\"a\":[1,{\"b\":[\"x\"]}]}"), parser.snapshot())
+        parser.append(",\"y")
+        assertJson(json("{\"a\":[1,{\"b\":[\"x\",\"y\"]}]}"), parser.snapshot())
+        parser.append("z\"]}],\"a\":\"again\"}")
+        assertJson(json("{\"a\":\"again\"}"), parser.snapshot())
     }
 
     @Test
-    fun holdsSplitEscapesBackAndReportsTheirDecodedTextOnceComplete() {
+    fun holdsSplitEscapesBackUntilTheDecodedTextIsComplete() {
         val parser = StreamingJsonParser()
         parser.append("{\"a\":\"x")
-        assertEquals(emptyList<JsonChange>(), parser.append("\\u00"))
-        assertEquals(
-            listOf(JsonChange.Append(listOf(JsonPathSegment.Key("a")), "é")),
-            parser.append("e9")
-        )
+        val before = parser.snapshot()
+        assertJson(json("{\"a\":\"x\"}"), before)
+        parser.append("\\u00")
+        assertSame(before, parser.snapshot())
+        parser.append("e9")
+        assertJson(json("{\"a\":\"xé\"}"), parser.snapshot())
     }
 
     @Test
-    fun reportsAContainerNestedDeeperThanTheReportLimitOnceWholeWhenItCloses() {
-        val depth = 40
-        val text = "{\"a\":".repeat(depth) + "\"deep\"" + "}".repeat(depth)
-        val changes = StreamingJsonParser().append(text)
-        assertEquals(34, changes.size)
-        val last = assertIs<JsonChange.Set>(changes.last())
-        assertEquals(32, last.path.size)
-        assertJson(json(text.substring(32 * 5, text.length - 32)), last.value)
-    }
-
-    @Test
-    fun reportsNothingForValuesInInvalidPositionsAndTextAfterTheRoot() {
+    fun ignoresValuesInInvalidPositionsAndTextAfterTheRoot() {
         val parser = StreamingJsonParser()
-        assertEquals(
-            listOf(
-                JsonChange.Set(emptyList(), JsonObject(emptyMap())),
-                JsonChange.Set(listOf(JsonPathSegment.Key("a")), JsonPrimitive(1.0)),
-                JsonChange.Set(listOf(JsonPathSegment.Key("b")), JsonPrimitive("x"))
-            ),
-            parser.append("{\"a\":1 2, \"b\" \"x\"}")
-        )
-        assertEquals(emptyList<JsonChange>(), parser.append("{\"c\":3}"))
+        parser.append("{\"a\":1 2, \"b\" \"x\"}")
+        val root = parser.snapshot()
+        assertJson(json("{\"a\":1,\"b\":\"x\"}"), root)
+        parser.append("{\"c\":3}")
+        assertSame(root, parser.snapshot())
+    }
+
+    @Test
+    fun letsThePreviewOfALargeOpenArrayLagUntilItCanAffordACopy() {
+        val count = 2_000
+        val parser = StreamingJsonParser()
+        parser.append("[0")
+        var shown = 1
+        var lagged = false
+        for (index in 1 until count) {
+            parser.append(",$index")
+            val items = parser.snapshot() as JsonArray
+            assertTrue(items.size in shown..(index + 1))
+            lagged = lagged || items.size < index + 1
+            shown = items.size
+        }
+        assertTrue(lagged)
+        parser.append("]")
+        assertJson(JsonArray((0 until count).map(::JsonPrimitive)), parser.snapshot())
     }
 
     // --- ToolCallArgumentsStream ---
@@ -473,8 +408,10 @@ class StreamingJsonTest {
         )
         val before = args.append("y")
         assertSame(before, args.append(""))
-        assertEquals("  {\"path\":\"a.ts\",\"content\":\"xy", args.text)
-        assertEquals(parseToolCallArguments("  {\"path\":\"a.ts\",\"content\":\"xy"), args.finish())
+        val incomplete = args.finish()
+        assertEquals(parseToolCallArguments("  {\"path\":\"a.ts\",\"content\":\"xy"), incomplete)
+        assertNotNull(incomplete.argumentsError)
+        assertTrue(incomplete.arguments.isEmpty())
         args.append("\"}")
         assertEquals(
             parseToolCallArguments("{\"path\":\"a.ts\",\"content\":\"xy\"}"),
@@ -502,7 +439,7 @@ class StreamingJsonTest {
         val restarted = args.replace("{\"b\":2}")
         assertNull(restarted.delta)
         assertJson(json("{\"b\":2}"), restarted.arguments)
-        assertEquals("{\"b\":2}", args.text)
+        assertEquals(parseToolCallArguments("{\"b\":2}"), args.finish())
     }
 
     @Test
