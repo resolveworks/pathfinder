@@ -9,6 +9,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TestTimeSource
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
@@ -120,7 +121,7 @@ class ModelStreamTelemetryTest {
                 model,
                 Context(messages = emptyList()),
                 SimpleStreamOptions(telemetry = parent, reasoning = ThinkingLevel.HIGH)
-            ).toList()
+            ).take(expected.size).toList()
         }
         assertEquals(expected, received)
 
@@ -128,6 +129,8 @@ class ModelStreamTelemetryTest {
         assertEquals("caller", parent.name)
         assertEquals("pi.ai.request", span.name)
         assertEquals(parent.id, span.parentId)
+        assertEquals(SpanStatus.Ok, span.status)
+        assertTrue(span.settled)
         assertEquals(
             mapOf(
                 "provider" to attr("test"),

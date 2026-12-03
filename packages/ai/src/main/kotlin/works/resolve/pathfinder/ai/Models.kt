@@ -14,7 +14,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import works.resolve.pathfinder.ai.AssistantMessage
@@ -483,7 +485,7 @@ class Models(
                 options.reasoning?.let { put("reasoning", attr(it.name.lowercase())) }
             }
             val parent = options.telemetry ?: NOOP_TELEMETRY_CONTEXT
-            parent.startSpan(SpanOptions("pi.ai.request", startAttributes)) { span ->
+            val terminal = parent.startSpan(SpanOptions("pi.ai.request", startAttributes)) { span ->
                 val observer = ModelRequestObserver(model, startedMark, span)
                 val apiStream = try {
                     resolveApiStream(model, transcript, options)
@@ -499,26 +501,35 @@ class Models(
                         StopReason.ABORTED
                     }
                     val message = setupError(model, error, startedAt, reason)
-                    val event = AssistantMessageEvent.Error(reason, message)
                         .withStreamDuration(startedAt, startedMark)
-                    emit(event)
+                    val event = AssistantMessageEvent.Error(reason, message)
                     observer.onEvent(event)
                     observer.onResult(message)
-                    return@startSpan
+                    return@startSpan event
                 }
-                var result: AssistantMessage? = null
-                apiStream.collect { raw ->
-                    val event = raw.withStreamDuration(startedAt, startedMark)
-                    emit(event)
-                    observer.onEvent(event)
-                    when (event) {
-                        is AssistantMessageEvent.Done -> result = event.message
-                        is AssistantMessageEvent.Error -> result = event.error
-                        else -> {}
+                val result = apiStream.map { it.withStreamDuration(startedAt, startedMark) }
+                    .firstOrNull { event ->
+                        observer.onEvent(event)
+                        when (event) {
+                            is AssistantMessageEvent.Done, is AssistantMessageEvent.Error -> true
+
+                            else -> {
+                                emit(event)
+                                false
+                            }
+                        }
                     }
-                }
-                observer.onResult(result)
+                observer.onResult(
+                    when (result) {
+                        is AssistantMessageEvent.Done -> result.message
+                        is AssistantMessageEvent.Error -> result.error
+                        else -> null
+                    }
+                )
+                result
             }
+            // Collectors may stop at the terminal event; settle the request before handing it off.
+            terminal?.let { emit(it) }
         }
     }
 
