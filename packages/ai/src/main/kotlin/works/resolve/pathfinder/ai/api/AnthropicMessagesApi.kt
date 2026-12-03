@@ -1791,35 +1791,9 @@ private fun anthropicApiError(error: ProviderHttpException): AnthropicApiError? 
     )
 }
 
-// Keep the downgraded tool definitions stable across turns for prompt-cache reuse.
-// As with message threads, the cap bounds state without a session-lifecycle hook.
-private const val MAX_SESSIONS_OVER_STRICT_TOOL_LIMITS = 10_000
-private val sessionsOverStrictToolLimits = LinkedHashSet<String>()
-
-private fun hasExceededStrictToolLimits(sessionId: String?): Boolean =
-    sessionId != null && synchronized(sessionsOverStrictToolLimits) {
-        sessionId in sessionsOverStrictToolLimits
-    }
-
-private fun markStrictToolLimitsExceeded(sessionId: String?) {
-    if (sessionId == null) return
-    synchronized(sessionsOverStrictToolLimits) {
-        sessionsOverStrictToolLimits.add(sessionId)
-        if (sessionsOverStrictToolLimits.size > MAX_SESSIONS_OVER_STRICT_TOOL_LIMITS) {
-            sessionsOverStrictToolLimits.remove(sessionsOverStrictToolLimits.first())
-        }
-    }
-}
-
-private val ANTHROPIC_STRICT_TOOL_LIMIT_MESSAGES = listOf(
-    "The compiled grammar is too large",
-    "Too many strict tools (",
-    "Schemas contains too many parameters with union types ("
-)
-
 private fun isStrictToolLimitError(error: AnthropicApiError): Boolean = error.status == 400 &&
     error.type == "invalid_request_error" &&
-    ANTHROPIC_STRICT_TOOL_LIMIT_MESSAGES.any { error.message.contains(it) }
+    isStrictToolLimitErrorMessage(error.message)
 
 internal fun convertTools(
     tools: List<Tool>,

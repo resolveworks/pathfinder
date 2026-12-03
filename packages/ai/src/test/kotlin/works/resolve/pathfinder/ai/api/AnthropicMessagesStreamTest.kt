@@ -43,6 +43,7 @@ import works.resolve.pathfinder.ai.ThinkingLevelMap
 import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.UserMessage
+import works.resolve.pathfinder.ai.cleanupSessionResources
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
 import works.resolve.pathfinder.ai.testing.FakeClock
 import works.resolve.pathfinder.ai.testing.FakeTransport
@@ -2335,7 +2336,7 @@ class AnthropicMessagesStreamTest {
     }
 
     @Test
-    fun `strict sampling fallback is remembered only for the same session`() = runTest {
+    fun `strict sampling fallback is remembered only until that session is cleaned up`() = runTest {
         val grammarError = "The compiled grammar is too large"
         val strictModel = claude.copy(
             anthropicCompat = claude.anthropicCompat.copy(supportsStrictTools = true)
@@ -2347,13 +2348,15 @@ class AnthropicMessagesStreamTest {
             )
         )
         val transport = FakeTransport()
-        transport.enqueueError(
-            400,
-            """{"type":"error","error":{"type":"invalid_request_error","message":"$grammarError"}}"""
-        )
-        repeat(4) { transport.enqueueNamedResponse(textStream("ok")) }
         val adapter = api(transport)
-        for (sessionId in listOf("strict-limit-session", "strict-limit-session", "other", null)) {
+        suspend fun request(sessionId: String?, rejectStrict: Boolean = false) {
+            if (rejectStrict) {
+                transport.enqueueError(
+                    400,
+                    """{"type":"error","error":{"type":"invalid_request_error","message":"$grammarError"}}"""
+                )
+            }
+            transport.enqueueNamedResponse(textStream("ok"))
             val result = adapter.stream(
                 strictModel,
                 transcript,
@@ -2361,8 +2364,24 @@ class AnthropicMessagesStreamTest {
             ).toList()
             assertIs<AssistantMessageEvent.Done>(result.last())
         }
+        val first = "strict-limit-session"
+        val second = "other-strict-limit-session"
+        try {
+            request(first, rejectStrict = true)
+            request(first)
+            request(second, rejectStrict = true)
+            request(null)
+
+            cleanupSessionResources(first)
+            request(first)
+            request(second)
+        } finally {
+            cleanupSessionResources(first)
+            cleanupSessionResources(second)
+        }
         assertEquals(
-            listOf(true, null, null, true, true).map { preferred -> listOf(preferred, true) },
+            listOf(true, null, null, true, null, true, true, null)
+                .map { preferred -> listOf(preferred, true) },
             transport.requests.map { request ->
                 Json.parseToJsonElement(request.body.decodeToString())
                     .jsonObject["tools"]!!.jsonArray.map { tool ->

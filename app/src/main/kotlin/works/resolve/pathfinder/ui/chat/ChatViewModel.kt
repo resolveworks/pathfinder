@@ -796,6 +796,7 @@ class ChatViewModel(
                 transcriptMarkdown::parse
             )
         }
+        this.agent?.dispose()
         // Do not suspend between binding and publishing the session id:
         // collection can start immediately, and a frame must never render
         // incoming messages with the outgoing session's scroll state.
@@ -1150,7 +1151,14 @@ class ChatViewModel(
      * hook; the process may die first.
      */
     override fun onCleared() {
-        processScope.launch { authService.settleCredentialWrites() }
+        val outgoing = agent
+        val ownerJob = viewModelScope.coroutineContext[Job]
+        processScope.launch {
+            // Android cancels the scope before onCleared; wait for its work to settle.
+            ownerJob?.join()
+            outgoing?.dispose()
+            authService.settleCredentialWrites()
+        }
     }
 
     // ---- app foreground tracking (Android platform glue for OAuth gating) ----

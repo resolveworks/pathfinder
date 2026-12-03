@@ -45,6 +45,7 @@ import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.clampThinkingLevel
+import works.resolve.pathfinder.ai.cleanupSessionResources
 import works.resolve.pathfinder.ai.getSupportedThinkingLevels
 import works.resolve.pathfinder.ai.modelThinkingLevelFromWire
 import works.resolve.pathfinder.ai.utils.Retry
@@ -867,6 +868,17 @@ class AgentSession(
             idleWait ?: CompletableDeferred<Unit>().also { idleWait = it }
         }
         waiter.await()
+    }
+
+    /**
+     * Retires the session. The owner must stop submitting work before disposing it;
+     * settling the active run first lets its terminal events reach the session tree.
+     */
+    suspend fun dispose() {
+        abort()
+        agent.attachEventSink {}
+        agent.prepareNextTurnWithContext = null
+        cleanupSessionResources(manager.getSessionId())
     }
 
     /**
