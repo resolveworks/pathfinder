@@ -8,12 +8,9 @@ import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import java.security.SecureRandom
 import java.time.Instant
-import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.LocalTime
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.util.Locale
+import java.time.OffsetDateTime
+import java.time.format.DateTimeFormatterBuilder
+import java.time.format.DateTimeParseException
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -467,11 +464,10 @@ data class SessionInfo(
 /**
  * JSONL v3 session codec, pi's session file format: line 0 is the session
  * header, then one entry per line with pi's exact field names. Entry
- * timestamps encode as pi's ISO-8601 UTC strings with exactly three
- * millisecond digits and decode like `new Date(...)` (see [parseIso]);
- * internally entries carry epoch millis. Optional fields encode with the
- * omit-when-null convention (`?.let { put(...) }`): like pi's JSON.stringify
- * of optional fields, absent optionals are omitted, never materialized.
+ * timestamps are written in UTC with three fractional digits and read
+ * as strict ISO offset date-times; internally entries carry epoch millis.
+ * Optional fields are omitted when null, like absent fields in pi's
+ * JSON.stringify output.
  *
  * Divergences from pi:
  * - Decode is permissive like pi's parseSessionEntryLine but entry payloads
@@ -500,71 +496,16 @@ internal object JsonlCodec {
         data class Entry(val entry: SessionEntry) : Line
     }
 
-    private val isoFormatter: DateTimeFormatter =
-        DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT)
+    private val isoFormatter = DateTimeFormatterBuilder().appendInstant(3).toFormatter()
 
-    private const val MILLIS_PER_DAY = 86_400_000L
+    fun formatIso(millis: Long): String = isoFormatter.format(Instant.ofEpochMilli(millis))
 
-    /**
-     * ECMA-262 date-time parser for wire timestamps: accepts what
-     * `new Date(...)` accepts for the ISO forms — optional seconds,
-     * fractional seconds of any length, `Z`/`z` or `±HH:mm`/`±HHmm` zones
-     * (zoneless date-times read as local time, date-only as UTC), V8's
-     * end-of-month day rollover, and `24:00` midnight — and rejects what it
-     * rejects (out-of-range components, hour-only offsets, non-ISO shapes).
-     * Fractional digits past milliseconds truncate like `Date.getTime()`.
-     */
-    private val ECMA_DATE_TIME = Regex(
-        """(\d{4})-(\d{2})-(\d{2})(?:[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?([Zz]|[+-]\d{2}:?\d{2})?)?"""
-    )
-
-    fun formatIso(millis: Long): String =
-        isoFormatter.format(Instant.ofEpochMilli(millis).atZone(java.time.ZoneOffset.UTC))
-
-    fun parseIso(value: String): Long? {
-        val match = ECMA_DATE_TIME.matchEntire(value) ?: return null
-        val month = match.groupValues[2].toInt()
-        val day = match.groupValues[3].toInt()
-        if (month !in 1..12 || day !in 1..31) return null
-        val hasTime = match.groupValues[4].isNotEmpty()
-        val hour = if (hasTime) match.groupValues[4].toInt() else 0
-        val minute = if (hasTime) match.groupValues[5].toInt() else 0
-        val second = match.groupValues[6].takeIf { it.isNotEmpty() }?.toInt() ?: 0
-        val fractionMillis = match.groupValues[7].takeIf { it.isNotEmpty() }
-            ?.let { "${it}00".take(3).toInt() } ?: 0
-        if (minute !in 0..59 || second !in 0..59) return null
-        if (hour == 24) {
-            if (minute != 0 || second != 0 || fractionMillis != 0) return null
-        } else if (hour > 24) {
-            return null
-        }
-        // V8 rolls day overflow past the month's end instead of rejecting it.
-        val date = LocalDate.of(match.groupValues[1].toInt(), month, 1).plusDays((day - 1).toLong())
-        val zone = match.groupValues[8]
-        // hour 24 (validated to :00:00.000) rolls into the next day.
-        val millisOfDay =
-            hour * 3_600_000L + minute * 60_000L + second * 1_000L + fractionMillis
-        return when {
-            zone.equals("Z", ignoreCase = true) ->
-                date.toEpochDay() * MILLIS_PER_DAY + millisOfDay
-
-            zone.isNotEmpty() -> {
-                val sign = if (zone[0] == '-') -1L else 1L
-                val zoneHours = zone.substring(1, 3).toInt()
-                val zoneMinutes = zone.substring(3).removePrefix(":").toInt()
-                if (zoneHours > 23 || zoneMinutes > 59) return null
-                date.toEpochDay() * MILLIS_PER_DAY + millisOfDay -
-                    sign * (zoneHours * 3_600_000L + zoneMinutes * 60_000L)
-            }
-
-            // Zoneless date-times are local time like JS; date-only is UTC.
-            hasTime -> LocalDateTime.of(date, LocalTime.of(hour % 24, minute, second))
-                .plusDays((hour / 24).toLong())
-                .plusNanos(fractionMillis * 1_000_000L)
-                .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-
-            else -> date.toEpochDay() * MILLIS_PER_DAY
-        }
+    fun parseIso(value: String): Long? = try {
+        OffsetDateTime.parse(value).toInstant().toEpochMilli()
+    } catch (_: DateTimeParseException) {
+        null
+    } catch (_: ArithmeticException) {
+        null
     }
 
     /** pi's file name: the header timestamp with ':'/'.' replaced, then the session id. */

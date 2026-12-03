@@ -207,12 +207,12 @@ class LoadEntriesTest {
 
     @Test
     fun `no-millis and offset timestamps load`() = runTest {
-        val file = File(createTempDirectory(), "lenient.jsonl")
+        val file = File(createTempDirectory(), "offset.jsonl")
         file.writeText(
             """{"type":"session","version":3,"id":"s",""" +
                 """"timestamp":"2026-09-05T19:03:40Z"}""" + "\n" +
                 """{"type":"message","id":"a","parentId":null,""" +
-                """"timestamp":"2026-09-05T21:03:40+0200",""" +
+                """"timestamp":"2026-09-05T21:03:40+02:00",""" +
                 """"message":{"role":"user","timestamp":1788635020000,"content":[]}}""" + "\n" +
                 """{"type":"message","id":"b","parentId":"a",""" +
                 """"timestamp":"2026-09-05T19:03Z",""" +
@@ -226,8 +226,7 @@ class LoadEntriesTest {
         val loaded = SessionManager.open(file, clock, ioDispatcher = Dispatchers.Unconfined)
 
         assertEquals(2, loaded.getEntries().size)
-        // The colonless +0200 offset resolves to the same instant as
-        // 19:03:40Z; the minute-only timestamp is a whole minute earlier.
+        // The offset resolves to 19:03:40Z; the minute-only timestamp is 40 seconds earlier.
         assertEquals(1788635020000L, loaded.getEntries()[0].timestamp)
         assertEquals(1788634980000L, loaded.getEntries()[1].timestamp)
     }

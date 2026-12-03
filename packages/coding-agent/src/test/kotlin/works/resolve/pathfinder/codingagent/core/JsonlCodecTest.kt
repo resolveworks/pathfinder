@@ -52,6 +52,10 @@ class JsonlCodecTest {
     fun `header line shape and roundtrip`() {
         val line = JsonlCodec.encodeHeaderLine(JsonlCodec.SessionHeader("sess-1", 0))
         assertTrue(line.endsWith("}\n") && !line.dropLast(1).contains("\n"))
+        val timestamp = Json.parseToJsonElement(
+            line
+        ).jsonObject["timestamp"]!!.jsonPrimitive.content
+        assertEquals("1970-01-01T00:00:00.000Z", timestamp)
         val parsed = assertIs<JsonlCodec.Line.Header>(JsonlCodec.parseLine(line.trimEnd()))
         assertEquals("sess-1", parsed.header.id)
         assertEquals(0L, parsed.header.timestamp)
@@ -63,8 +67,7 @@ class JsonlCodecTest {
             ModelChangeEntry("e1", null, 1759098220386L, "zai", "glm-4.7")
         )
         val parsed = Json.parseToJsonElement(line).jsonObject["timestamp"]!!.jsonPrimitive.content
-        // Exactly 3 millisecond digits and a Z suffix.
-        assertTrue(Regex("""^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$""").matches(parsed))
+        assertEquals("2025-09-28T22:23:40.386Z", parsed)
         assertEquals(1759098220386L, JsonlCodec.parseIso(parsed))
     }
 
@@ -346,47 +349,65 @@ class JsonlCodecTest {
 
         // Raw retention needs only a string id and a parseable timestamp;
         // even a typeless object indexes like pi's _buildIndex.
-        val typeless =
-            JsonlCodec.parseLine("""{"id":"x","timestamp":"2026-09-05T19:03:40Z"}""")
-        assertIs<RawEntry>(assertIs<JsonlCodec.Line.Entry>(typeless).entry)
+        val typelessLine = """{"id":"x","timestamp":"2026-09-05T20:03:40.386+01:00"}"""
+        val typeless = assertIs<JsonlCodec.Line.Entry>(JsonlCodec.parseLine(typelessLine)).entry
+        assertIs<RawEntry>(typeless)
+        assertEquals(1788635020386L, typeless.timestamp)
+        assertEquals(typelessLine + "\n", JsonlCodec.encodeEntryLine(typeless))
         assertNull(JsonlCodec.parseLine("""{"type":"usage","timestamp":"2026-09-05T19:03:40Z"}"""))
         assertNull(JsonlCodec.parseLine("""{"type":"usage","id":"u","timestamp":"yesterday"}"""))
     }
 
     @Test
-    fun `parseIso accepts what new Date accepts for iso forms`() {
+    fun `parseIso accepts ISO offset date-times at millisecond precision`() {
         assertEquals(1788635020000L, JsonlCodec.parseIso("2026-09-05T19:03:40Z"))
         assertEquals(1788635020300L, JsonlCodec.parseIso("2026-09-05T19:03:40.3Z"))
         assertEquals(1788635020123L, JsonlCodec.parseIso("2026-09-05T19:03:40.1234567Z"))
         assertEquals(1788627820000L, JsonlCodec.parseIso("2026-09-05T19:03:40+02:00"))
-        assertEquals(1788627820386L, JsonlCodec.parseIso("2026-09-05T19:03:40.386+0200"))
         assertEquals(1788662020386L, JsonlCodec.parseIso("2026-09-05T19:03:40.386-07:30"))
         assertEquals(1788634980000L, JsonlCodec.parseIso("2026-09-05T19:03Z"))
-        assertEquals(1788652800000L, JsonlCodec.parseIso("2026-09-05T24:00:00Z"))
-        // V8 rolls end-of-month day overflow instead of rejecting it.
-        assertEquals(1772478220000L, JsonlCodec.parseIso("2026-02-30T19:03:40Z"))
-        assertEquals(1788566400000L, JsonlCodec.parseIso("2026-09-05"))
     }
 
     @Test
-    fun `parseIso rejects what new Date rejects`() {
-        assertNull(JsonlCodec.parseIso("2026-13-01T00:00:00Z"))
-        assertNull(JsonlCodec.parseIso("2026-09-05T19:60:00Z"))
-        assertNull(JsonlCodec.parseIso("2026-09-05T19:03:61Z"))
-        assertNull(JsonlCodec.parseIso("2026-09-05T19:03:40+25:00"))
-        // V8 rejects hour-only zone offsets and the space separator.
-        assertNull(JsonlCodec.parseIso("2026-09-05T19:03:40+02"))
-        assertNull(JsonlCodec.parseIso("2026-09-05 19:03:40Z"))
-        assertNull(JsonlCodec.parseIso("10000-01-01T00:00:00Z"))
-        assertNull(JsonlCodec.parseIso("not a timestamp"))
+    fun `parseIso accepts Pi expanded years`() {
+        assertEquals(-62198755200000L, JsonlCodec.parseIso("-000001-01-01T00:00:00.000Z"))
+        assertEquals(253402300800000L, JsonlCodec.parseIso("+010000-01-01T00:00:00.000Z"))
+        assertEquals("0000-01-01T00:00:00.000Z", JsonlCodec.formatIso(-62167219200000L))
     }
 
     @Test
-    fun `zoneless date-times read as local time`() {
+    fun `parseIso rejects invalid calendar values and timestamps without offsets`() {
+        val invalid = listOf(
+            "2026-02-30T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-09-05T24:00:00Z",
+            "2026-09-05T24:00:00.000001Z",
+            "2026-09-05T19:60:00Z",
+            "2026-09-05T19:03:60Z",
+            "2026-09-05T19:03:40+25:00",
+            "2026-09-05",
+            "2026-09-05 19:03:40Z",
+            "+999999999-01-01T00:00:00Z", // Overflows epoch millis.
+            "not a timestamp"
+        )
+        for (timestamp in invalid) {
+            assertNull(JsonlCodec.parseIso(timestamp), timestamp)
+        }
+    }
+
+    @Test
+    fun `timestamp codec is independent of the default time zone`() {
         val original = TimeZone.getDefault()
         try {
-            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Tokyo"))
-            assertEquals(1788602620000L, JsonlCodec.parseIso("2026-09-05T19:03:40"))
+            val utc = "2026-09-05T19:03:40.386Z"
+            val offset = "2026-09-05T12:03:40.386-07:00"
+            for (zone in listOf("UTC", "Asia/Tokyo", "America/Los_Angeles")) {
+                TimeZone.setDefault(TimeZone.getTimeZone(zone))
+                assertEquals(1788635020386L, JsonlCodec.parseIso(utc), zone)
+                assertEquals(1788635020386L, JsonlCodec.parseIso(offset), zone)
+                assertEquals(utc, JsonlCodec.formatIso(1788635020386L), zone)
+                assertNull(JsonlCodec.parseIso("2026-09-05T19:03:40"), zone)
+            }
         } finally {
             TimeZone.setDefault(original)
         }
