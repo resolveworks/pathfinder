@@ -4,7 +4,6 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -133,14 +132,13 @@ class GoogleGenerativeAiApi(
         model: Model,
         context: TranscriptContext,
         options: GoogleOptions
-    ): Flow<works.resolve.pathfinder.ai.AssistantMessageEvent> {
+    ): Flow<AssistantMessageEvent> = GoogleStreamEngine.stream(transport, retry, clock, model) {
         val apiKey = options.apiKey
-            ?: return missingApiKeyFlow(model)
+            ?: throw ProviderAuthException("No API key for provider: ${model.provider}")
 
-        val normalizedContext = collapseSystemMessages(context)
         val body = GoogleRequest.buildGenerateContentRequest(
             model,
-            normalizedContext,
+            collapseSystemMessages(context),
             options.toCommon()
         )
 
@@ -160,37 +158,25 @@ class GoogleGenerativeAiApi(
                 mergedHeaders + ("x-goog-api-key" to apiKey)
             }
 
-        // onPayload is suspend, so the plan is built inside the flow, at
-        // collection time.
-        return kotlinx.coroutines.flow.flow {
-            emitAll(
-                GoogleStreamEngine.stream(
-                    transport,
-                    retry,
-                    clock,
-                    model,
-                    GoogleStreamEngine.Plan(
-                        url = url,
-                        headers = headers,
-                        body = (options.onPayload?.let { it(body, model) } ?: body)
-                            .toString().toByteArray(Charsets.UTF_8),
-                        timeoutMs = options.timeoutMs,
-                        maxRetries = options.maxRetries,
-                        maxRetryDelayMs = options.maxRetryDelayMs,
-                        onErrorResponse = options.onResponse?.let { hook ->
-                            { response -> hook(response.copy(headers = emptyMap()), model) }
-                        }
-                    )
-                )
-            )
-        }
+        val payload = options.onPayload?.invoke(body, model) ?: body
+        GoogleStreamEngine.Plan(
+            url = url,
+            headers = headers,
+            body = payload.toString().toByteArray(Charsets.UTF_8),
+            timeoutMs = options.timeoutMs,
+            maxRetries = options.maxRetries,
+            maxRetryDelayMs = options.maxRetryDelayMs,
+            onErrorResponse = options.onResponse?.let { hook ->
+                { response -> hook(response.copy(headers = emptyMap()), model) }
+            }
+        )
     }
 
     override fun streamSimple(
         model: Model,
         context: TranscriptContext,
         options: SimpleStreamOptions
-    ): Flow<works.resolve.pathfinder.ai.AssistantMessageEvent> {
+    ): Flow<AssistantMessageEvent> {
         // pi's google streamSimple throws synchronously for a missing API key
         // (the ChatApi contract); the full stream() encodes the same failure
         // as a terminal error event instead.
@@ -202,24 +188,6 @@ class GoogleGenerativeAiApi(
     private companion object {
         /** The `@google/genai` SDK default endpoint for the Gemini API. */
         const val DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-    }
-
-    private fun missingApiKeyFlow(model: Model) = kotlinx.coroutines.flow.flow {
-        val message = works.resolve.pathfinder.ai.AssistantMessage(
-            content = emptyList(),
-            api = model.api,
-            provider = model.provider,
-            model = model.id,
-            stopReason = works.resolve.pathfinder.ai.StopReason.ERROR,
-            errorMessage = "No API key for provider: ${model.provider}",
-            timestamp = clock.now().toEpochMilliseconds()
-        )
-        emit(
-            works.resolve.pathfinder.ai.AssistantMessageEvent.Error(
-                works.resolve.pathfinder.ai.StopReason.ERROR,
-                message
-            )
-        )
     }
 }
 
@@ -259,11 +227,12 @@ internal object GoogleStreamEngine {
         retry: ProviderRetry,
         clock: Clock = Clock.System,
         model: Model,
-        plan: Plan
+        prepare: suspend () -> Plan
     ): Flow<AssistantMessageEvent> = flow {
         val state = State(model, clock)
         try {
-            // Retries cover only the request, never the SSE stream.
+            val plan = prepare()
+            // Retries cover only the request, never preparation or the SSE stream.
             //
             // Retry-policy equivalence: upstream wraps
             // the SDK call in `retryGoogleRequest` (google-shared.ts), whose
@@ -298,9 +267,7 @@ internal object GoogleStreamEngine {
 
             // No early break: like pi, the SDK stream is consumed to its end
             // and the finish reason validated afterwards.
-            response.events.collect { event ->
-                for (toEmit in state.processChunk(event)) emit(toEmit)
-            }
+            response.events.collect { state.processChunk(it, ::emit) }
             state.closeOpenBlock()?.let { emit(it) }
 
             if (state.stopReason == StopReason.PENDING) {
@@ -407,8 +374,7 @@ internal object GoogleStreamEngine {
             return null
         }
 
-        fun processChunk(event: SseEvent): List<AssistantMessageEvent> {
-            val events = mutableListOf<AssistantMessageEvent>()
+        suspend fun processChunk(event: SseEvent, emit: suspend (AssistantMessageEvent) -> Unit) {
             val chunk = try {
                 lenientJson.parseToJsonElement(event.data)
             } catch (error: Exception) {
@@ -436,7 +402,7 @@ internal object GoogleStreamEngine {
             val candidate = chunk.arr("candidates")?.filterIsInstance<JsonObject>()?.firstOrNull()
             for (part in candidate?.obj("content")?.arr("parts")
                 ?.filterIsInstance<JsonObject>() ?: emptyList<JsonObject>()) {
-                events += processPart(part)
+                processPart(part, emit)
             }
 
             candidate.truthyString("finishReason")?.let { reason ->
@@ -462,12 +428,12 @@ internal object GoogleStreamEngine {
                 )
                 usage = newUsage.copy(cost = calculateCost(model, newUsage))
             }
-
-            return events
         }
 
-        private fun processPart(part: JsonObject): List<AssistantMessageEvent> {
-            val events = mutableListOf<AssistantMessageEvent>()
+        private suspend fun processPart(
+            part: JsonObject,
+            emit: suspend (AssistantMessageEvent) -> Unit
+        ) {
             val text = part["text"].strOrNull()
 
             if (text != null) {
@@ -477,17 +443,17 @@ internal object GoogleStreamEngine {
                     (isThinking && currentThinking == null) ||
                     (!isThinking && currentText == null)
                 ) {
-                    closeOpenBlock()?.let { events.add(it) }
+                    closeOpenBlock()?.let { emit(it) }
                     if (isThinking) {
                         currentThinking = StringBuilder()
                         currentThinkingSignature = null
                         content.add(ThinkingContent(""))
-                        events.add(AssistantMessageEvent.ThinkingStart(blockIndex(), snapshot()))
+                        emit(AssistantMessageEvent.ThinkingStart(blockIndex(), snapshot()))
                     } else {
                         currentText = StringBuilder()
                         currentTextSignature = null
                         content.add(TextContent(""))
-                        events.add(AssistantMessageEvent.TextStart(blockIndex(), snapshot()))
+                        emit(AssistantMessageEvent.TextStart(blockIndex(), snapshot()))
                     }
                 }
                 if (isThinking) {
@@ -496,20 +462,20 @@ internal object GoogleStreamEngine {
                         currentThinkingSignature,
                         part["thoughtSignature"].strOrNull()
                     )
-                    events.add(AssistantMessageEvent.ThinkingDelta(blockIndex(), text))
+                    emit(AssistantMessageEvent.ThinkingDelta(blockIndex(), text))
                 } else {
                     currentText!!.append(text)
                     currentTextSignature = GoogleShared.retainThoughtSignature(
                         currentTextSignature,
                         part["thoughtSignature"].strOrNull()
                     )
-                    events.add(AssistantMessageEvent.TextDelta(blockIndex(), text))
+                    emit(AssistantMessageEvent.TextDelta(blockIndex(), text))
                 }
             }
 
             val functionCall = part.obj("functionCall")
             if (functionCall != null) {
-                closeOpenBlock()?.let { events.add(it) }
+                closeOpenBlock()?.let { emit(it) }
 
                 val args = functionCall.obj("args") ?: JsonObject(emptyMap())
                 val name = functionCall["name"].strOrNull() ?: ""
@@ -530,12 +496,10 @@ internal object GoogleStreamEngine {
                     thoughtSignature = part.truthyString("thoughtSignature")
                 )
                 content.add(toolCall)
-                events.add(AssistantMessageEvent.ToolCallStart(blockIndex(), snapshot()))
-                events.add(AssistantMessageEvent.ToolCallDelta(blockIndex(), args.toString()))
-                events.add(AssistantMessageEvent.ToolCallEnd(blockIndex(), toolCall, snapshot()))
+                emit(AssistantMessageEvent.ToolCallStart(blockIndex(), snapshot()))
+                emit(AssistantMessageEvent.ToolCallDelta(blockIndex(), args.toString()))
+                emit(AssistantMessageEvent.ToolCallEnd(blockIndex(), toolCall, snapshot()))
             }
-
-            return events
         }
 
         fun closeOpenBlock(): AssistantMessageEvent? {

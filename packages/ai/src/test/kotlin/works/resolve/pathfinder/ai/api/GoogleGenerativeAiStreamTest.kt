@@ -5,12 +5,15 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -324,6 +327,73 @@ class GoogleGenerativeAiStreamTest {
             api(transport).streamSimple(model, context, SimpleStreamOptions())
         }
         assertEquals("No API key for provider: google", error.message)
+        assertTrue(transport.requests.isEmpty())
+    }
+
+    @Test
+    fun `unsupported required strict sampling emits only a setup error`() = runTest {
+        val transport = FakeTransport()
+        val tool = Tool(
+            name = "echo",
+            description = "Echo a message",
+            parameters = buildJsonObject { put("type", "object") },
+            constrainedSampling = ConstrainedSamplingConfig.JsonSchema(StrictJsonSchemaMode.REQUIRE)
+        )
+        val transcript = normalizeContext(
+            Context(messages = listOf(UserMessage.ofText("hi")), tools = listOf(tool))
+        )
+        val events = api(transport)
+            .streamSimple(model, transcript, SimpleStreamOptions(apiKey = "test-key"))
+            .toList()
+        val error = assertIs<AssistantMessageEvent.Error>(events.single())
+        assertEquals(StopReason.ERROR, error.reason)
+        assertEquals(
+            "Tool \"echo\" requires JSON-schema constrained sampling, but strict tools are unsupported.",
+            error.error.errorMessage
+        )
+        assertTrue(transport.requests.isEmpty())
+    }
+
+    @Test
+    fun `onPayload failure emits only a setup error`() = runTest {
+        val transport = FakeTransport()
+        val events = api(transport).stream(
+            model,
+            context,
+            GoogleGenerativeAiApi.GoogleOptions(
+                apiKey = "test-key",
+                onPayload = { _, _ ->
+                    yield()
+                    error("Payload hook failed")
+                }
+            )
+        ).toList()
+        val error = assertIs<AssistantMessageEvent.Error>(events.single())
+        assertEquals(StopReason.ERROR, error.reason)
+        assertEquals("Payload hook failed", error.error.errorMessage)
+        assertTrue(transport.requests.isEmpty())
+    }
+
+    @Test
+    fun `onPayload cancellation propagates unchanged without events or a request`() = runTest {
+        val transport = FakeTransport()
+        val cancellation = CancellationException("Payload hook cancelled")
+        val observed = mutableListOf<AssistantMessageEvent>()
+        val thrown = assertFailsWith<CancellationException> {
+            api(transport).stream(
+                model,
+                context,
+                GoogleGenerativeAiApi.GoogleOptions(
+                    apiKey = "test-key",
+                    onPayload = { _, _ ->
+                        yield()
+                        throw cancellation
+                    }
+                )
+            ).toList(observed)
+        }
+        assertSame(cancellation, thrown)
+        assertTrue(observed.isEmpty())
         assertTrue(transport.requests.isEmpty())
     }
 
@@ -750,26 +820,45 @@ class GoogleGenerativeAiStreamTest {
     }
 
     @Test
-    fun `unknown finish reason fails mid stream`() = runTest {
-        // pi's exhaustive FinishReason switch throws for values outside the
-        // SDK enum, so the stream stops at the offending chunk.
+    fun `unknown finish reason errors after emitting the same chunk's updates`() = runTest {
         val transport = FakeTransport()
         transport.enqueueResponse(
             sse(
-                """{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}""",
-                """{"candidates":[{"finishReason":"SOME_NEW_REASON"}]}""",
+                """{"candidates":[{"content":{"parts":[
+                    {"text":"a"},
+                    {"functionCall":{"id":"call-1","name":"echo","args":{"value":"b"}}},
+                    {"text":"c"}
+                    ]},"finishReason":"SOME_NEW_REASON"}]}""",
                 """{"candidates":[{"content":{"parts":[{"text":"after"}]},"finishReason":"STOP"}]}"""
             )
         )
         val events = events(transport)
+        assertEquals(
+            listOf(
+                AssistantMessageEvent.Start::class,
+                AssistantMessageEvent.TextStart::class,
+                AssistantMessageEvent.TextDelta::class,
+                AssistantMessageEvent.TextEnd::class,
+                AssistantMessageEvent.ToolCallStart::class,
+                AssistantMessageEvent.ToolCallDelta::class,
+                AssistantMessageEvent.ToolCallEnd::class,
+                AssistantMessageEvent.TextStart::class,
+                AssistantMessageEvent.TextDelta::class,
+                AssistantMessageEvent.Error::class
+            ),
+            events.map { it::class }
+        )
+        val textDeltas = events.filterIsInstance<AssistantMessageEvent.TextDelta>()
+        assertEquals(listOf(0 to "a", 2 to "c"), textDeltas.map { it.contentIndex to it.delta })
+        val toolEnd = events.filterIsInstance<AssistantMessageEvent.ToolCallEnd>().single()
+        assertEquals(1, toolEnd.contentIndex)
+        assertEquals("call-1", toolEnd.toolCall.id)
         val error = assertIs<AssistantMessageEvent.Error>(events.last())
         assertEquals("Unhandled stop reason: SOME_NEW_REASON", error.error.errorMessage)
         assertEquals("SOME_NEW_REASON", error.error.rawStopReason)
-        // The chunk after the unknown reason was never consumed.
-        assertTrue(
-            events.filterIsInstance<AssistantMessageEvent.TextDelta>().map { it.delta } ==
-                listOf("a"),
-            "stream must stop at the unknown finish reason"
+        assertEquals(
+            listOf(TextContent("a"), toolEnd.toolCall, TextContent("c")),
+            error.error.content
         )
     }
 
@@ -854,25 +943,21 @@ class GoogleGenerativeAiStreamTest {
     }
 
     @Test
-    fun `cancellation mid-stream never emits an error event`() = runTest {
+    fun `cancellation stops before mapping the same chunk's finish reason`() = runTest {
         val transport = FakeTransport()
         transport.enqueueResponse(
             sse(
-                """{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}""",
-                """{"candidates":[{"content":{"parts":[{"text":"b"}]}}]}""",
-                """{"candidates":[{"content":{"parts":[{"text":"c"}]},"finishReason":"STOP"}]}"""
+                """{"candidates":[{"content":{"parts":[{"text":"a"}]},"finishReason":"SOME_NEW_REASON"}]}"""
             )
         )
         val events = api(transport)
             .stream(model, context, GoogleGenerativeAiApi.GoogleOptions(apiKey = "k"))
-            .take(3) // Start, TextStart, first TextDelta
+            .take(3)
             .toList()
-        assertTrue(
-            events.none {
-                it is AssistantMessageEvent.Error
-            },
-            "cancellation must not emit Error"
-        )
+        assertEquals(3, events.size)
+        assertIs<AssistantMessageEvent.Start>(events[0])
+        assertIs<AssistantMessageEvent.TextStart>(events[1])
+        assertEquals("a", assertIs<AssistantMessageEvent.TextDelta>(events[2]).delta)
         assertTrue(transport.cancelled.value, "transport must observe cancellation")
     }
 
