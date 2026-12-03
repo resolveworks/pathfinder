@@ -1,11 +1,19 @@
 package works.resolve.pathfinder.ai.auth.oauth
 
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.URI
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import works.resolve.pathfinder.ai.auth.AuthEvent
@@ -60,10 +68,14 @@ class OpenAiChatGPTOAuthTest {
         }
     }
 
-    private fun callbackInput(state: String, clientId: String? = "oaiapp_issued"): String {
+    private fun callbackInput(
+        state: String,
+        clientId: String? = "oaiapp_issued",
+        redirectUri: String = OpenAiChatGPTOAuth.REDIRECT_URI
+    ): String {
         val params = mutableMapOf("code" to "authorization-code", "state" to state)
         if (clientId != null) params["client_id"] = clientId
-        return OpenAiChatGPTOAuth.REDIRECT_URI + "?" + params.entries.joinToString("&") {
+        return redirectUri + "?" + params.entries.joinToString("&") {
             "${it.key}=${java.net.URLEncoder.encode(it.value, "UTF-8")}"
         }
     }
@@ -333,6 +345,51 @@ class OpenAiChatGPTOAuthTest {
             assertTrue(http.requests.isEmpty())
         }
     }
+
+    @Test
+    fun `browser callback delivers its page and closes spare sockets after exchange`() =
+        runBlocking {
+            withTimeout(5_000) {
+                val port = ServerSocket(0).use { it.localPort }
+                val http = FakeHttpClient { tokenResponse() }
+                val auth = flow(http, callbackPort = port)
+                val authUrl = CompletableDeferred<String>()
+                val login = async {
+                    auth.login(
+                        object : AuthInteraction {
+                            override suspend fun prompt(prompt: AuthPrompt): String =
+                                awaitCancellation()
+
+                            override suspend fun notify(event: AuthEvent) {
+                                if (event is AuthEvent.AuthUrl) authUrl.complete(event.url)
+                            }
+                        },
+                        LoginOptions(getDeviceId = { deviceId })
+                    )
+                }
+                val state = formQuery(URI(authUrl.await()).rawQuery).getValue("state")
+                val redirectUri = "http://127.0.0.1:$port${OpenAiChatGPTOAuth.CALLBACK_PATH}"
+                val callbackUrl = URI(callbackInput(state, redirectUri = redirectUri)).toURL()
+
+                Socket("127.0.0.1", port).use { spare ->
+                    spare.soTimeout = 2_000
+                    val page = withContext(Dispatchers.IO) {
+                        val connection = callbackUrl.openConnection()
+                        connection.readTimeout = 2_000
+                        connection.getInputStream().bufferedReader().use { it.readText() }
+                    }
+                    assertEquals(
+                        oauthSuccessHtml(
+                            "ChatGPT authentication completed. You can close this window."
+                        ),
+                        page
+                    )
+                    assertEquals("access-token", login.await().access)
+                    assertEquals(-1, withContext(Dispatchers.IO) { spare.getInputStream().read() })
+                }
+                assertEquals("oaiapp_issued", formFields(http.requests.single())["client_id"])
+            }
+        }
 
     private fun connectedCredential() = OAuthCredential(
         access = "old-access",

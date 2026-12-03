@@ -2,6 +2,8 @@ package works.resolve.pathfinder.ai.auth.oauth
 
 import java.net.HttpURLConnection
 import java.net.ServerSocket
+import java.net.Socket
+import java.net.URI
 import java.net.URL
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -250,6 +252,61 @@ class OAuthCallbackServerTest {
                 start(port = blocker.localPort)
             }
             assertTrue(error.message!!.contains("Could not bind"), error.message)
+        }
+    }
+
+    @Test
+    fun `close drops browser preconnects without truncating the callback page`() = runBlocking {
+        val first = start(state = "state-1")
+        val port = URI(first.redirectUri).port
+        try {
+            Socket("127.0.0.1", port).use { spare ->
+                spare.soTimeout = 2_000
+                val wait = async {
+                    try {
+                        first.wait()
+                    } finally {
+                        first.close()
+                    }
+                }
+                val response = withContext(Dispatchers.IO) {
+                    page(
+                        callbackUrl(
+                            first.redirectUri,
+                            mapOf(
+                                "code" to "first",
+                                "state" to "state-1"
+                            )
+                        )
+                    )
+                }
+                assertEquals(200, response.status)
+                assertEquals(
+                    oauthSuccessHtml("Signed in to Example. You may now close this page."),
+                    response.body
+                )
+                assertEquals("completed:first", wait.await())
+                assertEquals(-1, withContext(Dispatchers.IO) { spare.getInputStream().read() })
+            }
+
+            val second = start(port = port, state = "state-2")
+            try {
+                val response = page(
+                    callbackUrl(
+                        second.redirectUri,
+                        mapOf(
+                            "code" to "second",
+                            "state" to "state-2"
+                        )
+                    )
+                )
+                assertEquals(200, response.status)
+                assertEquals("completed:second", second.wait())
+            } finally {
+                second.close()
+            }
+        } finally {
+            first.close()
         }
     }
 

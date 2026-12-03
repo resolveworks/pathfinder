@@ -32,7 +32,9 @@ internal data class LoopbackCallbackRequest(
 internal data class LoopbackCallbackResponse(
     val status: Int,
     val body: String,
-    val contentType: String = "text/html; charset=utf-8"
+    val contentType: String = "text/html; charset=utf-8",
+    // Publish the result only after handing the page to the OS: the waiter can close the server immediately.
+    val afterResponse: (() -> Unit)? = null
 )
 
 /** Handle over a running loopback OAuth callback server. */
@@ -46,7 +48,7 @@ internal interface LoopbackCallbackHandle<R> {
     /** Hands the login to the manual path without failing. */
     fun cancelWait()
 
-    /** Idempotent; stops accepting and lets in-flight requests drain. */
+    /** Idempotent; stops accepting and closes all browser connections. */
     fun close()
 }
 
@@ -133,12 +135,20 @@ internal class LoopbackOAuthServer<R>(
                 }
             }
 
+            val connections = mutableSetOf<Socket>()
+            fun closeConnections() = synchronized(connections) {
+                runCatching { serverSocket.close() }
+                // A browser can send a later login's callback over a spare connection to this server.
+                connections.forEach { socket -> runCatching { socket.close() } }
+                connections.clear()
+            }
+
             val scope = kotlinx.coroutines.CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            // pi aborts the flow's `complete` through the same AbortSignal it
-            // gives this server; coroutine cancellation is the analog, while
-            // close() only stops accepting.
             callerJob.invokeOnCompletion { cause ->
-                if (cause is CancellationException) scope.cancel()
+                if (cause is CancellationException) {
+                    closeConnections()
+                    scope.cancel()
+                }
             }
             scope.launch {
                 while (true) {
@@ -149,18 +159,22 @@ internal class LoopbackOAuthServer<R>(
                     } catch (_: IOException) {
                         continue
                     }
-                    // pi's node:http server dispatches each request concurrently;
-                    // a second callback must be answered while the first is in flight.
+                    val registered = synchronized(connections) {
+                        if (serverSocket.isClosed) false else connections.add(socket)
+                    }
+                    if (!registered) {
+                        runCatching { socket.close() }
+                        break
+                    }
                     scope.launch {
-                        // One connection must never kill the accept loop, but
-                        // cancellation must propagate (runCatching would swallow it).
                         try {
-                            serveConnection(socket, ::settle)
+                            socket.use { serveConnection(it, ::settle) }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
+                        } finally {
+                            synchronized(connections) { connections.remove(socket) }
                         }
-                        runCatching { socket.close() }
                     }
                 }
             }
@@ -175,11 +189,7 @@ internal class LoopbackOAuthServer<R>(
 
                 override fun cancelWait() = settle(null)
 
-                override fun close() {
-                    // node's server.close() stops accepting and lets in-flight
-                    // requests finish; soTimeout bounds a stalled read.
-                    runCatching { serverSocket.close() }
-                }
+                override fun close() = closeConnections()
             }
             handle
         }
@@ -188,25 +198,29 @@ internal class LoopbackOAuthServer<R>(
     /** Malformed or unparseable requests get a minimal 400 page; the server keeps serving. */
     private suspend fun serveConnection(socket: Socket, settle: (R?) -> Unit) {
         socket.soTimeout = SOCKET_TIMEOUT_MS
-        socket.use { s ->
-            val request = try {
-                parseRequest(s.getInputStream())
-            } catch (_: Exception) {
-                null
-            }
-            if (request == null) {
-                runCatching { writeResponse(s, LoopbackCallbackResponse(400, BAD_REQUEST_HTML)) }
-                return
-            }
+        val request = try {
+            parseRequest(socket.getInputStream())
+        } catch (_: IOException) {
+            null
+        } catch (_: IllegalStateException) {
+            null
+        }
+        if (request == null) {
+            writeResponse(socket, LoopbackCallbackResponse(400, BAD_REQUEST_HTML))
+            return
+        }
 
-            val response = try {
-                handler(request, settle)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                handlerError
-            }
-            writeResponse(s, response)
+        val response = try {
+            handler(request, settle)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            handlerError
+        }
+        try {
+            writeResponse(socket, response)
+        } finally {
+            response.afterResponse?.invoke()
         }
     }
 
@@ -354,18 +368,15 @@ internal suspend fun <T> startOAuthCallbackServer(
     val gate = options.gate
 
     val claimed = AtomicBoolean(false)
-    val settled = AtomicBoolean(false)
     val result = CompletableDeferred<CallbackCompletion<T>>()
-
-    fun finish(completion: CallbackCompletion<T>) {
-        if (settled.compareAndSet(false, true)) result.complete(completion)
-    }
 
     val handle = LoopbackOAuthServer<T>(
         port = port,
         host = host,
         gate = gate,
         handler = { request, _ ->
+            val error = request.query["error"]?.takeIf { it.isNotEmpty() }
+            val code = request.query["code"]
             when {
                 request.method != "GET" || request.path != path ->
                     LoopbackCallbackResponse(404, oauthErrorHtml("Callback route not found."))
@@ -373,29 +384,13 @@ internal suspend fun <T> startOAuthCallbackServer(
                 state != null && request.query["state"] != state ->
                     LoopbackCallbackResponse(400, oauthErrorHtml("State mismatch."))
 
-                claimed.get() || settled.get() ->
+                claimed.get() || result.isCompleted ->
                     LoopbackCallbackResponse(
                         409,
                         oauthErrorHtml("This sign-in has already been handled.")
                     )
 
-                !request.query["error"].isNullOrEmpty() -> {
-                    val error = request.query["error"]!!
-                    val description = request.query["error_description"] ?: error
-                    finish(
-                        CallbackCompletion.Failed(
-                            IllegalStateException(
-                                "$providerName authorization failed: $description"
-                            )
-                        )
-                    )
-                    LoopbackCallbackResponse(
-                        400,
-                        oauthErrorHtml("$providerName authorization failed.", description)
-                    )
-                }
-
-                request.query["code"].isNullOrEmpty() ->
+                error == null && code.isNullOrEmpty() ->
                     LoopbackCallbackResponse(
                         400,
                         oauthErrorHtml("Missing authorization code.")
@@ -409,25 +404,38 @@ internal suspend fun <T> startOAuthCallbackServer(
                         oauthErrorHtml("This sign-in has already been handled.")
                     )
 
+                error != null -> {
+                    val description = request.query["error_description"] ?: error
+                    LoopbackCallbackResponse(
+                        400,
+                        oauthErrorHtml("$providerName authorization failed.", description)
+                    ) {
+                        result.complete(
+                            CallbackCompletion.Failed(
+                                IllegalStateException(
+                                    "$providerName authorization failed: $description"
+                                )
+                            )
+                        )
+                    }
+                }
+
                 else -> {
-                    val code = request.query["code"]!!
                     try {
-                        val value = options.complete(code)
-                        finish(CallbackCompletion.Value(value))
+                        val value = options.complete(checkNotNull(code))
                         LoopbackCallbackResponse(
                             200,
                             oauthSuccessHtml(
                                 "Signed in to $providerName. You may now close this page."
                             )
-                        )
+                        ) { result.complete(CallbackCompletion.Value(value)) }
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Throwable) {
-                        finish(CallbackCompletion.Failed(error))
                         LoopbackCallbackResponse(
                             502,
                             oauthErrorHtml("$providerName sign-in failed.", error.message)
-                        )
+                        ) { result.complete(CallbackCompletion.Failed(error)) }
                     }
                 }
             }
@@ -452,7 +460,7 @@ internal suspend fun <T> startOAuthCallbackServer(
                 withTimeoutOrNull(timeoutMs) { result.await() }
                     ?: run {
                         val timeout = IllegalStateException("$providerName sign-in timed out")
-                        finish(CallbackCompletion.Failed(timeout))
+                        result.complete(CallbackCompletion.Failed(timeout))
                         throw timeout
                     }
             }
@@ -464,11 +472,11 @@ internal suspend fun <T> startOAuthCallbackServer(
         }
 
         override fun cancel() {
-            if (!claimed.get()) finish(CallbackCompletion.Cancelled)
+            if (claimed.compareAndSet(false, true)) result.complete(CallbackCompletion.Cancelled)
         }
 
         override fun close() {
-            finish(
+            result.complete(
                 CallbackCompletion.Failed(
                     IllegalStateException("OAuth callback server closed")
                 )

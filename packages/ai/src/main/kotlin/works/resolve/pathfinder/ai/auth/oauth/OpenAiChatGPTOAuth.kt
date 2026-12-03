@@ -187,15 +187,16 @@ class OpenAiChatGPTOAuth(
 
                     !request.query["error"].isNullOrEmpty() -> {
                         val error = request.query["error"]!!
-                        settle(
-                            AuthorizationOutcome.Failure(
-                                IllegalStateException("ChatGPT authorization failed: $error")
-                            )
-                        )
                         LoopbackCallbackResponse(
                             400,
                             oauthErrorHtml("ChatGPT was not connected.", "Error: $error")
-                        )
+                        ) {
+                            settle(
+                                AuthorizationOutcome.Failure(
+                                    IllegalStateException("ChatGPT authorization failed: $error")
+                                )
+                            )
+                        }
                     }
 
                     else -> {
@@ -207,13 +208,12 @@ class OpenAiChatGPTOAuth(
                                 oauthErrorHtml(error.message ?: "Invalid callback")
                             )
                         }
-                        settle(AuthorizationOutcome.Success(result))
                         LoopbackCallbackResponse(
                             200,
                             oauthSuccessHtml(
                                 "ChatGPT authentication completed. You can close this window."
                             )
-                        )
+                        ) { settle(AuthorizationOutcome.Success(result)) }
                     }
                 }
             }
