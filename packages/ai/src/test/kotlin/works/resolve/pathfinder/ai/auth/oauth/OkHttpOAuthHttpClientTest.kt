@@ -1,14 +1,20 @@
 package works.resolve.pathfinder.ai.auth.oauth
 
 import java.io.IOException
+import java.net.InetAddress
+import java.net.ProtocolException
+import java.net.ServerSocket
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
@@ -110,21 +116,82 @@ class OkHttpOAuthHttpClientTest {
     }
 
     @Test
-    fun `coroutine cancellation propagates despite a pending response`() {
+    fun `whole-exchange deadline expires during a stalled response body`() {
         MockWebServer().use { server ->
-            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-            server.start()
+            // Advertise more bytes than are sent, and leave the socket open.
+            server.enqueue(MockResponse().setBody("{").setHeader("Content-Length", 10))
+            assertFailsWith<SocketTimeoutException> {
+                runBlocking {
+                    withTimeout(5.seconds) {
+                        OkHttpOAuthHttpClient().execute(
+                            request(server.url("/stall-body").toString(), timeoutMs = 1_000)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `truncated response body surfaces the protocol failure`() {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setBody("{\"key\":\"token\"}")
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+            )
+            assertFailsWith<ProtocolException> {
+                runBlocking {
+                    withTimeout(5.seconds) {
+                        OkHttpOAuthHttpClient().execute(
+                            request(server.url("/truncated").toString())
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `coroutine cancellation propagates and closes the socket after partial response`() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5_000
             runBlocking {
+                val partialResponseSent = CompletableDeferred<Unit>()
+                val peer = async(Dispatchers.IO) {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 5_000
+                        val input = socket.getInputStream().bufferedReader()
+                        while (!input.readLine().isNullOrEmpty()) {
+                            // Discard request headers before responding.
+                        }
+                        socket.getOutputStream().apply {
+                            write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{".toByteArray())
+                            flush()
+                        }
+                        partialResponseSent.complete(Unit)
+                        // Closing with unread response bytes can reset the connection instead of ending it with EOF.
+                        try {
+                            assertEquals(-1, input.read())
+                        } catch (_: SocketException) {
+                        }
+                    }
+                }
+                val url = "http://127.0.0.1:${server.localPort}/stall-body"
                 val pending = async {
                     OkHttpOAuthHttpClient().execute(
-                        request(server.url("/stall").toString(), timeoutMs = 8_000)
+                        request(url, timeoutMs = 15_000).copy(method = "GET", body = ByteArray(0))
                     )
                 }
-                delay(200)
-                pending.cancel()
-                // If cancellation did not cancel the call, this would wait
-                // for the exchange deadline instead of returning promptly.
-                withTimeout(2_000) { runCatching { pending.await() } }
+                withTimeout(5.seconds) {
+                    partialResponseSent.await()
+                    val cancellation = CancellationException("Login cancelled")
+                    pending.cancel(cancellation)
+                    assertEquals(
+                        cancellation.message,
+                        assertFailsWith<CancellationException> { pending.await() }.message
+                    )
+                    peer.await()
+                }
             }
         }
     }

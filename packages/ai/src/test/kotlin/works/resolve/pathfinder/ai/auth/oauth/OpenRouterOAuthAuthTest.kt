@@ -8,6 +8,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +17,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import works.resolve.pathfinder.ai.auth.AuthEvent
 import works.resolve.pathfinder.ai.auth.AuthInteraction
@@ -92,24 +94,16 @@ class OpenRouterOAuthAuthTest {
     private fun pkce(): Pkce = fixedPkce().generate()
 
     /** Real HTTP GET; the loopback server transport itself is covered by LoopbackOAuthServerTest. */
-    private fun httpGet(url: String): Pair<Int, String> = runBlocking {
-        withContext(Dispatchers.IO) {
-            val connection = URL(url).openConnection() as HttpURLConnection
-            connection.connectTimeout = 5_000
-            connection.readTimeout = 15_000
-            try {
-                val status = connection.responseCode
-                val stream = if (status in
-                    200..399
-                ) {
-                    connection.inputStream
-                } else {
-                    connection.errorStream
-                }
-                status to (stream?.bufferedReader()?.use { it.readText() } ?: "")
-            } finally {
-                connection.disconnect()
-            }
+    private suspend fun httpGet(url: String): Pair<Int, String> = withContext(Dispatchers.IO) {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        connection.connectTimeout = 5_000
+        connection.readTimeout = 15_000
+        try {
+            val status = connection.responseCode
+            val stream = if (status in 200..399) connection.inputStream else connection.errorStream
+            status to (stream?.bufferedReader()?.use { it.readText() } ?: "")
+        } finally {
+            connection.disconnect()
         }
     }
 
@@ -289,22 +283,31 @@ class OpenRouterOAuthAuthTest {
 
     @Test
     fun `concurrent second callback is rejected with 409`() = runBlocking {
-        val (auth, http) = flow()
+        val exchangeStarted = CompletableDeferred<Unit>()
+        val finishExchange = CompletableDeferred<Unit>()
+        val http = FakeHttpClient(respond = {
+            exchangeStarted.complete(Unit)
+            finishExchange.await()
+            jsonResponse(200, "{\"key\":\"sk-or-key\"}")
+        })
+        val auth = OpenRouterOAuthAuth(http, fixedPkce())
         val interaction = HangingInteraction()
 
         val login = async { auth.login(interaction) }
         val callbackUrl = callbackUrlFrom(interaction.authUrl.await().url)
-        // Both requests arrive before the winning exchange can settle the
-        // login and close the server (pi's `claimed` guard).
         val first = async { httpGet("$callbackUrl?code=or-v1-first") }
-        val second = async { httpGet("$callbackUrl?code=or-v1-second") }
 
-        val statuses = listOf(first.await().first, second.await().first).sorted()
-        assertEquals(listOf(200, 409), statuses)
+        // Keep the claimed exchange pending: a settled login closes the listener and every socket.
+        try {
+            withTimeout(5.seconds) { exchangeStarted.await() }
+            assertEquals(409, httpGet("$callbackUrl?code=or-v1-second").first)
+        } finally {
+            finishExchange.complete(Unit)
+        }
+
+        assertEquals(200, first.await().first)
         assertEquals("sk-or-key", login.await().access)
-        // Only the winning callback's exchange ran (either request may win).
-        assertEquals(1, http.requests.size)
-        assertTrue(parseCode(http.requests.single()) in setOf("or-v1-first", "or-v1-second"))
+        assertEquals("or-v1-first", parseCode(http.requests.single()))
     }
 
     @Test

@@ -136,35 +136,39 @@ class OkHttpOAuthHttpClient : OAuthHttpClient {
             // exchange unblocks; the cancelled continuation then discards
             // any late result/exception.
             continuation.invokeOnCancellation { call.cancel() }
+
+            fun resumeFailure(error: Exception) {
+                val failure = if (error is InterruptedIOException &&
+                    error !is SocketTimeoutException && error.message == "timeout"
+                ) {
+                    SocketTimeoutException("timeout").apply { initCause(error) }
+                } else {
+                    error
+                }
+                continuation.resumeWith(Result.failure(failure))
+            }
+
             call.enqueue(
                 object : Callback {
-                    override fun onFailure(call: Call, e: IOException) {
-                        // OkHttp reports call-deadline expiry as
-                        // InterruptedIOException("timeout"); surface the
-                        // timeout flavor the flows recognize.
-                        val failure: IOException =
-                            if (e is InterruptedIOException && e.message == "timeout") {
-                                SocketTimeoutException("timeout").apply { initCause(e) }
-                            } else {
-                                e
-                            }
-                        continuation.resumeWith(Result.failure(failure))
-                    }
+                    override fun onFailure(call: Call, e: IOException) = resumeFailure(e)
 
                     override fun onResponse(call: Call, response: Response) {
-                        response.use {
-                            continuation.resumeWith(
-                                Result.success(
-                                    OAuthHttpResponse(
-                                        status = it.code,
-                                        headers = it.headers.toMultimap().mapKeys { (name, _) ->
-                                            name.lowercase(Locale.ROOT)
-                                        },
-                                        body = it.body.bytes()
-                                    )
+                        val result = try {
+                            response.use {
+                                OAuthHttpResponse(
+                                    status = it.code,
+                                    headers = it.headers.toMultimap().mapKeys { (name, _) ->
+                                        name.lowercase(Locale.ROOT)
+                                    },
+                                    body = it.body.bytes()
                                 )
-                            )
+                            }
+                        } catch (error: Exception) {
+                            // OkHttp doesn't invoke onFailure once it has delivered the headers.
+                            resumeFailure(error)
+                            return
                         }
+                        continuation.resumeWith(Result.success(result))
                     }
                 }
             )
