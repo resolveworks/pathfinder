@@ -2,6 +2,7 @@ package works.resolve.pathfinder.ai.transport
 
 import java.io.IOException
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -11,6 +12,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -26,7 +28,11 @@ import works.resolve.pathfinder.ai.ProviderResponse
 import works.resolve.pathfinder.ai.headersToRecord
 
 /** The provider deadline ends at headers; body reads use the client's inter-read idle timeout. */
-class OkHttpTransport(private val client: OkHttpClient = OkHttpClient()) : HttpStreamingTransport {
+class OkHttpTransport internal constructor(
+    private val client: OkHttpClient,
+    private val sseDispatcher: CoroutineDispatcher
+) : HttpStreamingTransport {
+    constructor(client: OkHttpClient = OkHttpClient()) : this(client, Dispatchers.IO)
 
     override suspend fun post(
         request: TransportRequest,
@@ -62,7 +68,7 @@ class OkHttpTransport(private val client: OkHttpClient = OkHttpClient()) : HttpS
                 response.close()
             }
             val events = channelFlow<SseEvent> {
-                val reader = launch(Dispatchers.IO) {
+                val reader = launch(sseDispatcher) {
                     try {
                         response.use { readEvents(it, channel) }
                         channel.close()
@@ -75,9 +81,10 @@ class OkHttpTransport(private val client: OkHttpClient = OkHttpClient()) : HttpS
                 try {
                     reader.join()
                 } finally {
-                    if (!reader.isCompleted) call.cancel()
+                    // Cancellation must also unblock an in-flight socket read.
+                    if (!isActive) call.cancel()
                 }
-            }.buffer(Channel.UNLIMITED)
+            }.buffer(Channel.RENDEZVOUS)
             return TransportResponse(response.code, headers, events)
         } catch (error: Throwable) {
             call.cancel()
@@ -122,8 +129,8 @@ class OkHttpTransport(private val client: OkHttpClient = OkHttpClient()) : HttpS
         }
     }
 
-    private fun readEvents(response: Response, events: SendChannel<SseEvent>) {
-        val decoder = SseDecoder { events.trySend(it) }
+    private suspend fun readEvents(response: Response, events: SendChannel<SseEvent>) {
+        val decoder = SseDecoder { events.send(it) }
         val reader = response.body.byteStream().reader(Charsets.UTF_8)
         val chars = CharArray(8192)
         while (true) {

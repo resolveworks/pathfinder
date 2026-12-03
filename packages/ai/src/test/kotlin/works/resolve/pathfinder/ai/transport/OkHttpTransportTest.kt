@@ -21,6 +21,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.EventListener
@@ -92,6 +94,55 @@ class OkHttpTransportTest {
             events
         )
         server.shutdown()
+    }
+
+    @Test
+    fun `a slow SSE collector pauses body reads`() = runTest {
+        MockWebServer().use { server ->
+            // Two frames before enough padding to require more than one reader chunk.
+            server.enqueue(
+                MockResponse().setBody(
+                    "data: first\n\ndata: second\n\n: ${"x".repeat(32_768)}\n\ndata: third"
+                )
+            )
+            val observed = CallEvents()
+            val client = OkHttpClient.Builder().eventListener(observed).build()
+            val transport = OkHttpTransport(client, StandardTestDispatcher(testScheduler))
+            val response = transport.post(request(server).copy(timeoutMs = null))
+            val resumeCollector = CompletableDeferred<Unit>()
+            val collected = mutableListOf<String>()
+            val collector = launch {
+                response.events.collect {
+                    collected += it.data
+                    if (collected.size == 1) resumeCollector.await()
+                }
+            }
+            testScheduler.runCurrent()
+            assertEquals(listOf("first"), collected)
+            assertFalse(observed.bodyEnded.get())
+
+            resumeCollector.complete(Unit)
+            collector.join()
+            assertEquals(listOf("first", "second", "third"), collected)
+            assertTrue(observed.bodyEnded.get())
+        }
+    }
+
+    @Test
+    fun `truncated SSE body delivers completed frames then a network error`(): Unit = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setBody("data: first\n\ndata: " + "x".repeat(32_768))
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+            )
+            val collected = mutableListOf<SseEvent>()
+            val error = assertFailsWith<NetworkException> {
+                withTimeout(3_000) { transport().post(request(server)).events.toList(collected) }
+            }
+            assertEquals(listOf("first"), collected.map { it.data })
+            assertEquals("terminated", error.message)
+            assertIs<IOException>(error.cause)
+        }
     }
 
     @Test
@@ -369,11 +420,16 @@ class OkHttpTransportTest {
 
     private class CallEvents : EventListener() {
         val firstBodyRead = CompletableDeferred<Unit>()
+        val bodyEnded = AtomicBoolean()
         val canceled = AtomicBoolean()
         val released = AtomicBoolean()
 
         override fun responseBodyStart(call: Call) {
             firstBodyRead.complete(Unit)
+        }
+
+        override fun responseBodyEnd(call: Call, byteCount: Long) {
+            bodyEnded.set(true)
         }
 
         override fun canceled(call: Call) {

@@ -1,7 +1,7 @@
 package works.resolve.pathfinder.ai.transport
 
 /** Frames UTF-8 text incrementally, including the last event if EOF arrives without a blank line. */
-internal class SseDecoder(private val emit: (SseEvent) -> Unit) {
+internal class SseDecoder(private val emit: suspend (SseEvent) -> Unit) {
     private var startOfStream = true
     private var skipLeadingLf = false
     private val pendingLine = StringBuilder()
@@ -9,7 +9,7 @@ internal class SseDecoder(private val emit: (SseEvent) -> Unit) {
     private val data = mutableListOf<String>()
     private val raw = mutableListOf<String>()
 
-    fun push(chars: CharArray, count: Int) {
+    suspend fun push(chars: CharArray, count: Int) {
         for (index in 0 until count) {
             val char = chars[index]
             if (startOfStream) {
@@ -29,12 +29,12 @@ internal class SseDecoder(private val emit: (SseEvent) -> Unit) {
         }
     }
 
-    fun end() {
+    suspend fun end() {
         if (pendingLine.isNotEmpty()) decodeLine()
         flush()
     }
 
-    private fun decodeLine() {
+    private suspend fun decodeLine() {
         if (pendingLine.isEmpty()) {
             flush()
             return
@@ -51,7 +51,7 @@ internal class SseDecoder(private val emit: (SseEvent) -> Unit) {
         }
     }
 
-    private fun flush() {
+    private suspend fun flush() {
         if (!name.isNullOrEmpty() || data.isNotEmpty()) {
             emit(SseEvent(data.joinToString("\n"), name, raw.toList()))
         }
