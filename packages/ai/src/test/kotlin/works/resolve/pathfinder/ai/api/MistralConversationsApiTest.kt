@@ -749,6 +749,16 @@ class MistralConversationsApiTest {
     }
 
     @Test
+    fun `ignores empty SSE payloads`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueResponse(sse("", " ", terminalEvent("stop"), "[DONE]"))
+        val events = api(transport)
+            .stream(model, context, MistralOptions(apiKey = "test"))
+            .toList()
+        assertIs<AssistantMessageEvent.Done>(events.last())
+    }
+
+    @Test
     fun `maps length and model_length to LENGTH`() = runTest {
         for (reason in listOf("length", "model_length")) {
             val transport = FakeTransport()

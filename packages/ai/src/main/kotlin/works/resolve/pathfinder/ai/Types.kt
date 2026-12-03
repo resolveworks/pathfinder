@@ -685,7 +685,8 @@ data class Model(
      */
     val samplingParams: SamplingParams? = null,
     /** Sampling parameter overrides selected by the effective pi thinking level. */
-    val samplingParamsByThinkingLevel: SamplingParamsByThinkingLevel? = null
+    val samplingParamsByThinkingLevel: SamplingParamsByThinkingLevel? = null,
+    val googleCompat: GoogleCompat = GoogleCompat()
 ) : ClientIdentityTarget
 
 /** Per-million-token reference rates. */
@@ -817,11 +818,10 @@ data class AnthropicMessagesCompat(
     /** Whether the exact model accepts mid-conversation `tool_addition` blocks with inline tool definitions (`inline-tools-2026-09-15`) and `tool_removal` blocks. Requires [supportsMidConvoSystemMessages]. Default: false. */
     val supportsMidConvoToolChanges: Boolean = false,
     /**
-     * Whether the endpoint supports Anthropic message threads. Default: true
-     * for provider `anthropic` on api.anthropic.com, false otherwise; the
-     * generated catalog resolves that default.
+     * Whether the endpoint supports Anthropic message threads. Null defaults to
+     * enabled for Anthropic's own endpoint, regardless of provider ID.
      */
-    val supportsMessageThreads: Boolean = false,
+    val supportsMessageThreads: Boolean? = null,
     /**
      * Models Anthropic accepts in `fallbacks` for server-side refusal fallback,
      * with local pricing metadata for returned fallback responses. When empty,
@@ -834,7 +834,13 @@ data class AnthropicMessagesCompat(
 /** Compatibility settings for the Mistral chat API. */
 data class MistralConversationsCompat(
     /** Whether the exact model accepts system messages after the conversation has started. Default: false. */
-    val supportsMidConvoSystemMessages: Boolean = false
+    val supportsMidConvoSystemMessages: Boolean = false,
+    val supportsStrictMode: Boolean = false
+)
+
+data class GoogleCompat(
+    /** Null detects strict tool sampling from the Gemini version in the model ID. */
+    val supportsStrictMode: Boolean? = null
 )
 
 fun anthropicCompatOf(model: Model): AnthropicMessagesCompat = model.anthropicCompat

@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
@@ -381,20 +382,50 @@ class AnthropicMessageThreadsTest {
     }
 
     @Test
-    fun `the generated catalog enables threads only on Anthropic's own endpoint`() {
+    fun `thread default follows the endpoint even under a different provider id`() = runTest {
+        val transport = FakeTransport()
+        val client = api(transport)
+        val custom = model.copy(
+            provider = "anthropic-1-api",
+            anthropicCompat = AnthropicMessagesCompat()
+        )
+        val firstUser = UserMessage.ofText("hi")
+        transport.enqueueNamedResponse(textStream("msg_1", "hello"))
+        val first = client.stream(custom, context(firstUser), options).toList().last()
+        val reply = assertIs<AssistantMessageEvent.Done>(first).message
+        transport.enqueueNamedResponse(textStream("msg_2", "again"))
+        client.stream(custom, context(firstUser, reply, UserMessage.ofText("again")), options)
+            .toList()
+        assertEquals("create", threadType(transport.requests[0]))
+        assertEquals("continue", threadType(transport.requests[1]))
+        assertEquals(
+            "msg_1",
+            body(transport.requests[1])["thread"]!!.jsonObject["previous_message_id"]!!
+                .jsonPrimitive.content
+        )
+
+        val gateway = custom.copy(provider = "anthropic", baseUrl = "https://gateway.example.com")
+        val optedOut = custom.copy(
+            anthropicCompat = AnthropicMessagesCompat(supportsMessageThreads = false)
+        )
+        for (withoutThreads in listOf(gateway, optedOut)) {
+            transport.enqueueNamedResponse(textStream("msg_3", "hello"))
+            client.stream(withoutThreads, context(firstUser), options).toList()
+            assertFalse(body(transport.requests.last()).containsKey("thread"))
+            assertFalse(MESSAGE_THREADS_BETA in betas(transport.requests.last()))
+        }
+    }
+
+    @Test
+    fun `the generated catalog leaves thread detection to the adapter`() {
         val file = File("src/main/assets/models-catalog.json")
         val catalog = ProviderCatalog.parse(file.readText())
-        assertTrue(
-            catalog.getModel("anthropic", "claude-sonnet-4-5")!!
-                .anthropicCompat.supportsMessageThreads
-        )
-        assertFalse(
-            catalog.getModel("github-copilot", "claude-haiku-4.5")!!
-                .anthropicCompat.supportsMessageThreads
-        )
-        assertFalse(
-            catalog.getModel("openrouter", "~anthropic/claude-sonnet-latest")!!
-                .anthropicCompat.supportsMessageThreads
-        )
+        for ((provider, id) in listOf(
+            "anthropic" to "claude-sonnet-4-5",
+            "github-copilot" to "claude-haiku-4.5",
+            "openrouter" to "~anthropic/claude-sonnet-latest"
+        )) {
+            assertNull(catalog.getModel(provider, id)!!.anthropicCompat.supportsMessageThreads)
+        }
     }
 }

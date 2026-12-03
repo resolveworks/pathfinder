@@ -32,6 +32,7 @@ import works.resolve.pathfinder.ai.utils.sanitizeSurrogates
 import works.resolve.pathfinder.ai.utils.str
 import works.resolve.pathfinder.ai.utils.strictBoolean
 import works.resolve.pathfinder.ai.utils.trimJsWhitespace
+import works.resolve.pathfinder.ai.utils.truthyString
 import works.resolve.pathfinder.ai.utils.withoutInitialSystemMessage
 
 /**
@@ -49,20 +50,12 @@ object GoogleShared {
         MINIMAL("MINIMAL"),
         LOW("LOW"),
         MEDIUM("MEDIUM"),
-        HIGH("HIGH")
+        HIGH("HIGH"),
+        XHIGH("XHIGH")
     }
 
-    /** A [ThinkingLevel] without the xhigh/max variants. */
-    enum class ResolvedGoogleThinkingLevel { MINIMAL, LOW, MEDIUM, HIGH }
-
-    private val GOOGLE_SDK_THINKING_LEVEL_MAP = mapOf(
-        GoogleApiThinkingLevel.THINKING_LEVEL_UNSPECIFIED to
-            GoogleApiThinkingLevel.THINKING_LEVEL_UNSPECIFIED,
-        GoogleApiThinkingLevel.MINIMAL to GoogleApiThinkingLevel.MINIMAL,
-        GoogleApiThinkingLevel.LOW to GoogleApiThinkingLevel.LOW,
-        GoogleApiThinkingLevel.MEDIUM to GoogleApiThinkingLevel.MEDIUM,
-        GoogleApiThinkingLevel.HIGH to GoogleApiThinkingLevel.HIGH
-    )
+    /** A [ThinkingLevel] without the max variant. */
+    enum class ResolvedGoogleThinkingLevel { MINIMAL, LOW, MEDIUM, HIGH, XHIGH }
 
     /** Resolve a supported pi level or model-specific Google mapping to a standard Google level. */
     fun resolveGoogleThinkingLevel(
@@ -80,6 +73,8 @@ object GoogleShared {
 
             "high" -> ResolvedGoogleThinkingLevel.HIGH
 
+            "xhigh" -> ResolvedGoogleThinkingLevel.XHIGH
+
             else -> throw IllegalStateException(
                 "Unsupported Google thinking level mapping for ${model.provider}/${model.id}: " +
                     "${level.name.lowercase()} -> $mapped"
@@ -95,7 +90,7 @@ object GoogleShared {
     fun usesGoogleThinkingLevel(model: Model): Boolean {
         val id = model.id.lowercase()
         return Regex("gemini-3(?:\\.\\d+)?-(?:pro|flash)").containsMatchIn(id) ||
-            Regex("gemini-(?:[4-9]|[1-9]\\d)").containsMatchIn(id) ||
+            (getGeminiMajorVersion(id) ?: 0) >= 4 ||
             id == "gemini-flash-latest" ||
             id == "gemini-flash-lite-latest" ||
             Regex("gemma-?4").containsMatchIn(id)
@@ -107,10 +102,33 @@ object GoogleShared {
             ResolvedGoogleThinkingLevel.LOW -> GoogleApiThinkingLevel.LOW
             ResolvedGoogleThinkingLevel.MEDIUM -> GoogleApiThinkingLevel.MEDIUM
             ResolvedGoogleThinkingLevel.HIGH -> GoogleApiThinkingLevel.HIGH
+            ResolvedGoogleThinkingLevel.XHIGH -> GoogleApiThinkingLevel.XHIGH
         }
 
-    fun toGoogleSdkThinkingLevel(level: GoogleApiThinkingLevel): GoogleApiThinkingLevel =
-        GOOGLE_SDK_THINKING_LEVEL_MAP.getValue(level)
+    /** Model-specific default budgets; -1 (dynamic) otherwise. */
+    fun getGoogleBudget(
+        model: Model,
+        level: ResolvedGoogleThinkingLevel,
+        customBudgets: Map<ThinkingLevel, Int>
+    ): Int {
+        // Token budgets stop at high even on models that offer xhigh.
+        val budgetLevel = if (level == ResolvedGoogleThinkingLevel.XHIGH) {
+            ThinkingLevel.HIGH
+        } else {
+            ThinkingLevel.valueOf(level.name)
+        }
+        customBudgets[budgetLevel]?.let { return it }
+
+        val pro = model.id.contains("2.5-pro")
+        val flashLite = model.id.contains("2.5-flash-lite")
+        if (!pro && !flashLite && !model.id.contains("2.5-flash")) return -1
+        return when (budgetLevel) {
+            ThinkingLevel.MINIMAL -> if (!pro && flashLite) 512 else 128
+            ThinkingLevel.LOW -> 2048
+            ThinkingLevel.MEDIUM -> 8192
+            else -> if (pro) 32768 else 24576
+        }
+    }
 
     fun getDisabledGoogleThinkingConfig(model: Model): JsonObject {
         if (!usesGoogleThinkingLevel(model)) return buildJsonObject { put("thinkingBudget", 0) }
@@ -120,7 +138,7 @@ object GoogleShared {
 
         val resolvedLevel = resolveGoogleThinkingLevel(model, fallback.toThinkingLevelOrNull()!!)
         val apiLevel = toGoogleThinkingLevel(resolvedLevel)
-        return buildJsonObject { put("thinkingLevel", toGoogleSdkThinkingLevel(apiLevel).wire) }
+        return buildJsonObject { put("thinkingLevel", apiLevel.wire) }
     }
     const val FUNCTION_CALLING_MODE_AUTO = "AUTO"
     const val FUNCTION_CALLING_MODE_NONE = "NONE"
@@ -142,8 +160,8 @@ object GoogleShared {
     fun retainThoughtSignature(existing: String?, incoming: String?): String? =
         if (!incoming.isNullOrEmpty()) incoming else existing
 
-    // Thought signatures must be base64 for Google APIs (TYPE_BYTES).
-    private val base64SignaturePattern = Regex("^[A-Za-z0-9+/]+={0,2}$")
+    // Proto3 JSON accepts both standard and URL-safe base64, and some hosts send the latter.
+    private val base64SignaturePattern = Regex("^[A-Za-z0-9+/_-]+={0,2}$")
 
     private fun isValidThoughtSignature(signature: String?): Boolean {
         if (signature.isNullOrEmpty()) return false
@@ -159,7 +177,7 @@ object GoogleShared {
         if (isSameProviderAndModel && isValidThoughtSignature(signature)) signature else null
 
     private fun getGeminiMajorVersion(modelId: String): Int? =
-        Regex("^gemini(?:-live)?-(\\d+)").find(modelId.lowercase())
+        Regex("gemini(?:-live)?-(\\d+)").find(modelId.lowercase())
             ?.groupValues?.get(1)?.toIntOrNull()
 
     /** Models via Google APIs that require explicit tool call IDs in function calls/responses. */
@@ -180,10 +198,8 @@ object GoogleShared {
     }
 
     /** Gemini 3+ enforces required function parameters in validated tool-calling modes. */
-    fun supportsGoogleStrictToolSampling(modelId: String): Boolean {
-        val majorVersion = getGeminiMajorVersion(modelId)
-        return majorVersion != null && majorVersion >= 3
-    }
+    fun supportsGoogleStrictToolSampling(model: Model): Boolean =
+        model.googleCompat.supportsStrictMode ?: ((getGeminiMajorVersion(model.id) ?: 0) >= 3)
 
     /** Converts internal messages to Gemini `Content[]` wire JSON via [transformMessages]. */
     fun convertMessages(model: Model, context: TranscriptContext): JsonArray {
@@ -621,16 +637,27 @@ object GoogleShared {
         return toolChoice?.let { mapToolChoice(it) }
     }
 
-    /**
-     * Maps a Gemini `FinishReason` wire string to a [StopReason]. STOP and
-     * MAX_TOKENS are the success reasons; the SDK's remaining enumerated
-     * reasons are provider errors reported at stream end; any other value
-     * throws mid-stream, like pi's exhaustive switch over the SDK enum.
-     */
+    fun formatGooglePromptBlockError(providerName: String, feedback: JsonObject): String =
+        buildList {
+            add("$providerName prompt blocked: ${feedback.str("blockReason") ?: "unknown reason"}")
+            feedback.truthyString("blockReasonMessage")?.let { add(it) }
+            val ratings = feedback.arr("safetyRatings")?.filterIsInstance<JsonObject>()
+                .orEmpty().mapNotNull { rating ->
+                    val category = rating.truthyString("category") ?: return@mapNotNull null
+                    rating.truthyString("probability")?.let { "$category ($it)" } ?: category
+                }
+            if (ratings.isNotEmpty()) {
+                val label = if (ratings.size == 1) "rating" else "ratings"
+                add("Safety $label: ${ratings.joinToString(", ")}")
+            }
+        }.joinToString(". ")
+
+    /** Unknown values fail mid-stream, like pi's exhaustive switch over the SDK enum. */
     fun mapStopReason(reason: String): StopReason = when (reason) {
         "STOP" -> StopReason.STOP
 
-        "MAX_TOKENS" -> StopReason.LENGTH
+        // The adapter does not resume a CONTINUATION with its token.
+        "MAX_TOKENS", "CONTINUATION" -> StopReason.LENGTH
 
         "FINISH_REASON_UNSPECIFIED",
         "SAFETY",
@@ -647,7 +674,12 @@ object GoogleShared {
         "IMAGE_PROHIBITED_CONTENT",
         "NO_IMAGE",
         "IMAGE_RECITATION",
-        "IMAGE_OTHER" -> StopReason.ERROR
+        "IMAGE_OTHER",
+        "MISSING_THOUGHT_SIGNATURE",
+        "MALFORMED_RESPONSE",
+        "ESCALATION",
+        "PUP_LIMITED_DISABLED",
+        "MODEL_ARMOR" -> StopReason.ERROR
 
         else -> throw ProviderStreamException("Unhandled stop reason: $reason")
     }

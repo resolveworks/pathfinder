@@ -1257,7 +1257,7 @@ class AnthropicMessagesStreamTest {
             "claude-code-20250219,oauth-2025-04-20",
             request.headers["anthropic-beta"]
         )
-        assertEquals("claude-cli/2.1.280", request.headers["user-agent"])
+        assertEquals("claude-cli/2.1.322", request.headers["user-agent"])
         assertEquals("cli", request.headers["x-app"])
     }
 
@@ -2335,7 +2335,7 @@ class AnthropicMessagesStreamTest {
     }
 
     @Test
-    fun `strict sampling is not disabled on later requests`() = runTest {
+    fun `strict sampling fallback is remembered only for the same session`() = runTest {
         val grammarError = "The compiled grammar is too large"
         val strictModel = claude.copy(
             anthropicCompat = claude.anthropicCompat.copy(supportsStrictTools = true)
@@ -2343,7 +2343,7 @@ class AnthropicMessagesStreamTest {
         val transcript = normalizeContext(
             Context(
                 messages = listOf(UserMessage.ofText("hi")),
-                tools = listOf(strictTool("lookup", "prefer"))
+                tools = listOf(strictTool("preferred", "prefer"), strictTool("required", "require"))
             )
         )
         val transport = FakeTransport()
@@ -2351,20 +2351,23 @@ class AnthropicMessagesStreamTest {
             400,
             """{"type":"error","error":{"type":"invalid_request_error","message":"$grammarError"}}"""
         )
-        transport.enqueueNamedResponse(textStream("ok"))
-        transport.enqueueNamedResponse(textStream("ok"))
-        api(transport)
-            .stream(strictModel, transcript, AnthropicMessagesOptions(apiKey = "k"))
-            .toList()
-        api(transport)
-            .stream(strictModel, transcript, AnthropicMessagesOptions(apiKey = "k"))
-            .toList()
+        repeat(4) { transport.enqueueNamedResponse(textStream("ok")) }
+        val adapter = api(transport)
+        for (sessionId in listOf("strict-limit-session", "strict-limit-session", "other", null)) {
+            val result = adapter.stream(
+                strictModel,
+                transcript,
+                AnthropicMessagesOptions(apiKey = "k", sessionId = sessionId)
+            ).toList()
+            assertIs<AssistantMessageEvent.Done>(result.last())
+        }
         assertEquals(
-            listOf(true, null, true),
+            listOf(true, null, null, true, true).map { preferred -> listOf(preferred, true) },
             transport.requests.map { request ->
                 Json.parseToJsonElement(request.body.decodeToString())
-                    .jsonObject["tools"]!!.jsonArray[0].jsonObject["strict"]
-                    ?.jsonPrimitive?.content?.toBoolean()
+                    .jsonObject["tools"]!!.jsonArray.map { tool ->
+                    tool.jsonObject["strict"]?.jsonPrimitive?.content?.toBoolean()
+                }
             }
         )
     }

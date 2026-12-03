@@ -693,7 +693,8 @@ class ProviderCatalogTest {
                 "supportsTemperature": false,
                 "allowEmptySignature": true,
                 "supportsStrictTools": true,
-                "forceAdaptiveThinking": true
+                "forceAdaptiveThinking": true,
+                "supportsMessageThreads": false
               }}]}]}
             """
         ).getModel("p", "m")!!
@@ -706,7 +707,8 @@ class ProviderCatalogTest {
                 supportsTemperature = false,
                 allowEmptySignature = true,
                 supportsStrictTools = true,
-                forceAdaptiveThinking = true
+                forceAdaptiveThinking = true,
+                supportsMessageThreads = false
             ),
             model.anthropicCompat
         )
@@ -719,8 +721,7 @@ class ProviderCatalogTest {
             works.resolve.pathfinder.ai.AnthropicMessagesCompat(
                 supportsTemperature = false,
                 supportsStrictTools = true,
-                forceAdaptiveThinking = true,
-                supportsMessageThreads = true
+                forceAdaptiveThinking = true
             ),
             catalog.getModel("anthropic", "claude-opus-4-7")!!.anthropicCompat
         )
@@ -739,6 +740,24 @@ class ProviderCatalogTest {
                 "accounts/fireworks/models/deepseek-v4p1-flash"
             )!!.anthropicCompat
         )
+    }
+
+    @Test
+    fun `google and mistral strict tool flags preserve their adapter defaults`() {
+        val catalog = ProviderCatalog.parse(
+            """{"providers":[{"id":"p","name":"P","baseUrl":"u","models":[
+                {"id":"g","name":"G","api":"google-generative-ai","contextWindow":4096,"maxTokens":4096},
+                {"id":"g-on","name":"G","api":"google-generative-ai","contextWindow":4096,"maxTokens":4096,"compat":{"supportsStrictMode":true}},
+                {"id":"g-off","name":"G","api":"google-generative-ai","contextWindow":4096,"maxTokens":4096,"compat":{"supportsStrictMode":false}},
+                {"id":"m","name":"M","api":"mistral-conversations","contextWindow":4096,"maxTokens":4096},
+                {"id":"m-on","name":"M","api":"mistral-conversations","contextWindow":4096,"maxTokens":4096,"compat":{"supportsStrictMode":true}}
+            ]}]}"""
+        )
+        assertNull(catalog.getModel("p", "g")!!.googleCompat.supportsStrictMode)
+        assertEquals(true, catalog.getModel("p", "g-on")!!.googleCompat.supportsStrictMode)
+        assertEquals(false, catalog.getModel("p", "g-off")!!.googleCompat.supportsStrictMode)
+        assertFalse(catalog.getModel("p", "m")!!.mistralCompat.supportsStrictMode)
+        assertTrue(catalog.getModel("p", "m-on")!!.mistralCompat.supportsStrictMode)
     }
 
     @Test

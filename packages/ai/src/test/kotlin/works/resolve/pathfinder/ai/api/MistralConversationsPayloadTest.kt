@@ -64,7 +64,8 @@ class MistralConversationsPayloadTest {
     fun `strict tool schema is rewritten and serialized as plain json`() {
         // pi's test also asserts TypeBox symbol metadata that JsonElement
         // cannot carry; only the payload assertions port.
-        val model = mistralModel(id = "devstral-medium-latest")
+        val base = mistralModel(id = "mistral-medium-latest")
+        val model = base.copy(mistralCompat = base.mistralCompat.copy(supportsStrictMode = true))
         val parameters = Json.parseToJsonElement(
             """{"type":"object","properties":{"nested":{"type":"object","properties":{"value":{"type":"string"}}}},"required":["nested"]}"""
         )
@@ -106,14 +107,15 @@ class MistralConversationsPayloadTest {
     }
 
     @Test
-    fun `tools without constrained sampling keep strict false`() {
+    fun `preferred constrained sampling is skipped unless the model enables strict mode`() {
         val model = mistralModel()
         val tool = Tool(
             name = "inspect_schema",
             description = "Inspect the schema",
             parameters = Json.parseToJsonElement(
                 """{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"""
-            )
+            ),
+            constrainedSampling = ConstrainedSamplingConfig.JsonSchema(StrictJsonSchemaMode.PREFER)
         )
         val context =
             normalizeContext(

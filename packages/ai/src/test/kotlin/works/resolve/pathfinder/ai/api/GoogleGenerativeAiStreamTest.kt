@@ -19,17 +19,21 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import works.resolve.pathfinder.ai.AssistantMessageEvent
+import works.resolve.pathfinder.ai.ConstrainedSamplingConfig
 import works.resolve.pathfinder.ai.Context
+import works.resolve.pathfinder.ai.GoogleCompat
 import works.resolve.pathfinder.ai.InputModality
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.ProviderAuthException
 import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.StopReason
+import works.resolve.pathfinder.ai.StrictJsonSchemaMode
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ThinkingContent
 import works.resolve.pathfinder.ai.ThinkingLevel
 import works.resolve.pathfinder.ai.ThinkingLevelMap
+import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.testing.FakeClock
@@ -235,7 +239,54 @@ class GoogleGenerativeAiStreamTest {
         )
         val events = events(transport)
         val error = assertIs<AssistantMessageEvent.Error>(events.last())
-        assertEquals("Google stream ended without a finish reason", error.error.errorMessage)
+        assertEquals(
+            "Google stream ended without a finish reason after receiving 1 chunk",
+            error.error.errorMessage
+        )
+    }
+
+    @Test
+    fun `prompt blocks report the reason, message and safety ratings instead of an incomplete stream`() =
+        runTest {
+            val transport = FakeTransport()
+            transport.enqueueResponse(
+                sse(
+                    """{"promptFeedback":{"blockReason":"PROHIBITED_CONTENT","blockReasonMessage":"Blocked by policy","safetyRatings":[{"category":"HARM_CATEGORY_HARASSMENT","probability":"HIGH"},{"category":"HARM_CATEGORY_HATE_SPEECH"},{}]}}""",
+                    """{"promptFeedback":{"blockReason":"OTHER"}}"""
+                )
+            )
+            val error = assertIs<AssistantMessageEvent.Error>(events(transport).last())
+            assertEquals(
+                "Google prompt blocked: PROHIBITED_CONTENT. Blocked by policy. " +
+                    "Safety ratings: HARM_CATEGORY_HARASSMENT (HIGH), HARM_CATEGORY_HATE_SPEECH",
+                error.error.errorMessage
+            )
+        }
+
+    @Test
+    fun `empty stream reports zero received chunks`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueResponse(sse())
+        val error = assertIs<AssistantMessageEvent.Error>(events(transport).last())
+        assertEquals(
+            "Google stream ended without a finish reason after receiving 0 chunks",
+            error.error.errorMessage
+        )
+    }
+
+    @Test
+    fun `continuation ends the turn without another request`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueResponse(
+            sse(
+                """{"candidates":[{"content":{"parts":[{"text":"partial"}]},"finishReason":"CONTINUATION","continuationToken":"token-1"}]}"""
+            )
+        )
+        val done = assertIs<AssistantMessageEvent.Done>(events(transport).last())
+        assertEquals(StopReason.LENGTH, done.reason)
+        assertEquals("CONTINUATION", done.message.rawStopReason)
+        assertEquals(listOf(TextContent("partial")), done.message.content)
+        assertEquals(1, transport.requests.size)
     }
 
     @Test
@@ -249,7 +300,10 @@ class GoogleGenerativeAiStreamTest {
         )
         val events = events(transport)
         val error = assertIs<AssistantMessageEvent.Error>(events.last())
-        assertEquals("Google stream ended without a finish reason", error.error.errorMessage)
+        assertEquals(
+            "Google stream ended without a finish reason after receiving 1 chunk",
+            error.error.errorMessage
+        )
     }
 
     @Test
@@ -543,6 +597,66 @@ class GoogleGenerativeAiStreamTest {
     }
 
     @Test
+    fun `xhigh uses the discrete XHIGH level or the high token budget`() = runTest {
+        for ((id, key, expected) in listOf(
+            Triple("vendor-gemini-4-hydrogen", "thinkingLevel", "XHIGH"),
+            Triple("gemini-2.5-flash", "thinkingBudget", "1234")
+        )) {
+            val transport = FakeTransport()
+            transport.enqueueResponse(sse("""{"candidates":[{"finishReason":"STOP"}]}"""))
+            api(transport).streamSimple(
+                geminiModel(
+                    id = id,
+                    thinkingLevelMap = ThinkingLevelMap.of(ModelThinkingLevel.XHIGH to "xhigh")
+                ),
+                context,
+                SimpleStreamOptions(
+                    apiKey = "k",
+                    reasoning = ThinkingLevel.XHIGH,
+                    thinkingBudgets = mapOf(ThinkingLevel.HIGH to 1234)
+                )
+            ).toList()
+            val body = Json.parseToJsonElement(transport.requests.single().body.decodeToString())
+            val thinking = body.jsonObject["generationConfig"]!!.jsonObject["thinkingConfig"]!!
+            assertEquals(expected, thinking.jsonObject[key]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun `model override opts aliases in and detected Gemini models out of strict sampling`() {
+        val tool = Tool(
+            name = "echo",
+            description = "Echo a message",
+            parameters = Json.parseToJsonElement(
+                """{"type":"object","properties":{"text":{"type":"string"}}}"""
+            ),
+            constrainedSampling = ConstrainedSamplingConfig.JsonSchema(StrictJsonSchemaMode.PREFER)
+        )
+        val transcript = normalizeContext(
+            Context(messages = listOf(UserMessage.ofText("hi")), tools = listOf(tool))
+        )
+        for ((id, override, strict) in listOf(
+            Triple("vendor-gemini-4-argon", null, true),
+            Triple("vendor-alias", true, true),
+            Triple("gemini-3-pro", false, false)
+        )) {
+            val body = GoogleRequest.buildGenerateContentRequest(
+                geminiModel(id).copy(googleCompat = GoogleCompat(supportsStrictMode = override)),
+                transcript,
+                GoogleRequest.CommonOptions()
+            )
+            val mode = body["toolConfig"]?.jsonObject?.get("functionCallingConfig")?.jsonObject
+                ?.get("mode")?.jsonPrimitive?.content
+            assertEquals(if (strict) "VALIDATED" else null, mode)
+            val function = body["tools"]!!.jsonArray.single().jsonObject["functionDeclarations"]!!
+                .jsonArray.single().jsonObject
+            val schema = function["parametersJsonSchema"]!!.jsonObject
+            val required = schema["required"]?.jsonArray?.map { it.jsonPrimitive.content }
+            assertEquals(if (strict) listOf("text") else null, required)
+        }
+    }
+
+    @Test
     fun `gemini3 pro thinking-off cannot fully disable and falls back to LOW`() = runTest {
         val transport = FakeTransport()
         transport.enqueueResponse(sse("""{"candidates":[{"finishReason":"STOP"}]}"""))
@@ -671,7 +785,10 @@ class GoogleGenerativeAiStreamTest {
         )
         val events = events(transport)
         val error = assertIs<AssistantMessageEvent.Error>(events.last())
-        assertEquals("Google stream ended without a finish reason", error.error.errorMessage)
+        assertEquals(
+            "Google stream ended without a finish reason after receiving 1 chunk",
+            error.error.errorMessage
+        )
         assertNull(error.error.rawStopReason)
     }
 

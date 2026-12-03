@@ -26,18 +26,18 @@ import works.resolve.pathfinder.ai.TranscriptContext
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.utils.normalizeContext
 
+private fun model(
+    id: String = "gemini-3-pro-preview",
+    input: List<InputModality> = listOf(InputModality.TEXT)
+) = Model(
+    id = id, name = id, api = "google-generative-ai", provider = "google",
+    baseUrl = "https://example.com", reasoning = true, input = input,
+    contextWindow = 128000, maxTokens = 8192
+)
+
 class GoogleSharedConvertMessagesTest {
 
     private fun argsOf(command: String) = buildJsonObject { put("command", command) }
-
-    private fun model(
-        id: String = "gemini-3-pro-preview",
-        input: List<InputModality> = listOf(InputModality.TEXT)
-    ) = Model(
-        id = id, name = id, api = "google-generative-ai", provider = "google",
-        baseUrl = "https://example.com", reasoning = true, input = input,
-        contextWindow = 128000, maxTokens = 8192
-    )
 
     private fun contextFor(model: Model, content: List<works.resolve.pathfinder.ai.Content>) =
         normalizeContext(
@@ -82,6 +82,19 @@ class GoogleSharedConvertMessagesTest {
         }
         assertEquals(1, signed.size)
         assertEquals("true", signed[0]["thought"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `same model replays URL-safe thought signatures`() {
+        val model = model()
+        val signature = "_w-_"
+        val context =
+            contextFor(
+                model,
+                listOf(ToolCall("call_1", "echo", argsOf("hello"), thoughtSignature = signature))
+            )
+        val toolCall = partsOf(contents(model, context)[1]).single()
+        assertEquals(signature, toolCall["thoughtSignature"]!!.jsonPrimitive.content)
     }
 
     @Test
@@ -729,10 +742,24 @@ class GoogleSharedConvertToolsTest {
 
     @Test
     fun `strict tool sampling requires gemini3 or newer`() {
-        assertTrue(GoogleShared.supportsGoogleStrictToolSampling("gemini-3-pro-preview"))
-        assertTrue(GoogleShared.supportsGoogleStrictToolSampling("gemini-live-3.0"))
-        assertTrue(!GoogleShared.supportsGoogleStrictToolSampling("gemini-2.5-flash"))
-        assertTrue(!GoogleShared.supportsGoogleStrictToolSampling("gpt-oss-120b"))
+        assertTrue(GoogleShared.supportsGoogleStrictToolSampling(model("gemini-3-pro-preview")))
+        assertTrue(GoogleShared.supportsGoogleStrictToolSampling(model("gemini-live-3.0")))
+        assertTrue(!GoogleShared.supportsGoogleStrictToolSampling(model("gemini-2.5-flash")))
+        assertTrue(!GoogleShared.supportsGoogleStrictToolSampling(model("gpt-oss-120b")))
+    }
+
+    @Test
+    fun `prefixed Gemini versions select the same protocol as bare versions`() {
+        val gemini4 = model("vendor-gemini-4-argon")
+        assertTrue(GoogleShared.supportsGoogleStrictToolSampling(gemini4))
+        assertTrue(GoogleShared.requiresToolCallId(gemini4.id))
+        assertTrue(GoogleShared.supportsMultimodalFunctionResponse(gemini4.id))
+        assertTrue(GoogleShared.usesGoogleThinkingLevel(gemini4))
+
+        val gemini25 = model("vendor-gemini-2.5-flash")
+        assertTrue(!GoogleShared.requiresToolCallId(gemini25.id))
+        assertTrue(!GoogleShared.supportsMultimodalFunctionResponse(gemini25.id))
+        assertTrue(!GoogleShared.usesGoogleThinkingLevel(gemini25))
     }
 
     /** Mirrors the requiresToolCallId table in pi's gemini3-unsigned-tool-call suite. */
@@ -752,8 +779,8 @@ class GoogleSharedConvertToolsTest {
             )
         )
 
-        assertTrue(GoogleShared.supportsGoogleStrictToolSampling("gemini-3.1-pro-preview"))
-        assertTrue(!GoogleShared.supportsGoogleStrictToolSampling("gemini-2.5-pro"))
+        assertTrue(GoogleShared.supportsGoogleStrictToolSampling(model("gemini-3.1-pro-preview")))
+        assertTrue(!GoogleShared.supportsGoogleStrictToolSampling(model("gemini-2.5-pro")))
         assertEquals(
             "VALIDATED",
             GoogleShared.resolveGoogleFunctionCallingMode(listOf(strictTool), null, true)
@@ -820,10 +847,20 @@ class GoogleSharedConvertToolsTest {
     fun `mapStopReason ports finish reason mapping`() {
         assertEquals(StopReason.STOP, GoogleShared.mapStopReason("STOP"))
         assertEquals(StopReason.LENGTH, GoogleShared.mapStopReason("MAX_TOKENS"))
+        assertEquals(StopReason.LENGTH, GoogleShared.mapStopReason("CONTINUATION"))
         assertEquals(StopReason.ERROR, GoogleShared.mapStopReason("SAFETY"))
         assertEquals(StopReason.ERROR, GoogleShared.mapStopReason("MALFORMED_FUNCTION_CALL"))
         assertEquals(StopReason.ERROR, GoogleShared.mapStopReason("TOO_MANY_TOOL_CALLS"))
         assertEquals(StopReason.ERROR, GoogleShared.mapStopReason("IMAGE_OTHER"))
+        for (reason in listOf(
+            "MISSING_THOUGHT_SIGNATURE",
+            "MALFORMED_RESPONSE",
+            "ESCALATION",
+            "PUP_LIMITED_DISABLED",
+            "MODEL_ARMOR"
+        )) {
+            assertEquals(StopReason.ERROR, GoogleShared.mapStopReason(reason))
+        }
         // pi's exhaustive switch throws mid-stream for values outside the SDK enum.
         val failure = assertFailsWith<works.resolve.pathfinder.ai.ProviderStreamException> {
             GoogleShared.mapStopReason("WHATEVER")
@@ -845,7 +882,8 @@ class GoogleSharedConvertToolsTest {
             "MINIMAL" to GoogleShared.ResolvedGoogleThinkingLevel.MINIMAL,
             "LOW" to GoogleShared.ResolvedGoogleThinkingLevel.LOW,
             "MEDIUM" to GoogleShared.ResolvedGoogleThinkingLevel.MEDIUM,
-            "HIGH" to GoogleShared.ResolvedGoogleThinkingLevel.HIGH
+            "HIGH" to GoogleShared.ResolvedGoogleThinkingLevel.HIGH,
+            "XHIGH" to GoogleShared.ResolvedGoogleThinkingLevel.XHIGH
         )) {
             val model = base.copy(
                 thinkingLevelMap = works.resolve.pathfinder.ai.ThinkingLevelMap.of(

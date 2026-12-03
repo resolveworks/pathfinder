@@ -884,7 +884,7 @@ class AnthropicMessagesPayloadTest {
         )
         assertEquals(
             Json.parseToJsonElement(
-                """{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"""
+                """{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"""
             ),
             firstTool(legacy)["input_schema"]
         )
@@ -929,10 +929,10 @@ class AnthropicMessagesPayloadTest {
     }
 
     @Test
-    fun `non-strict tool schemas keep root definitions for refs`() {
+    fun `non-strict tools keep schema dialect and definitions but drop root combinators`() {
         val refTool = tool.copy(
             parameters = Json.parseToJsonElement(
-                """{"type":"object","properties":{"path":{"${'$'}ref":"#/${'$'}defs/Path"}},"required":["path"],"${'$'}defs":{"Path":{"type":"string"}},"definitions":{"Legacy":{"type":"string"}},"additionalProperties":false,"title":"RefInput"}"""
+                """{"type":"object","properties":{"path":{"${'$'}ref":"#/${'$'}defs/Path"}},"required":["path"],"${'$'}defs":{"Path":{"type":"string"}},"definitions":{"Legacy":{"type":"string"}},"${'$'}schema":"http://json-schema.org/draft-07/schema#","additionalProperties":false,"allOf":[{}],"title":"RefInput"}"""
             )
         )
         val converted = body(
@@ -943,7 +943,7 @@ class AnthropicMessagesPayloadTest {
         assertNull(converted["strict"])
         assertEquals(
             Json.parseToJsonElement(
-                """{"type":"object","properties":{"path":{"${'$'}ref":"#/${'$'}defs/Path"}},"required":["path"],"${'$'}defs":{"Path":{"type":"string"}},"definitions":{"Legacy":{"type":"string"}}}"""
+                """{"type":"object","properties":{"path":{"${'$'}ref":"#/${'$'}defs/Path"}},"required":["path"],"${'$'}defs":{"Path":{"type":"string"}},"definitions":{"Legacy":{"type":"string"}},"${'$'}schema":"http://json-schema.org/draft-07/schema#","additionalProperties":false}"""
             ),
             converted["input_schema"]
         )

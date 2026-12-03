@@ -108,11 +108,7 @@ class GoogleGenerativeAiApi(
          * installers must not log it. Never included in toString().
          */
         val onPayload: (suspend (payload: JsonObject, model: Model) -> JsonObject?)? = null,
-        /**
-         * Carried for shape fidelity: pi inherits this hook from StreamOptions
-         * but the Google adapter never invokes it. Never included in
-         * toString().
-         */
+        /** Not yet wired to failed HTTP attempts. */
         val onResponse: (suspend (response: ProviderResponse, model: Model) -> Unit)? = null,
         /**
          * Explicit parent telemetry context for this request. Dormant in this
@@ -303,7 +299,7 @@ internal object GoogleStreamEngine {
             state.closeOpenBlock()?.let { emit(it) }
 
             if (state.stopReason == StopReason.PENDING) {
-                throw ProviderStreamException("Google stream ended without a finish reason")
+                throw ProviderStreamException(state.missingFinishReasonError())
             }
             if (state.stopReason == StopReason.ABORTED || state.stopReason == StopReason.ERROR) {
                 val errorMessage = state.rawStopReason
@@ -361,6 +357,15 @@ internal object GoogleStreamEngine {
         var stopReason: StopReason = StopReason.PENDING
         var rawStopReason: String? = null
         var responseId: String? = null
+        private var receivedChunkCount = 0
+        private var promptBlockError: String? = null
+
+        fun missingFinishReasonError(): String {
+            val chunkLabel = if (receivedChunkCount == 1) "chunk" else "chunks"
+            return promptBlockError
+                ?: "Google stream ended without a finish reason " +
+                "after receiving $receivedChunkCount $chunkLabel"
+        }
 
         private fun blockIndex(): Int = content.size - 1
 
@@ -408,6 +413,14 @@ internal object GoogleStreamEngine {
             }
             if (chunk !is JsonObject) {
                 throw ProviderStreamException("Malformed SSE JSON payload: expected a JSON object")
+            }
+
+            receivedChunkCount++
+            val feedback = chunk.obj("promptFeedback")
+            if (promptBlockError == null && feedback != null &&
+                feedback.truthyString("blockReason") != null
+            ) {
+                promptBlockError = GoogleShared.formatGooglePromptBlockError("Google", feedback)
             }
 
             // responseId is output-only per the API; keep the first non-empty value.
@@ -642,7 +655,7 @@ object GoogleRequest {
     ): JsonObject {
         val initialSystemMessage = getInitialSystemMessage(context.messages)
         val currentTools = getCurrentTools(context.messages)
-        val supportsStrictMode = GoogleShared.supportsGoogleStrictToolSampling(model.id)
+        val supportsStrictMode = GoogleShared.supportsGoogleStrictToolSampling(model)
         val functionCallingMode = if (currentTools.isNotEmpty()) {
             GoogleShared.resolveGoogleFunctionCallingMode(
                 currentTools,
@@ -739,45 +752,7 @@ object GoogleRequest {
         }
         return GoogleThinking(
             enabled = true,
-            budgetTokens = getGoogleBudget(model, resolvedLevel, budgets)
+            budgetTokens = GoogleShared.getGoogleBudget(model, resolvedLevel, budgets)
         )
-    }
-
-    /** Model-specific default budgets; -1 (dynamic) otherwise. */
-    private fun getGoogleBudget(
-        model: Model,
-        level: GoogleShared.ResolvedGoogleThinkingLevel,
-        customBudgets: Map<ThinkingLevel, Int>
-    ): Int {
-        // ResolvedGoogleThinkingLevel names are a subset of ModelThinkingLevel
-        // (no off/xhigh/max), so valueOf is safe; drift fails fast.
-        val asThinkingLevel = ModelThinkingLevel.valueOf(level.name).toThinkingLevelOrNull()
-        asThinkingLevel?.let { customBudgets[it] }?.let { return it }
-
-        val defaults = when {
-            model.id.contains("2.5-pro") -> mapOf(
-                GoogleShared.ResolvedGoogleThinkingLevel.MINIMAL to 128,
-                GoogleShared.ResolvedGoogleThinkingLevel.LOW to 2048,
-                GoogleShared.ResolvedGoogleThinkingLevel.MEDIUM to 8192,
-                GoogleShared.ResolvedGoogleThinkingLevel.HIGH to 32768
-            )
-
-            model.id.contains("2.5-flash-lite") -> mapOf(
-                GoogleShared.ResolvedGoogleThinkingLevel.MINIMAL to 512,
-                GoogleShared.ResolvedGoogleThinkingLevel.LOW to 2048,
-                GoogleShared.ResolvedGoogleThinkingLevel.MEDIUM to 8192,
-                GoogleShared.ResolvedGoogleThinkingLevel.HIGH to 24576
-            )
-
-            model.id.contains("2.5-flash") -> mapOf(
-                GoogleShared.ResolvedGoogleThinkingLevel.MINIMAL to 128,
-                GoogleShared.ResolvedGoogleThinkingLevel.LOW to 2048,
-                GoogleShared.ResolvedGoogleThinkingLevel.MEDIUM to 8192,
-                GoogleShared.ResolvedGoogleThinkingLevel.HIGH to 24576
-            )
-
-            else -> return -1
-        }
-        return defaults.getValue(level)
     }
 }

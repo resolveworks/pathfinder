@@ -11,6 +11,7 @@ import works.resolve.pathfinder.ai.AnthropicAllowedFallbackModel
 import works.resolve.pathfinder.ai.AnthropicMessagesCompat
 import works.resolve.pathfinder.ai.CacheControlFormat
 import works.resolve.pathfinder.ai.ChatTemplateKwargValue
+import works.resolve.pathfinder.ai.GoogleCompat
 import works.resolve.pathfinder.ai.InputModality
 import works.resolve.pathfinder.ai.MaxTokensField
 import works.resolve.pathfinder.ai.MistralConversationsCompat
@@ -347,9 +348,7 @@ private data class ModelDto(
             compat = compat.toDomain("${owner.id}/$id", detectedCacheControlFormat),
             anthropicCompat = compat.toAnthropicDomain(
                 where = "${owner.id}/$id",
-                isOpenRouter = isOpenRouter,
-                provider = resolvedProvider,
-                baseUrl = effectiveBaseUrl
+                isOpenRouter = isOpenRouter
             ),
             responsesCompat = if (api in
                 RESPONSES_FAMILY_APIS
@@ -361,12 +360,18 @@ private data class ModelDto(
             mistralCompat = if (api == "mistral-conversations") {
                 MistralConversationsCompat(
                     supportsMidConvoSystemMessages =
-                        compat.supportsMidConvoSystemMessages ?: false
+                        compat.supportsMidConvoSystemMessages ?: false,
+                    supportsStrictMode = compat.supportsStrictMode ?: false
                 )
             } else {
                 MistralConversationsCompat()
             },
-            headers = headers
+            headers = headers,
+            googleCompat = if (api == "google-generative-ai") {
+                GoogleCompat(supportsStrictMode = compat.supportsStrictMode)
+            } else {
+                GoogleCompat()
+            }
         )
     }
 
@@ -443,8 +448,6 @@ private data class CompatDto(
     val supportsMidConvoToolAdditions: Boolean? = null,
     val supportsMidConvoToolChanges: Boolean? = null,
     val supportsMessageThreads: Boolean? = null,
-    // Consumed via [Model.responsesCompat]; [supportsStrictMode] also maps
-    // to the completions compat via [Model.compat].
     val supportsStrictMode: Boolean? = null,
     val supportsOpenAIGrammarTools: Boolean? = null,
     val cacheControlFormat: String? = null,
@@ -523,29 +526,24 @@ private data class CompatDto(
     )
 
     /** Per-field defaults mirror pi's getAnthropicCompat. */
-    fun toAnthropicDomain(where: String, isOpenRouter: Boolean, provider: String, baseUrl: String) =
-        AnthropicMessagesCompat(
-            supportsEagerToolInputStreaming = supportsEagerToolInputStreaming ?: true,
-            supportsLongCacheRetention = supportsLongCacheRetention ?: true,
-            sendSessionAffinityHeaders = sendSessionAffinityHeaders ?: isOpenRouter,
-            supportsCacheControlOnTools = supportsCacheControlOnTools ?: true,
-            supportsTemperature = supportsTemperature ?: true,
-            allowEmptySignature = allowEmptySignature ?: false,
-            supportsStrictTools = supportsStrictTools ?: false,
-            forceAdaptiveThinking = forceAdaptiveThinking,
-            allowedFallbackModels = allowedFallbackModels?.map { it.toDomain() } ?: emptyList(),
-            supportsMidConvoEffort = supportsMidConvoEffort ?: false,
-            sessionAffinityFormat = sessionAffinityFormat
-                ?.let { parseSessionAffinityFormat(it, where) }
-                ?: if (isOpenRouter) SessionAffinityFormat.OPENROUTER else null,
-            supportsMidConvoSystemMessages = supportsMidConvoSystemMessages ?: false,
-            supportsMidConvoToolChanges = supportsMidConvoToolChanges ?: false,
-            // Gateways that drop unknown request fields would silently turn a
-            // thread continue into a request without the earlier conversation, so
-            // the default is limited to Anthropic's own endpoint.
-            supportsMessageThreads = supportsMessageThreads
-                ?: (provider == "anthropic" && baseUrl.contains("api.anthropic.com"))
-        )
+    fun toAnthropicDomain(where: String, isOpenRouter: Boolean) = AnthropicMessagesCompat(
+        supportsEagerToolInputStreaming = supportsEagerToolInputStreaming ?: true,
+        supportsLongCacheRetention = supportsLongCacheRetention ?: true,
+        sendSessionAffinityHeaders = sendSessionAffinityHeaders ?: isOpenRouter,
+        supportsCacheControlOnTools = supportsCacheControlOnTools ?: true,
+        supportsTemperature = supportsTemperature ?: true,
+        allowEmptySignature = allowEmptySignature ?: false,
+        supportsStrictTools = supportsStrictTools ?: false,
+        forceAdaptiveThinking = forceAdaptiveThinking,
+        allowedFallbackModels = allowedFallbackModels?.map { it.toDomain() } ?: emptyList(),
+        supportsMidConvoEffort = supportsMidConvoEffort ?: false,
+        sessionAffinityFormat = sessionAffinityFormat
+            ?.let { parseSessionAffinityFormat(it, where) }
+            ?: if (isOpenRouter) SessionAffinityFormat.OPENROUTER else null,
+        supportsMidConvoSystemMessages = supportsMidConvoSystemMessages ?: false,
+        supportsMidConvoToolChanges = supportsMidConvoToolChanges ?: false,
+        supportsMessageThreads = supportsMessageThreads
+    )
 }
 
 private fun parseCacheControlFormat(value: String, where: String): CacheControlFormat =

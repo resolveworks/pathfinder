@@ -261,11 +261,7 @@ class MistralConversationsApi(
 
             emit(AssistantMessageEvent.Start(state.snapshot()))
 
-            // [DONE] is a per-element stop, so truncation is the
-            // break mechanism: abandoning collection right after
-            // the terminal chunk cancels the transport call
-            // promptly (upstream, the SDK ends its own stream at
-            // [DONE]).
+            // Stop collecting at [DONE] so the transport releases the response promptly.
             emitAll(
                 response.events.transformWhile { event ->
                     processSseEvent(event, model, state).forEach { emit(it) }
@@ -317,12 +313,14 @@ class MistralConversationsApi(
         model: Model,
         state: MistralStreamingState
     ): List<AssistantMessageEvent> {
-        if (trimJsWhitespace(event.data) == DONE) {
+        val payload = trimJsWhitespace(event.data)
+        if (payload.isEmpty()) return emptyList()
+        if (payload == DONE) {
             state.markDone()
             return emptyList()
         }
         val chunk = try {
-            lenientJson.parseToJsonElement(event.data)
+            lenientJson.parseToJsonElement(payload)
         } catch (error: Exception) {
             throw ProviderStreamException(
                 "Invalid Mistral streaming event: ${error.message ?: error::class.simpleName}"
@@ -800,7 +798,9 @@ object MistralConversationsPayload {
         put("messages", JsonArray(messages))
         val currentTools = getCurrentTools(context.messages)
         if (currentTools.isNotEmpty()) {
-            put("tools", JsonArray(currentTools.map { toFunctionTool(it) }))
+            // Strict calls on Mistral Large 4 can stall for minutes, so capability is opt-in.
+            val supportsStrictMode = model.mistralCompat.supportsStrictMode
+            put("tools", JsonArray(currentTools.map { toFunctionTool(it, supportsStrictMode) }))
         }
         options.temperature?.let { put("temperature", it) }
         options.maxTokens?.let { put("max_tokens", it) }
@@ -832,9 +832,8 @@ object MistralConversationsPayload {
             }
         }
 
-    /** Mistral always supports strict mode, so the schema is rewritten when strict applies. */
-    private fun toFunctionTool(tool: Tool): JsonObject {
-        val strict = resolveJsonSchemaStrictSampling(tool, supportsStrictMode = true)
+    private fun toFunctionTool(tool: Tool, supportsStrictMode: Boolean): JsonObject {
+        val strict = resolveJsonSchemaStrictSampling(tool, supportsStrictMode)
         return buildJsonObject {
             put("type", "function")
             put(

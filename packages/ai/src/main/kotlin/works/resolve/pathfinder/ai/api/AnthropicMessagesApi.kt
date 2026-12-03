@@ -103,7 +103,7 @@ internal fun getCacheControl(model: Model, options: AnthropicMessagesOptions): J
 }
 
 // Stealth mode: on OAuth requests, tool names mimic Claude Code's exactly.
-internal const val CLAUDE_CODE_VERSION = "2.1.280"
+internal const val CLAUDE_CODE_VERSION = "2.1.322"
 
 private val CLAUDE_CODE_TOOLS = listOf(
     "Read", "Write", "Edit", "Bash", "Grep", "Glob", "AskUserQuestion",
@@ -538,7 +538,10 @@ class AnthropicMessagesApi(
             // Sessions where the endpoint rejected threads ("off") still send
             // the threads beta, which the resend that turned them off was
             // accepted with; prepare() just sends no `thread`.
-            val threadSessionId = if (compat.supportsMessageThreads) cacheSessionId else null
+            // Gateways that discard unknown fields could silently drop a continuation's history.
+            val supportsMessageThreads = compat.supportsMessageThreads
+                ?: model.baseUrl.contains("api.anthropic.com")
+            val threadSessionId = if (supportsMessageThreads) cacheSessionId else null
             val url = model.baseUrl.trimEnd('/') + "/v1/messages?beta=true"
 
             suspend fun send(body: JsonObject): TransportResponse {
@@ -627,7 +630,7 @@ class AnthropicMessagesApi(
                 }
             }
 
-            var disablePreferredStrictTools = false
+            var disablePreferredStrictTools = hasExceededStrictToolLimits(options.sessionId)
             var response: TransportResponse
             var params: JsonObject
             // The thread request that produced the response; null when no
@@ -674,6 +677,7 @@ class AnthropicMessagesApi(
                     val apiError = anthropicApiError(error) ?: throw error
                     if (!isStrictToolLimitError(apiError)) throw error
                     disablePreferredStrictTools = true
+                    markStrictToolLimitsExceeded(options.sessionId)
                     state.appendDiagnostic(
                         AssistantMessageDiagnostic(
                             type = "anthropic_strict_tools_fallback",
@@ -1787,6 +1791,26 @@ private fun anthropicApiError(error: ProviderHttpException): AnthropicApiError? 
     )
 }
 
+// Keep the downgraded tool definitions stable across turns for prompt-cache reuse.
+// As with message threads, the cap bounds state without a session-lifecycle hook.
+private const val MAX_SESSIONS_OVER_STRICT_TOOL_LIMITS = 10_000
+private val sessionsOverStrictToolLimits = LinkedHashSet<String>()
+
+private fun hasExceededStrictToolLimits(sessionId: String?): Boolean =
+    sessionId != null && synchronized(sessionsOverStrictToolLimits) {
+        sessionId in sessionsOverStrictToolLimits
+    }
+
+private fun markStrictToolLimitsExceeded(sessionId: String?) {
+    if (sessionId == null) return
+    synchronized(sessionsOverStrictToolLimits) {
+        sessionsOverStrictToolLimits.add(sessionId)
+        if (sessionsOverStrictToolLimits.size > MAX_SESSIONS_OVER_STRICT_TOOL_LIMITS) {
+            sessionsOverStrictToolLimits.remove(sessionsOverStrictToolLimits.first())
+        }
+    }
+}
+
 private val ANTHROPIC_STRICT_TOOL_LIMIT_MESSAGES = listOf(
     "The compiled grammar is too large",
     "Too many strict tools (",
@@ -1821,12 +1845,14 @@ internal fun convertTools(
         }
     val parameters = getJsonSchemaToolParameters(tool, strict)
     val schema = parameters as? JsonObject ?: JsonObject(emptyMap())
-    // Keep shared definitions so property $refs still resolve. Other root keywords stay out:
-    // Anthropic rejects root anyOf/oneOf/allOf with a 400.
+    // Preserve the dialect for nested keywords (e.g. Draft 7 tuple items) and definitions
+    // for property $refs. Anthropic rejects root anyOf/oneOf/allOf.
     val legacyInputSchema = buildJsonObject {
         put("type", "object")
         put("properties", schema["properties"] ?: JsonObject(emptyMap()))
         put("required", schema["required"] ?: JsonArray(emptyList()))
+        schema["additionalProperties"]?.let { put("additionalProperties", it) }
+        schema["\$schema"]?.let { put("\$schema", it) }
         schema["\$defs"]?.let { put("\$defs", it) }
         schema["definitions"]?.let { put("definitions", it) }
     }
