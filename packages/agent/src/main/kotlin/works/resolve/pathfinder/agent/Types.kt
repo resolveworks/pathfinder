@@ -65,6 +65,7 @@ data class AgentLoopConfig(
      */
     val toolExecution: ToolExecutionMode = ToolExecutionMode.PARALLEL,
     val clock: Clock = Clock.System,
+    val prepareRequest: PrepareRequest? = null,
     /**
      * Invoked after `turn_end` when the loop will continue, immediately
      * before the next turn starts (pi's same-named config callback, wired
@@ -212,7 +213,23 @@ data class AgentContext(
     val tools: List<AgentTool> = emptyList()
 )
 
-/** Completed-turn snapshot passed to `prepareNextTurnWithContext` (pi's same-named type). */
+data class PrepareRequestContext(
+    val context: AgentContext,
+    val model: Model,
+    val thinkingLevel: ModelThinkingLevel
+)
+
+/** Replacement runtime state for this and later requests in the run; null fields keep current values. */
+data class AgentRequestUpdate(
+    val context: AgentContext? = null,
+    val model: Model? = null,
+    val thinkingLevel: ModelThinkingLevel? = null
+)
+
+/** Runs before every provider request, after pending messages have been emitted. Does not poll queues. */
+typealias PrepareRequest = suspend (PrepareRequestContext) -> AgentRequestUpdate?
+
+/** Completed-turn snapshot passed to `prepareNextTurnWithContext`. */
 data class PrepareNextTurnContext(
     val message: AssistantMessage,
     val toolResults: List<ToolResultMessage>,

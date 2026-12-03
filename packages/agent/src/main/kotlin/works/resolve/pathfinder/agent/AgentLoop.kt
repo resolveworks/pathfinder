@@ -22,12 +22,12 @@ import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
 import works.resolve.pathfinder.ai.Context
 import works.resolve.pathfinder.ai.Message
+import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.SystemMessage
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ThinkingContent
-import works.resolve.pathfinder.ai.ThinkingLevel
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.TranscriptContext
@@ -66,16 +66,31 @@ val DEFAULT_AGENT_IDENTITY: ClientIdentity = ClientIdentity(
  * tool declarations ride its system messages, never a separate context
  * field, so executor objects are never exposed to provider serialization.
  *
- * Cancellation propagates only after the terminal state is committed, including
- * a result for every call in a committed tool batch.
+ * Stream and committed tool-batch cancellation finalize inside the loop.
+ * [Agent] settles cancellation that escapes earlier, such as from request
+ * preparation, before rethrowing.
  */
 suspend fun runAgentLoop(
     prompts: List<Message>,
     context: AgentContext,
     config: AgentLoopConfig,
     emit: suspend (AgentEvent) -> Unit
+): List<Message> =
+    runAgentLoopWithInput(declareToolChanges(context, prompts, config.clock), context, config, emit)
+
+/** Continue without new input; declare tool changes together with startup steering. */
+internal suspend fun runAgentLoopContinue(
+    context: AgentContext,
+    config: AgentLoopConfig,
+    emit: suspend (AgentEvent) -> Unit
+): List<Message> = runAgentLoopWithInput(emptyList(), context, config, emit)
+
+private suspend fun runAgentLoopWithInput(
+    initialMessages: List<Message>,
+    context: AgentContext,
+    config: AgentLoopConfig,
+    emit: suspend (AgentEvent) -> Unit
 ): List<Message> {
-    val initialMessages = declareToolChanges(context, prompts, config.clock)
     val newMessages = initialMessages.toMutableList()
     val llmMessages = (context.messages + initialMessages).toMutableList()
 
@@ -117,9 +132,8 @@ private class ExecutedToolCallOutcome(
  * the results, and repeats until the batch ends the run. A `turn_start`
  * precedes every assistant turn exactly once.
  *
- * Divergence: pi pushes streaming partials into its context and replaces
- * them with the final message; this port appends only the final message
- * (nothing observes partials without steering/hooks).
+ * Unlike pi, the working transcript holds only finalized messages; partials
+ * are published through events and `AgentState.streamingMessage`.
  */
 private suspend fun runLoop(
     initialContext: AgentContext,
@@ -151,19 +165,7 @@ private suspend fun runLoop(
                         llmMessages = refreshed.messages.toMutableList()
                     }
                     preparedMessages = update.messages ?: emptyList()
-                    val nextModel = update.model
-                    val nextThinkingLevel = update.thinkingLevel
-                    if (nextModel != null || nextThinkingLevel != null) {
-                        config = config.copy(
-                            model = nextModel ?: config.model,
-                            options = config.options.copy(
-                                reasoning = nextTurnReasoning(
-                                    config.options.reasoning,
-                                    nextThinkingLevel
-                                )
-                            )
-                        )
-                    }
+                    config = config.withRequestSelection(update.model, update.thinkingLevel)
                 }
                 // Preparation can be long-running (for example, compaction).
                 // Pick up steering queued while it ran. Only poll again if the
@@ -175,14 +177,8 @@ private suspend fun runLoop(
                 emit(AgentEvent.TurnStart)
             }
 
-            // pi keeps one live transcript on the context; this port syncs the
-            // snapshot's messages from the working list before each request.
-            context = context.copy(messages = llmMessages.toList())
-
-            // Process prepared and queued messages before the next assistant
-            // response.
             for (message in declareToolChanges(
-                context,
+                context.copy(messages = llmMessages),
                 preparedMessages + pendingMessages,
                 config.clock
             )) {
@@ -192,9 +188,25 @@ private suspend fun runLoop(
                 newMessages.add(message)
             }
             pendingMessages = emptyList()
+            context = context.copy(messages = llmMessages.toList())
+
+            config.prepareRequest?.let { prepareRequest ->
+                currentCoroutineContext().ensureActive()
+                val update = prepareRequest(
+                    PrepareRequestContext(context, config.model, config.requestedThinkingLevel())
+                )
+                currentCoroutineContext().ensureActive()
+                if (update != null) {
+                    update.context?.let { refreshed ->
+                        context = refreshed
+                        llmMessages = refreshed.messages.toMutableList()
+                    }
+                    config = config.withRequestSelection(update.model, update.thinkingLevel)
+                }
+            }
 
             val (message, streamCancellation) = streamAssistantResponse(
-                llmContext = normalizeContext(Context(messages = llmMessages.toList())),
+                llmContext = normalizeContext(Context(messages = context.messages)),
                 config = config,
                 emit = emit
             )
@@ -318,36 +330,24 @@ private suspend fun runLoop(
     currentCoroutineContext().ensureActive()
 }
 
-/**
- * pi's prepareNextTurn reasoning mapping: an absent level keeps the configured
- * one, while "off" clears it.
- */
-private fun nextTurnReasoning(current: ThinkingLevel?, level: ModelThinkingLevel?): ThinkingLevel? =
-    when (level) {
-        null -> current
-        ModelThinkingLevel.OFF -> null
-        else -> level.toThinkingLevelOrNull()
+private fun AgentLoopConfig.withRequestSelection(
+    model: Model?,
+    thinkingLevel: ModelThinkingLevel?
+): AgentLoopConfig {
+    if (model == null && thinkingLevel == null) return this
+    val reasoning = when (thinkingLevel) {
+        null -> options.reasoning
+        else -> thinkingLevel.toThinkingLevelOrNull()
     }
+    return copy(model = model ?: this.model, options = options.copy(reasoning = reasoning))
+}
 
 /**
- * The final turn pi runs after an aborted tool batch: the next iteration's
- * provider request fails immediately on the aborted signal, and its finalized
- * output arrives as a terminal error event — empty content, stopReason
- * ABORTED, errorMessage "Request was aborted" — so the run ends through the
- * loop's normal aborted-message branch and the transcript keeps that message.
- *
- * Preparation still applies before this turn starts, including model changes
- * that the aborted assistant message inherits.
- *
- * Adaptation: pi's loop keeps running synchronously after the abort signal
- * fires, so its hook merely observes the signal; coroutine cancellation
- * cannot be merely observed, so the caller runs this tail under
- * [NonCancellable] — the hook is invoked exactly once more and runs to
- * completion, consulting the owning session's abort state itself the way
- * pi's hooks consult the signal rather than coroutine cancellation. The
- * tail never reaches a provider, so the aborted message is materialized the
- * same way an aborted stream materializes its fold: an empty assistant
- * message copied to stopReason ABORTED with the abort error message.
+ * Settle the selected continuation after a cancelled tool batch. Pi's next
+ * provider request would fail on the aborted signal; here the caller runs
+ * the terminal lifecycle under [NonCancellable] without a provider request.
+ * Keep between-turn preparation (including the independent compaction
+ * checkpoint), but do not start `prepareRequest` in this tail.
  */
 private suspend fun emitAbortedFinalTurn(
     completedTurn: PrepareNextTurnContext,
@@ -367,16 +367,7 @@ private suspend fun emitAbortedFinalTurn(
             llmMessages = refreshed.messages.toMutableList()
         }
         preparedMessages = update.messages ?: emptyList()
-        val nextModel = update.model
-        val nextThinkingLevel = update.thinkingLevel
-        if (nextModel != null || nextThinkingLevel != null) {
-            turnConfig = config.copy(
-                model = nextModel ?: config.model,
-                options = config.options.copy(
-                    reasoning = nextTurnReasoning(config.options.reasoning, nextThinkingLevel)
-                )
-            )
-        }
+        turnConfig = config.withRequestSelection(update.model, update.thinkingLevel)
     }
 
     val steeringOrFollowUp = pendingMessages.ifEmpty {
@@ -410,11 +401,11 @@ private suspend fun emitAbortedFinalTurn(
  * Declare tool loadout changes to the model.
  *
  * [AgentContext.tools] is what the runtime can execute; the transcript's
- * system messages declare what the model may call. Before each request the
- * difference becomes `toolsAdded` and `toolsRemoved` on a system message.
+ * system messages declare what the model may call. Before request preparation,
+ * the difference becomes `toolsAdded` and `toolsRemoved` on a system message.
  * When a pending system message exists, its tool fields are treated as
  * intent and replaced with the delta between the committed transcript and
- * the executable set, so replay always yields exactly the executable tools.
+ * the executable set at this boundary.
  * Otherwise a new system message is inserted before the first non-system
  * pending message.
  */

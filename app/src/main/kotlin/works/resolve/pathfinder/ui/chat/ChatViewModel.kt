@@ -302,10 +302,8 @@ class ChatViewModel(
     }
 
     /**
-     * Switches the live session's model. Not busy-rejected: like pi, a
-     * mid-stream pick is safe — the active run keeps its start-of-run model
-     * and the switch applies to the next prompt. Also persists the
-     * startup default (pi's picker gesture, setModel persist=true);
+     * Switches the live session's model for the next provider request without
+     * interrupting the current response. Also persists the startup default;
      * [saveStartupDefault] persists without switching.
      */
     fun selectModel(providerId: String, modelId: String) {
@@ -334,10 +332,8 @@ class ChatViewModel(
     }
 
     /**
-     * Switches the live session's thinking level. Not busy-rejected: like
-     * pi, a mid-stream pick is safe — the active run keeps its start-of-run
-     * level and the switch applies to the next prompt. Does NOT persist the
-     * default; that lives in [setThinkingLevelDefault].
+     * Switches the live session's thinking level for the next provider request.
+     * To also persist the default, use [setThinkingLevelDefault].
      */
     fun selectThinkingLevel(level: ModelThinkingLevel) {
         modelSettings.selectThinkingLevel(level)

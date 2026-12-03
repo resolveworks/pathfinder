@@ -8,6 +8,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -22,10 +23,12 @@ import works.resolve.pathfinder.agent.AgentEvent
 import works.resolve.pathfinder.agent.StreamFn
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
+import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.Provider
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.TextContent
+import works.resolve.pathfinder.ai.ThinkingLevel
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.auth.ApiKeyCredential
 import works.resolve.pathfinder.ai.auth.AuthResult
@@ -37,6 +40,61 @@ import works.resolve.pathfinder.ai.testing.testProviderAuth
 import works.resolve.pathfinder.ai.utils.contentText
 
 class AgentSessionPromptTest {
+
+    @Test
+    fun `first request uses persisted input and live selection`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val faux = FauxProvider()
+        val liveModel = faux.model.copy(id = "live-selection")
+        var requests = 0
+        val agent = Agent(
+            faux.model,
+            streamFn = StreamFn { model, context, options ->
+                requests++
+                assertEquals(liveModel, model)
+                assertEquals(ThinkingLevel.HIGH, options.reasoning)
+                assertEquals(
+                    listOf("edited history", "new prompt", "steering"),
+                    context.messages.filterIsInstance<UserMessage>()
+                        .map { contentText(it.content) }
+                )
+                flowOf(AssistantMessageEvent.Done(StopReason.STOP, fauxAssistant()))
+            }
+        )
+        var onAppend: (() -> Unit)? = null
+        var nextId = 0
+        val manager = SessionManager.create(
+            createTempDirectory("prompt-test").toFile(),
+            ioDispatcher = dispatcher,
+            entryIdFactory = {
+                onAppend?.invoke()
+                "e${nextId++}"
+            }
+        )
+        val history = manager.appendMessage(UserMessage.ofText("old history"))
+        agent.replaceTranscript(manager.buildSessionProjection().messages)
+        val session = AgentSession(
+            agent = agent,
+            manager = manager,
+            settingsManager = SettingsManager.inMemory(),
+            loopDispatcher = dispatcher
+        )
+        manager.appendContextEdit(
+            history,
+            ContextEditReplacement(ContextEditableContent.Text("edited history"))
+        )
+        session.steer("steering")
+
+        // The first input append runs after the Agent has taken its startup snapshot.
+        onAppend = {
+            onAppend = null
+            agent.setModel(liveModel)
+            agent.setThinkingLevel(ModelThinkingLevel.HIGH)
+        }
+        session.prompt("new prompt")
+
+        assertEquals(1, requests)
+    }
 
     @Test
     fun `throws when prompting without configured auth`() = runTest {

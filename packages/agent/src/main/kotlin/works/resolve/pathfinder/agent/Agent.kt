@@ -168,45 +168,32 @@ class Agent(
     val systemPrompt: String get() = _state.value.systemPrompt
 
     /**
-     * Select the model for subsequent runs. Safe during an in-flight run:
-     * [prompt] snapshots the model at run start, so the change reaches the
-     * next provider request only when a session installs
-     * [prepareNextTurnWithContext] (returning the live state, as pi's
-     * AgentSession does), otherwise the next run. Validation and the
-     * session-tree model-change record are the owning session's job.
+     * Change the selected model without interrupting an active run. The loop
+     * starts with a snapshot; an owning session can refresh the selection
+     * for the next provider request via [prepareRequest].
      */
     fun setModel(model: Model) {
         reduce { it.copy(model = model) }
     }
 
-    /**
-     * Session-installed between-turns hook (pi's same-named Agent callback).
-     * Consulted after `turn_end` when the loop will continue, before the next
-     * provider request; may return refreshed context/model/thinkingLevel, or
-     * messages to append. A session that installs it (returning the live
-     * `state` values, like pi's AgentSession) makes mid-run setter calls take
-     * effect on the next turn.
-     */
+    var prepareRequest: PrepareRequest? = null
+
+    /** Runs after `turn_end` when the loop will continue, before the next turn's input events. */
     var prepareNextTurnWithContext: (suspend (PrepareNextTurnContext) -> AgentLoopTurnUpdate?)? =
         null
 
     /**
-     * Select the thinking level for subsequent runs. Safe during an in-flight
-     * run: like [setModel], the change reaches the next provider request only
-     * through [prepareNextTurnWithContext] when a session installs it.
-     * Clamping and the session-tree thinking_level_change record are
-     * the owning session's job.
+     * Change the selected thinking level without interrupting an active run;
+     * the request boundary works as in [setModel].
      */
     fun setThinkingLevel(level: ModelThinkingLevel) {
         reduce { it.copy(thinkingLevel = level) }
     }
 
     /**
-     * Assign the tools for subsequent runs. Safe during an in-flight run:
-     * like [setModel], the change reaches the next provider request only
-     * through [prepareNextTurnWithContext] when a session installs it.
-     * Differences from the tools declared in the transcript are announced
-     * to the model with a system message before the next request.
+     * Change the executable loadout without interrupting an active run. An
+     * owning session can refresh executors via [prepareRequest], but changes
+     * to model-visible declarations must be prepared before input events.
      */
     fun setTools(tools: List<AgentTool>) {
         reduce { it.copy(tools = tools.toList()) }
@@ -255,7 +242,7 @@ class Agent(
      */
     suspend fun prompt(messages: List<Message>) {
         beginRun(PROMPT_ACTIVE_MESSAGE)
-        runPromptMessages(messages, skipInitialSteeringPoll = false)
+        runWithLifecycle(messages, skipInitialSteeringPoll = false)
     }
 
     /** Claim the single-run slot and reset the run's abort state (pi's fresh AbortController). */
@@ -304,36 +291,35 @@ class Agent(
         synchronized(lock) { followUpQueue.enqueue(message) }
     }
 
-    private suspend fun runPromptMessages(
-        messages: List<Message>,
+    private suspend fun runWithLifecycle(
+        prompts: List<Message>?,
         skipInitialSteeringPoll: Boolean
     ) {
         deliveredAgentEnd = false
 
         try {
-            // Start-of-run snapshot: setter calls during the run affect only
-            // later runs.
-            val runModel = _state.value.model
+            val snapshot = _state.value
             val runOptions = streamOptions.copy(
-                reasoning = _state.value.thinkingLevel.toThinkingLevelOrNull(),
+                reasoning = snapshot.thinkingLevel.toThinkingLevelOrNull(),
                 // Raw Codex requests with no transport do not opt into WebSocket continuation.
                 transport = streamOptions.transport ?: Transport.AUTO
             )
             val contextSnapshot = AgentContext(
-                messages = _state.value.messages.toList(),
-                tools = _state.value.tools.toList()
+                messages = snapshot.messages.toList(),
+                tools = snapshot.tools.toList()
             )
             // pi's createLoopConfig closure: the initial steering poll is
             // skipped exactly once when continueRun() already drained the
             // steering queue to build this run's prompt.
             var skipSteeringPoll = skipInitialSteeringPoll
             val config = AgentLoopConfig(
-                model = runModel,
+                model = snapshot.model,
                 options = runOptions,
                 streamFn = streamFn,
                 toolExecution = toolExecution,
                 clock = clock,
                 identity = identity,
+                prepareRequest = prepareRequest,
                 prepareNextTurn = prepareNextTurnWithContext,
                 getSteeringMessages = {
                     if (skipSteeringPoll) {
@@ -351,7 +337,11 @@ class Agent(
                 // job can run anything: an abort() that fires as soon as the
                 // state reports isStreaming is guaranteed to reach this job.
                 val job = async(start = CoroutineStart.LAZY) {
-                    runAgentLoop(messages, contextSnapshot, config) { event -> processEvent(event) }
+                    if (prompts == null) {
+                        runAgentLoopContinue(contextSnapshot, config, ::processEvent)
+                    } else {
+                        runAgentLoop(prompts, contextSnapshot, config, ::processEvent)
+                    }
                 }
                 activeJob = job
                 reduce { it.copy(isStreaming = true, streamingMessage = null, errorMessage = null) }
@@ -362,7 +352,7 @@ class Agent(
             // lifecycle before an abort becomes visible and `prompt()`
             // resolves; this port rethrows, so the synthesized lifecycle
             // covers only cancellations the loop could not terminate itself
-            // (for example during a run's first emits).
+            // (for example during input delivery or request preparation).
             if (!deliveredAgentEnd) {
                 withContext(NonCancellable) { handleRunFailure(aborted = true) }
             }
@@ -385,18 +375,9 @@ class Agent(
     }
 
     /**
-     * Continue from the committed transcript without new prompts. The last
-     * committed message must be a user or tool-result message.
-     *
-     * Mirrors pi's `continue()` guards, in upstream order: reject an
-     * in-flight run, then an empty or system-only transcript, then an
-     * assistant tail. The assistant-tail branch drains the steering queue
-     * first and runs the drained messages as the continuation prompt with
-     * [skipInitialSteeringPoll] (they were just drained — the loop's initial
-     * poll must not double-drain the queue), then the follow-up queue, and
-     * only throws when both are empty. Upstream repeats the tail guards in
-     * `runAgentLoopContinue`; this port continues via a prompt with no new
-     * messages, so the guards live here only.
+     * Continue from the committed transcript. For an assistant tail, start
+     * with one batch from the steering queue (without polling it twice), or
+     * fall back to one batch of follow-ups.
      *
      * @throws IllegalStateException when a run is already active, the
      *   transcript is empty or system-only, or its last message is an
@@ -419,21 +400,21 @@ class Agent(
             val queuedSteering = synchronized(lock) { steeringQueue.drain() }
             if (queuedSteering.isNotEmpty()) {
                 beginRun(CONTINUE_ACTIVE_MESSAGE)
-                runPromptMessages(queuedSteering, skipInitialSteeringPoll = true)
+                runWithLifecycle(queuedSteering, skipInitialSteeringPoll = true)
                 return
             }
 
             val queuedFollowUps = synchronized(lock) { followUpQueue.drain() }
             if (queuedFollowUps.isNotEmpty()) {
                 beginRun(CONTINUE_ACTIVE_MESSAGE)
-                runPromptMessages(queuedFollowUps, skipInitialSteeringPoll = false)
+                runWithLifecycle(queuedFollowUps, skipInitialSteeringPoll = false)
                 return
             }
 
             throw IllegalStateException("Cannot continue from message role: assistant")
         }
         beginRun(CONTINUE_ACTIVE_MESSAGE)
-        runPromptMessages(emptyList(), skipInitialSteeringPoll = false)
+        runWithLifecycle(prompts = null, skipInitialSteeringPoll = false)
     }
 
     /**
@@ -509,8 +490,7 @@ class Agent(
      * no-cause abort keeps a fixed string instead.
      *
      * The synthesized message carries the live selected model — a mid-run
-     * switch relabels the failure even though the failed run itself used its
-     * start-of-run snapshot.
+     * switch can relabel a failure even if the request used another model.
      */
     private suspend fun handleRunFailure(aborted: Boolean, cause: Throwable? = null) {
         val failure = AssistantMessage(

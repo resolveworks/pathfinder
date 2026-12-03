@@ -28,6 +28,7 @@ import works.resolve.pathfinder.agent.Agent
 import works.resolve.pathfinder.agent.AgentContext
 import works.resolve.pathfinder.agent.AgentEvent
 import works.resolve.pathfinder.agent.AgentLoopTurnUpdate
+import works.resolve.pathfinder.agent.AgentRequestUpdate
 import works.resolve.pathfinder.agent.AgentState
 import works.resolve.pathfinder.agent.AgentTool
 import works.resolve.pathfinder.agent.PrepareNextTurnContext
@@ -294,26 +295,41 @@ class AgentSession(
         }
         restoreToolsFromTranscript()
         syncQueueModesFromSettings()
+        installAgentRequestProjection()
         installAgentNextTurnRefresh()
     }
 
+    private fun installAgentRequestProjection() {
+        val previousPrepareRequest = agent.prepareRequest
+        agent.prepareRequest = { request ->
+            // The input events have finished persisting. The projected transcript
+            // declares the tools for the model; the live loadout supplies executors.
+            val projection = manager.buildSessionProjection()
+            val state = agent.state.value
+            val canonicalContext = request.context.copy(
+                messages = projection.messages,
+                tools = state.tools
+            )
+            val previous = previousPrepareRequest?.invoke(
+                request.copy(
+                    context = canonicalContext,
+                    model = state.model,
+                    thinkingLevel = state.thinkingLevel
+                )
+            )
+            val live = agent.state.value
+            AgentRequestUpdate(
+                context = previous?.context ?: canonicalContext,
+                model = previous?.model ?: live.model,
+                thinkingLevel = previous?.thinkingLevel ?: live.thinkingLevel
+            )
+        }
+    }
+
     /**
-     * pi's _installAgentNextTurnRefresh: before every assistant response
-     * after the first, run the mid-run compaction checkpoint, then refresh
-     * context (tools, prompt sections, messages) and model/thinkingLevel
-     * from the live agent state — this is what makes mid-run setter calls
-     * take effect on the next turn. The desired prompt is applied as a
-     * section-patch system message carried by [AgentLoopTurnUpdate.messages]
-     * (pi's run-options refresh), so mid-run loadout changes reach the
-     * model — and the transcript — like any other prompt update.
-     *
-     * The hook is also invoked once more inside the loop's post-abort
-     * [NonCancellable] tail. pi's hook does not consult the run's abort
-     * signal and its _runAutoCompaction registers a fresh, un-aborted
-     * controller — so the tail's threshold checkpoint really compacts: an
-     * aborted run may run one summarization request before its final
-     * aborted turn. The tail's [NonCancellable] context is the port's
-     * equivalent of that fresh controller.
+     * Compact and prepare any prompt/loadout patch before the next turn emits
+     * its inputs. This checkpoint also runs in the post-abort tail: pi's
+     * compaction has its own abort controller, independent of the run's.
      */
     private fun installAgentNextTurnRefresh() {
         agent.prepareNextTurnWithContext = { turn ->
@@ -399,11 +415,9 @@ class AgentSession(
      * and unknown names are ignored. The active tools are a set — tools that
      * stay active keep their current order and newly active ones are
      * appended ([applyToolLoadout]) — so reordering the same names does not
-     * change the prompt. Takes effect on the next request, where the desired
-     * prompt is re-derived and recorded as a section patch; the loadout
-     * itself is durable through the transcript's system-message tool
-     * declarations, restored by [restoreToolsFromTranscript] on reload and
-     * navigation.
+     * change the prompt. Input preparation records the desired prompt and
+     * tool declaration changes as system patches. The declarations restore
+     * the loadout on reload and navigation.
      */
     fun setActiveToolsByName(toolNames: List<String>) {
         agent.setTools(applyToolLoadout(toolNames))
@@ -890,6 +904,7 @@ class AgentSession(
         try {
             abort()
             agent.attachEventSink {}
+            agent.prepareRequest = null
             agent.prepareNextTurnWithContext = null
             cleanupSessionResources(manager.getSessionId())
         } finally {
@@ -904,11 +919,9 @@ class AgentSession(
      * switch between prompts splits the tree like any other entry, and the
      * active-path projection restores the model on reload.
      *
-     * There is no idle guard: the active run picks up the switch on its
-     * next turn via the installed [Agent.prepareNextTurnWithContext] refresh
-     * (pi's mechanism), and the model_change lands wherever the leaf is when
-     * the switch happens. A session without a [models] stack (previews)
-     * cannot switch.
+     * There is no idle guard: [Agent.prepareRequest] reads the live selection
+     * for the next provider request. A session without a [models] stack
+     * (previews) cannot switch.
      *
      * Like pi's setModel, a thinking level is re-applied for the new model:
      * a per-model override, else the global default, else the session's
@@ -960,8 +973,7 @@ class AgentSession(
      * Persists the requested (unclamped) level to global defaults only when
      * [persist] is true.
      *
-     * There is no idle guard: the active run keeps its start-of-run level
-     * (the agent snapshots it per prompt, see [Agent.setThinkingLevel]).
+     * Like [setModel], this takes effect at the next request boundary.
      */
     suspend fun setThinkingLevel(level: ModelThinkingLevel, persist: Boolean = false) {
         val available = getSupportedThinkingLevels(agent.model)

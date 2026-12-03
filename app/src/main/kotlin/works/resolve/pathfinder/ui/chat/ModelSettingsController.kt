@@ -64,10 +64,8 @@ internal class ModelSettingsController(
     }
 
     /**
-     * Switches the live session's thinking level. Not busy-rejected: like
-     * pi, a mid-stream pick is safe — the active run keeps its start-of-run
-     * level and the switch applies to the next prompt. Does NOT persist the
-     * default; that lives in [setThinkingLevelDefault].
+     * Switches the live session's thinking level for the next provider request.
+     * To also persist the default, use [setThinkingLevelDefault].
      */
     fun selectThinkingLevel(level: ModelThinkingLevel) {
         scope.launch {

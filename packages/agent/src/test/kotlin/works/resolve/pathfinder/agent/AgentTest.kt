@@ -349,6 +349,40 @@ class AgentTest {
     }
 
     @Test
+    fun `continueRun merges startup tool changes into a queued system patch`() = runTest {
+        val tool = fakeTool("echo")
+        val existing = UserMessage.ofText("retry me")
+        val patch = SystemMessage(content = listOf(TextContent("queued patch")))
+        val persisted = mutableListOf<Message>()
+        val expectedPatch = patch.copy(toolsAdded = listOf(tool.definition))
+        val agent = Agent(
+            model,
+            tools = listOf(tool),
+            streamFn = StreamFn { _, context, _ ->
+                assertEquals(listOf(existing, expectedPatch), context.messages)
+                okStream()
+            }
+        )
+        agent.replaceTranscript(listOf(existing))
+        agent.steer(patch)
+        agent.attachEventSink { event ->
+            if (event is AgentEvent.MessageEnd) persisted.add(event.message)
+        }
+        var preparations = 0
+        agent.prepareRequest = { request ->
+            preparations++
+            assertEquals(listOf(expectedPatch), persisted)
+            assertEquals(listOf(existing, expectedPatch), request.context.messages)
+            null
+        }
+
+        agent.continueRun()
+
+        assertEquals(1, preparations)
+        assertEquals(listOf(expectedPatch, assistant()), persisted)
+    }
+
+    @Test
     fun `continueRun on an empty transcript is rejected`() = runTest {
         var streams = 0
         val agent = agent(
@@ -822,6 +856,37 @@ class AgentTest {
             agent.state.value.messages.filterIsInstance<AssistantMessage>()
         )
         assertEquals(AgentEvent.AgentEnd(agent.state.value.messages), events.last())
+    }
+
+    @Test
+    fun `abort during request preparation settles without calling the provider`() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val prompt = UserMessage.ofText("hi")
+        val agent = Agent(model, streamFn = StreamFn { _, _, _ -> error("unexpected request") })
+        agent.prepareRequest = {
+            entered.complete(Unit)
+            awaitCancellation()
+        }
+        val events = mutableListOf<AgentEvent>()
+        agent.attachEventSink { events.add(it) }
+        val run = launch {
+            val failure = assertFailsWith<CancellationException> { agent.prompt(listOf(prompt)) }
+            assertEquals("Prompt aborted", failure.message)
+            val aborted = agent.state.value.messages.filterIsInstance<AssistantMessage>().single()
+            assertEquals(StopReason.ABORTED, aborted.stopReason)
+            assertEquals(listOf(prompt, aborted), agent.state.value.messages)
+            assertEquals(
+                listOf(AgentEvent.TurnEnd(aborted)),
+                events.filterIsInstance<AgentEvent.TurnEnd>()
+            )
+            assertEquals(1, events.count { it is AgentEvent.AgentEnd })
+            assertTrue(events.last() is AgentEvent.AgentEnd)
+            assertFalse(agent.state.value.isStreaming)
+        }
+
+        entered.await()
+        agent.abort()
+        run.join()
     }
 
     @Test

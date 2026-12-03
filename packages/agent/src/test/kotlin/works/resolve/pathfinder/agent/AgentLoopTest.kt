@@ -1158,6 +1158,96 @@ class AgentLoopTest {
     }
 
     @Test
+    fun `prepares the initial request after pending messages and can replace request state`() =
+        runTest {
+            val replacementModel = model.copy(id = "replacement")
+            val canonical = UserMessage.ofText("canonical projection")
+            val prompt = UserMessage.ofText("prompt")
+            val steering = UserMessage.ofText("steering")
+            val queued = ArrayDeque(listOf(steering))
+            val completed = mutableListOf<Message>()
+            var preparations = 0
+            val result = runAgentLoop(
+                listOf(prompt),
+                AgentContext(),
+                AgentLoopConfig(
+                    model,
+                    streamFn = StreamFn { requestedModel, context, options ->
+                        assertSame(replacementModel, requestedModel)
+                        assertEquals(listOf(canonical), context.messages)
+                        assertEquals(ThinkingLevel.HIGH, options.reasoning)
+                        flowOf(AssistantMessageEvent.Done(StopReason.STOP, assistant()))
+                    },
+                    getSteeringMessages = { listOfNotNull(queued.removeFirstOrNull()) },
+                    prepareRequest = { request ->
+                        preparations++
+                        assertEquals(listOf(prompt, steering), completed)
+                        assertEquals(completed, request.context.messages)
+                        assertEquals(model, request.model)
+                        assertEquals(ModelThinkingLevel.OFF, request.thinkingLevel)
+                        AgentRequestUpdate(
+                            context = request.context.copy(messages = listOf(canonical)),
+                            model = replacementModel,
+                            thinkingLevel = ModelThinkingLevel.HIGH
+                        )
+                    }
+                )
+            ) { event ->
+                if (event is AgentEvent.MessageEnd) completed.add(event.message)
+            }
+
+            assertEquals(1, preparations)
+            assertEquals(completed, result)
+            assertEquals(listOf(prompt, steering), result.dropLast(1))
+            assertEquals(ModelThinkingLevel.HIGH, (result.last() as AssistantMessage).thinkingLevel)
+        }
+
+    @Test
+    fun `does not poll steering after prepareRequest`() = runTest {
+        val queued = ArrayDeque<Message>()
+        val lateSteering = UserMessage.ofText("late steering")
+        val canonical = UserMessage.ofText("canonical projection")
+        val contexts = mutableListOf<TranscriptContext>()
+        var preparations = 0
+        var steeringPolls = 0
+        runAgentLoop(
+            listOf(UserMessage.ofText("run")),
+            AgentContext(),
+            AgentLoopConfig(
+                model,
+                options = SimpleStreamOptions(reasoning = ThinkingLevel.HIGH),
+                streamFn = StreamFn { _, context, options ->
+                    contexts.add(context)
+                    assertNull(options.reasoning)
+                    flowOf(AssistantMessageEvent.Done(StopReason.STOP, assistant()))
+                },
+                getSteeringMessages = {
+                    steeringPolls++
+                    listOfNotNull(queued.removeFirstOrNull())
+                },
+                prepareRequest = { request ->
+                    if (++preparations == 1) {
+                        queued.add(lateSteering)
+                        AgentRequestUpdate(
+                            context = request.context.copy(messages = listOf(canonical)),
+                            thinkingLevel = ModelThinkingLevel.OFF
+                        )
+                    } else {
+                        assertEquals(lateSteering, request.context.messages.last())
+                        assertEquals(ModelThinkingLevel.OFF, request.thinkingLevel)
+                        null
+                    }
+                }
+            )
+        ) { }
+
+        assertEquals(listOf(false, true), contexts.map { lateSteering in it.messages })
+        assertTrue(contexts.all { it.messages.first() == canonical })
+        assertEquals(2, preparations)
+        assertEquals(3, steeringPolls) // Startup and the two post-turn checks.
+    }
+
+    @Test
     fun `should use prepareNextTurn snapshot before continuing`() = runTest {
         val tool = FakeTool(
             executeImpl = { _, arguments, _ ->
@@ -1269,10 +1359,15 @@ class AgentLoopTest {
             val contexts = mutableListOf<TranscriptContext>()
             val events = mutableListOf<AgentEvent>()
             val polls = mutableListOf<AgentEvent>()
+            var requestPreparations = 0
             var prepareCalls = 0
             val config = AgentLoopConfig(
                 model,
                 streamFn = scriptedStream(response, contexts = contexts),
+                prepareRequest = {
+                    requestPreparations++
+                    null
+                },
                 prepareNextTurn = { turn ->
                     prepareCalls++
                     assertEquals(2, polls.size)
@@ -1314,6 +1409,7 @@ class AgentLoopTest {
             assertTrue(queued.isEmpty())
             assertEquals(1, contexts.size)
             assertEquals(1, prepareCalls)
+            assertEquals(1, requestPreparations) // No provider request in the synthetic abort turn.
             assertEquals(
                 listOf(
                     "AgentStart", "TurnStart",
