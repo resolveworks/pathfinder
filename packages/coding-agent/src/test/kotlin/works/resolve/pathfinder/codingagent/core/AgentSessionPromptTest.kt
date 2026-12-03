@@ -219,6 +219,11 @@ class AgentSessionPromptTest {
                 // Catch inside this coroutine so rejection cannot cancel the winning run.
                 val second = async { runCatching { session.prompt("second", streamingBehavior) } }
                 bothCheckingAuth.await()
+                // Auth reserves the tree against navigation, but pi has no active run to abort yet.
+                assertTrue(session.isIdle)
+                session.abort()
+                assertFalse(first.isCompleted)
+                assertFalse(second.isCompleted)
                 releaseAuth.complete(Unit)
                 val submitted = second.await()
                 if (streamingBehavior == null) {

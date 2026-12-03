@@ -197,11 +197,7 @@ class AgentSession(
     @Volatile
     private var agentRunAbortRequested = false
 
-    /**
-     * Job of the current prompt cycle (agent runs plus backoff sleeps),
-     * cancelled by [abort]; volatile: abort may come from any coroutine.
-     */
-    @Volatile
+    /** Job for the active cycle's agent runs and backoff sleeps. Guarded by [lock]. */
     private var promptJob: Job? = null
 
     /**
@@ -602,7 +598,7 @@ class AgentSession(
                         runStarted.set(true)
                         runAgentPrompt(promptMessages)
                     }
-                    promptJob = job
+                    synchronized(lock) { promptJob = job }
                     job.start()
 
                     job.join()
@@ -610,11 +606,8 @@ class AgentSession(
                 }
             }
         } finally {
-            promptJob = null
-            // A caller cancelled before the launched block runs (withContext
-            // observes the cancellation at entry) would otherwise leave the
-            // slot claimed, since runAgentPrompt's finally is what releases it.
-            // pi's _startRun catch frees the slot on the same failed start.
+            // Once launched, runAgentPrompt owns release. A new run may already be
+            // active by the time this caller resumes from the loop dispatcher.
             if (!runStarted.get()) {
                 releaseRunSlot()
                 resolveIdleWaitIfIdle()
@@ -638,6 +631,7 @@ class AgentSession(
 
     private fun releaseRunSlot() {
         synchronized(lock) {
+            promptJob = null
             agentRunActive = false
             _isStreaming.value = false
         }
@@ -812,10 +806,14 @@ class AgentSession(
             throw e
         } finally {
             withContext(NonCancellable) {
-                releaseRunSlot()
-                isEmittingAgentSettled = true
+                val settled = synchronized(lock) {
+                    isEmittingAgentSettled = true
+                    AgentEvent.AgentSettled(aborted = agentRunAbortRequested).also {
+                        releaseRunSlot()
+                    }
+                }
                 try {
-                    _events.emit(AgentEvent.AgentSettled(aborted = agentRunAbortRequested))
+                    _events.emit(settled)
                 } finally {
                     isEmittingAgentSettled = false
                 }
@@ -837,30 +835,26 @@ class AgentSession(
      * In-cycle automatic compaction is cancelled through the prompt job it
      * lives in. May be called from any coroutine outside the cycle it aborts.
      *
-     * pi's `await this.waitForIdle()` covers the preflight window too: with
-     * no prompt job yet (before the run is launched) abort waits for the
-     * settlement instead of returning early.
+     * During run preparation after auth, the loop job may not be published yet.
+     * In that case the abort flag stops the loop at agent_start, and waitForIdle
+     * still waits for settlement.
      */
     suspend fun abort() {
-        if (agentRunActive) {
-            agentRunAbortRequested = true
+        val jobs = synchronized(lock) {
+            val jobs = listOfNotNull(
+                promptJob,
+                manualCompactionJob,
+                prePromptCompactionJob,
+                branchSummaryJob
+            )
+            if (agentRunActive) agentRunAbortRequested = true
+            // Mark the current Agent run aborted before it can settle and hand off its slot.
+            agent.abort()
+            jobs
         }
-        // pi's abortRetry: the backoff sleep lives inside the prompt job.
-        val prompt = promptJob
-        val manualCompaction = manualCompactionJob
-        val prePromptCompaction = prePromptCompactionJob
-        val branchSummary = branchSummaryJob
-        prompt?.cancel()
-        manualCompaction?.cancel()
-        prePromptCompaction?.cancel()
-        branchSummary?.cancel()
-        // pi's agent.abort(): marks the run's abort state so an ordinary
-        // exception escaping afterwards classifies ABORTED.
-        agent.abort()
-        prompt?.join()
-        manualCompaction?.join()
-        prePromptCompaction?.join()
-        branchSummary?.join()
+        // The retry sleep is part of the prompt job, outside the Agent's own job.
+        jobs.forEach { it.cancel() }
+        jobs.forEach { it.join() }
         waitForIdle()
     }
 
@@ -1387,7 +1381,7 @@ class AgentSession(
     }
 
     /** Rebuild agent state from the canonical session projection. */
-    private fun refreshFinalizedContext() {
+    private fun refreshFinalizedContext(): SessionProjection {
         val projection = manager.buildSessionProjection()
         synchronized(lock) {
             for (entry in projection.entries) {
@@ -1397,6 +1391,7 @@ class AgentSession(
             }
         }
         agent.setMessages(projection.messages)
+        return projection
     }
 
     /**
@@ -1638,9 +1633,9 @@ class AgentSession(
      * emitted `compaction_end` — pi's manual path exposes idle state before
      * notifying `compaction_end` listeners, while the automatic path clears
      * only afterwards; the no-op/auto split lives with the callers.
-     * Synchronous failures are returned unemitted so each caller formats its
-     * own failure event; cancellation emits the aborted `compaction_end`
-     * under [NonCancellable] and rethrows.
+     * Failures are returned unemitted so each caller formats its own failure
+     * event. Cancellation emits the terminal event for the actual commit
+     * outcome under [NonCancellable], then rethrows.
      */
     private suspend fun runCompactionCore(
         reason: AgentEvent.CompactionReason,
@@ -1650,6 +1645,7 @@ class AgentSession(
         clearInProgress: () -> Unit
     ): CompactionRunResult {
         val summarizationModels = models!!
+        var committed: AgentEvent.CompactionResult? = null
         try {
             val compactResult = when (
                 val outcome = compact(
@@ -1686,43 +1682,24 @@ class AgentSession(
                 is CompactionOutcome.Ok -> outcome.value
             }
 
-            // Single append point: the tree either gains the compaction entry
-            // or does not — pi's throwIfAborted before the append: an abort
-            // signaled during summarization must not append. An abort mid-append
-            // still lands the entry atomically under the manager's mutex.
-            currentCoroutineContext().ensureActive()
             manager.appendCompaction(
                 summary = compactResult.summary,
                 firstKeptEntryId = compactResult.firstKeptEntryId,
                 tokensBefore = compactResult.tokensBefore,
                 usage = compactResult.usage
-            )
-            refreshFinalizedContext()
-            val estimatedTokensAfter = agent.state.value.messages.sumOf { estimateTokens(it) }
-
-            val result = AgentEvent.CompactionResult(
-                summary = compactResult.summary,
-                tokensBefore = compactResult.tokensBefore,
-                estimatedTokensAfter = estimatedTokensAfter,
-                usage = compactResult.usage
-            )
-            clearInProgress()
-            _events.emit(
-                AgentEvent.CompactionEnd(
-                    reason = reason,
-                    result = result,
-                    aborted = false,
-                    willRetry = willRetry
-                )
-            )
-            return CompactionRunResult.Success(result)
-        } catch (e: CancellationException) {
-            withContext(NonCancellable) {
-                clearInProgress()
-                _events.emit(
-                    AgentEvent.CompactionEnd(reason = reason, aborted = true, willRetry = false)
+            ) {
+                // A cancelled dispatcher return can hide the successful append, so
+                // install the projection in the commit section, not after the return.
+                val projection = refreshFinalizedContext()
+                committed = AgentEvent.CompactionResult(
+                    summary = compactResult.summary,
+                    tokensBefore = compactResult.tokensBefore,
+                    estimatedTokensAfter = projection.messages.sumOf { estimateTokens(it) },
+                    usage = compactResult.usage
                 )
             }
+        } catch (e: CancellationException) {
+            emitCompactionCompletion(reason, committed, willRetry = false, clearInProgress)
             throw e
         } catch (e: Exception) {
             return CompactionRunResult.Failure(
@@ -1731,12 +1708,28 @@ class AgentSession(
                     e.message ?: "compaction failed"
             )
         }
+
+        val result = checkNotNull(committed)
+        emitCompactionCompletion(reason, result, willRetry, clearInProgress)
+        currentCoroutineContext().ensureActive()
+        return CompactionRunResult.Success(result)
     }
 
-    /** pi's _clearManualCompactionState. */
-    private fun clearManualCompactionState() {
-        manualCompactionJob = null
-        resolveIdleWaitIfIdle()
+    private suspend fun emitCompactionCompletion(
+        reason: AgentEvent.CompactionReason,
+        result: AgentEvent.CompactionResult?,
+        willRetry: Boolean,
+        clearInProgress: () -> Unit
+    ) = withContext(NonCancellable) {
+        clearInProgress()
+        _events.emit(
+            AgentEvent.CompactionEnd(
+                reason = reason,
+                result = result,
+                aborted = result == null,
+                willRetry = willRetry
+            )
+        )
     }
 
     /**
@@ -1757,23 +1750,28 @@ class AgentSession(
      */
     suspend fun compact(customInstructions: String? = null): AgentEvent.CompactionResult {
         abort()
-        val controller = Job(currentCoroutineContext()[Job]).also { job ->
-            manualCompactionJob = job
+        val controller = Job(currentCoroutineContext()[Job])
+        synchronized(lock) { manualCompactionJob = controller }
+        val clearInProgress = {
+            synchronized(lock) {
+                if (manualCompactionJob === controller) manualCompactionJob = null
+            }
+            resolveIdleWaitIfIdle()
         }
         try {
-            return withContext(controller) { compactBody(customInstructions) }
+            return withContext(controller) { compactBody(customInstructions, clearInProgress) }
         } finally {
-            clearManualCompactionState()
+            clearInProgress()
             // withContext treats the controller as the block's parent job;
             // complete it so it does not outlive the caller.
             controller.complete()
         }
     }
 
-    private suspend fun compactBody(customInstructions: String?): AgentEvent.CompactionResult {
-        // pi's _clearManualCompactionState: compaction_end listeners may
-        // submit prompts, so expose idle state before notifying them.
-        val clearInProgress = { clearManualCompactionState() }
+    private suspend fun compactBody(
+        customInstructions: String?,
+        clearInProgress: () -> Unit
+    ): AgentEvent.CompactionResult {
         try {
             _events.emit(AgentEvent.CompactionStart(AgentEvent.CompactionReason.MANUAL))
 

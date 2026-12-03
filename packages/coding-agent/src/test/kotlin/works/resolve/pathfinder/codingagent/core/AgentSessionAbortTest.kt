@@ -1,10 +1,15 @@
 package works.resolve.pathfinder.codingagent.core
 
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.coroutines.CoroutineContext
 import kotlin.io.path.createTempDirectory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
@@ -12,6 +17,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonObject
@@ -271,6 +278,102 @@ class AgentSessionAbortTest {
         )
     }
 
+    private enum class CompactionPath { MANUAL, PRE_PROMPT, POST_RUN }
+
+    @Test
+    fun `cancelling the IO return still publishes committed compaction`() = runTest {
+        for (path in CompactionPath.entries) {
+            val io = StandardTestDispatcher(testScheduler, "session IO")
+            var afterIo: (() -> Unit)? = null
+            val manager = SessionManager.create(
+                dir = createTempDirectory("compaction-abort-test").toFile(),
+                clock = clock,
+                ioDispatcher = object : CoroutineDispatcher() {
+                    override fun dispatch(context: CoroutineContext, block: Runnable) {
+                        io.dispatch(context) {
+                            block.run()
+                            afterIo?.invoke()
+                        }
+                    }
+                }
+            )
+            val thresholdUsage = Usage(input = 2_500, totalTokens = 2_500)
+            val oldText = "old history: " + "a".repeat(800)
+            manager.appendMessage(UserMessage.ofText("old question"))
+            manager.appendMessage(assistant(oldText))
+            manager.appendMessage(UserMessage.ofText("recent question"))
+            val recentUsage = if (path == CompactionPath.PRE_PROMPT) thresholdUsage else Usage()
+            manager.appendMessage(assistant("recent answer", usage = recentUsage))
+            clock.advanceMillis(1)
+
+            val faux = GatedSummaryApi().apply {
+                repeat(2) { responses.add(assistant("COMMITTED SUMMARY")) }
+                gate.complete(Unit)
+            }
+            val requests = mutableListOf<List<Message>>()
+            val agent = Agent(
+                model = model,
+                streamFn = StreamFn { _, context, _ ->
+                    requests.add(context.messages)
+                    val response = if (path == CompactionPath.POST_RUN && requests.size == 1) {
+                        assistant("trigger compaction", usage = thresholdUsage)
+                    } else {
+                        assistant("continued cleanly")
+                    }
+                    flowOf(AssistantMessageEvent.Done(StopReason.STOP, response))
+                }
+            ).also { it.replaceTranscript(manager.buildSessionContext().messages) }
+            val session = AgentSession(
+                agent = agent,
+                manager = manager,
+                models = summaryModels(faux.api),
+                clock = clock,
+                settingsManager = SettingsManager.inMemory(smallHistoryCompaction()),
+                loopDispatcher = StandardTestDispatcher(testScheduler, "loop")
+            )
+            val events = mutableListOf<AgentEvent>()
+            val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+                session.events.collect { events.add(it) }
+            }
+            val run = launch {
+                when (path) {
+                    CompactionPath.MANUAL -> session.compact()
+                    else -> session.prompt("interrupted prompt")
+                }
+            }
+            var aborter: Job? = null
+            var projectionPublished = false
+            afterIo = {
+                if (manager.getLeafEntry() is CompactionEntry) {
+                    afterIo = null
+                    // The file write has finished, but the operation's caller has not resumed.
+                    projectionPublished =
+                        manager.buildSessionProjection().messages == session.state.value.messages
+                    aborter = launch(start = CoroutineStart.UNDISPATCHED) { session.abort() }
+                }
+            }
+            run.join()
+            checkNotNull(aborter).join()
+
+            assertTrue("$path propagates cancellation", run.isCancelled)
+            assertTrue(session.isIdle)
+            val end = events.filterIsInstance<AgentEvent.CompactionEnd>().single()
+            assertFalse("$path committed before cancellation", end.aborted)
+            assertTrue(end.result!!.summary.contains("COMMITTED SUMMARY"))
+            assertTrue("$path publishes the projection in the commit", projectionPublished)
+            val committed = manager.getBranch().filterIsInstance<CompactionEntry>().single()
+            val reopened = SessionManager.open(manager.getSessionFile()!!, clock = clock)
+            assertEquals(committed, reopened.getEntry(committed.id))
+            assertEquals(if (path == CompactionPath.POST_RUN) 1 else 0, requests.size)
+
+            session.prompt("next request")
+            val requestTexts = requests.last().mapNotNull(::messageText)
+            assertTrue(requestTexts.any { it.contains("COMMITTED SUMMARY") })
+            assertFalse(oldText in requestTexts)
+            collector.cancelAndJoin()
+        }
+    }
+
     /**
      * pi's post-abort turn: the loop's extra iteration invokes the
      * prepareNextTurn hook, whose threshold checkpoint does not consult the
@@ -432,14 +535,59 @@ class AgentSessionAbortTest {
         assertEquals(StopReason.ABORTED, (transcript.last() as AssistantMessage).stopReason)
     }
 
-    /**
-     * The prompt job is published before anything in the cycle can run, and
-     * isStreaming only turns true inside it — so an abort fired at the first
-     * observable isStreaming reaches the published job and the cycle dies
-     * with the port's "Prompt aborted" cancellation.
-     */
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `abort at the first observable isStreaming reaches the published prompt job`() = runTest {
+    fun `a settled prompt cannot clear the next run's retry job`() = runTest {
+        val streams = ScriptedStreams().apply {
+            streams.add(okStream("first answer"))
+            streams.add(
+                flowOf(
+                    AssistantMessageEvent.Error(
+                        StopReason.ERROR,
+                        assistant("", stopReason = StopReason.ERROR, errorMessage = "terminated")
+                    )
+                )
+            )
+        }
+        val callerTasks = ArrayDeque<Runnable>()
+        val firstCaller = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                callerTasks.addLast(block)
+            }
+        }
+        val backoffStarted = CompletableDeferred<Unit>()
+        val session = AgentSession(
+            agent = Agent(model = model, streamFn = streams.streamFn),
+            manager = newManager(),
+            settingsManager = SettingsManager.inMemory(Settings(retry = RetrySettings())),
+            loopDispatcher = StandardTestDispatcher(testScheduler, "loop"),
+            sleep = {
+                backoffStarted.complete(Unit)
+                awaitCancellation()
+            }
+        )
+        val first = launch(firstCaller, start = CoroutineStart.UNDISPATCHED) {
+            session.prompt("first")
+        }
+        runCurrent()
+        assertFalse(first.isCompleted)
+        assertTrue(session.isIdle)
+
+        val second = launch { session.prompt("second") }
+        backoffStarted.await()
+        // Finish the first caller's outer finally after the second run owns the slot.
+        callerTasks.removeFirst().run()
+        assertTrue(first.isCompleted)
+
+        val abort = launch { session.abort() }
+        runCurrent()
+        assertTrue(second.isCancelled)
+        assertTrue(abort.isCompleted)
+        assertTrue(session.isIdle)
+    }
+
+    @Test
+    fun `abort at the first observable isStreaming stops the cycle`() = runTest {
         val streams = ScriptedStreams()
         val session = AgentSession(
             agent = Agent(model = model, streamFn = streams.streamFn),

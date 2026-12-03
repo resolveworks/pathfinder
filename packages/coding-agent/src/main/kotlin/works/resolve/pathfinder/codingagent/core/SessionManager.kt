@@ -1342,12 +1342,15 @@ class SessionManager private constructor(
     }
 
     private suspend fun appendEntry(
+        onCommitted: (() -> Unit)? = null,
         build: (id: String, parentId: String?, timestamp: Long) -> SessionEntry
     ): SessionEntry = withContext(ioDispatcher) {
         mutex.withLock {
+            ensureActive()
             val previousLeafId = leafIdLocked
             val entry = build(generateId(), leafIdLocked, now())
             commitEntryLocked(entry, previousLeafId)
+            onCommitted?.invoke()
             entry
         }
     }
@@ -1433,8 +1436,17 @@ class SessionManager private constructor(
         firstKeptEntryId: String,
         tokensBefore: Int,
         usage: Usage?
+    ) = appendCompaction(summary, firstKeptEntryId, tokensBefore, usage, onCommitted = null)
+
+    /** Refresh the session's projection after persistence, before leaving the commit section. */
+    internal suspend fun appendCompaction(
+        summary: String,
+        firstKeptEntryId: String,
+        tokensBefore: Int,
+        usage: Usage?,
+        onCommitted: (() -> Unit)?
     ) {
-        appendEntry { id, parentId, timestamp ->
+        appendEntry(onCommitted) { id, parentId, timestamp ->
             CompactionEntry(
                 id,
                 parentId,
