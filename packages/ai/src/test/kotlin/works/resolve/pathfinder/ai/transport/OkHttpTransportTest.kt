@@ -1,16 +1,21 @@
 package works.resolve.pathfinder.ai.transport
 
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
@@ -112,6 +117,52 @@ class OkHttpTransportTest {
     }
 
     @Test
+    fun `truncated HTTP error retains status and body read failure separately`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(429).setHeader("Retry-After-Ms", "1200")
+                    .setBody("too many requests")
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+            )
+            val observed = CallEvents()
+            val client = OkHttpClient.Builder().eventListener(observed).build()
+            val error = assertFailsWith<ProviderHttpException> {
+                withTimeout(3_000) { OkHttpTransport(client).post(request(server)) }
+            }
+            assertEquals(429, error.status)
+            assertEquals("1200", error.header("retry-after-ms"))
+            assertNull(error.body)
+            assertEquals("429 terminated", error.message)
+            val failure = assertIs<NetworkException>(error.cause)
+            assertEquals("terminated", failure.message)
+            assertIs<IOException>(failure.cause)
+            assertTrue(observed.released.get())
+        }
+    }
+
+    @Test
+    fun `cancelling while reading an HTTP error cancels the call and propagates cancellation`() =
+        runBlocking {
+            MockWebServer().use { server ->
+                server.enqueue(
+                    MockResponse().setResponseCode(503).setBody("x".repeat(16_384))
+                        .throttleBody(1024, 500, TimeUnit.MILLISECONDS)
+                )
+                val observed = CallEvents()
+                val client = OkHttpClient.Builder().eventListener(observed).build()
+                val reader = async { OkHttpTransport(client).post(request(server)) }
+                withTimeout(3_000) { observed.firstBodyRead.await() }
+                reader.cancel(CancellationException("caller cancelled"))
+                val failure = assertFailsWith<CancellationException> {
+                    withTimeout(3_000) { reader.await() }
+                }
+                assertEquals("caller cancelled", failure.message)
+                assertTrue(observed.canceled.get())
+                assertTrue(observed.released.get())
+            }
+        }
+
+    @Test
     fun `connection failure surfaces as retryable NetworkException`() {
         val server = MockWebServer()
         server.start()
@@ -148,15 +199,15 @@ class OkHttpTransportTest {
                     transport.post(request(server).copy(timeoutMs = 500)) {
                         hooks++
                         assertEquals(401, it.status)
-                        assertFalse(observed.bodyStarted.get())
+                        assertFalse(observed.firstBodyRead.isCompleted)
                         delay(600)
-                        assertFalse(observed.bodyStarted.get())
+                        assertFalse(observed.firstBodyRead.isCompleted)
                     }
                 }
             }
             assertEquals(1, hooks)
             assertEquals("unauthorized", error.body)
-            assertTrue(observed.bodyStarted.get())
+            assertTrue(observed.firstBodyRead.isCompleted)
         }
     }
 
@@ -172,7 +223,7 @@ class OkHttpTransportTest {
                 val error = assertFailsWith<IllegalStateException> {
                     transport.post(request(server)) {
                         assertEquals(status, it.status)
-                        assertFalse(observed.bodyStarted.get())
+                        assertFalse(observed.firstBodyRead.isCompleted)
                         throw failure
                     }
                 }
@@ -317,12 +368,12 @@ class OkHttpTransportTest {
         }
 
     private class CallEvents : EventListener() {
-        val bodyStarted = AtomicBoolean()
+        val firstBodyRead = CompletableDeferred<Unit>()
         val canceled = AtomicBoolean()
         val released = AtomicBoolean()
 
         override fun responseBodyStart(call: Call) {
-            bodyStarted.set(true)
+            firstBodyRead.complete(Unit)
         }
 
         override fun canceled(call: Call) {

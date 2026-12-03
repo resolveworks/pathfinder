@@ -7,12 +7,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.SendChannel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
@@ -53,12 +53,7 @@ class OkHttpTransport(private val client: OkHttpClient = OkHttpClient()) : HttpS
             onHeaders?.invoke(ProviderResponse(response.code, headersToRecord(headers)))
             currentCoroutineContext().ensureActive()
             if (!response.isSuccessful) {
-                throw ProviderHttpException(
-                    response.code,
-                    headers,
-                    call.readErrorBody(response),
-                    response.message
-                )
+                throw call.readHttpError(response, headers)
             }
 
             // SDK-style callers may fail before collecting (e.g. in their response hook).
@@ -107,16 +102,21 @@ class OkHttpTransport(private val client: OkHttpClient = OkHttpClient()) : HttpS
             )
         }
 
-    private suspend fun Call.readErrorBody(response: Response): String = coroutineScope {
-        val reader = async(Dispatchers.IO) {
-            try {
-                response.body.string().trim()
-            } catch (_: IOException) {
-                ""
-            }
-        }
+    private suspend fun Call.readHttpError(
+        response: Response,
+        headers: Map<String, List<String>>
+    ): ProviderHttpException = supervisorScope {
+        val reader = async(Dispatchers.IO) { response.body.string().trim() }
         try {
-            reader.await()
+            ProviderHttpException(response.code, headers, reader.await(), response.message)
+        } catch (error: IOException) {
+            currentCoroutineContext().ensureActive()
+            ProviderHttpException(
+                response.code,
+                headers,
+                NetworkException(error, "terminated"),
+                response.message
+            )
         } finally {
             if (!reader.isCompleted) cancel()
         }

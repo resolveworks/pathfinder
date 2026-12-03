@@ -597,10 +597,7 @@ class AnthropicMessagesApi(
                             (
                                 errorCode == null &&
                                     error.status == 400 &&
-                                    (
-                                        apiError?.message?.contains("thread") == true ||
-                                            (apiError == null && error.body.contains("thread"))
-                                        )
+                                    (apiError?.message ?: error.body)?.contains("thread") == true
                                 )
                     // Any other error (prompt too long, unknown model, strict
                     // tool limits, ...) is not about the thread, and resending
@@ -1776,8 +1773,9 @@ private data class AnthropicApiError(
 )
 
 private fun anthropicApiError(error: ProviderHttpException): AnthropicApiError? {
+    val body = error.body ?: return null
     val parsed = try {
-        parseJsonWithRepair(error.body)
+        parseJsonWithRepair(body)
     } catch (_: Exception) {
         return null
     }

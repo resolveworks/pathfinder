@@ -151,6 +151,38 @@ class OpenAiCodexResponsesApiTest {
     }
 
     @Test
+    fun `truncated HTTP errors use network backoff instead of Retry-After`() = runBlocking {
+        MockWebServer().use { server ->
+            repeat(2) {
+                server.enqueue(
+                    MockResponse().setResponseCode(429).setHeader("Retry-After", "60")
+                        .setBody("too many requests")
+                        .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                )
+            }
+            val sleeps = mutableListOf<Long>()
+            val statuses = mutableListOf<Int>()
+            val events = withTimeout(3_000) {
+                api(OkHttpTransport(), calls = sleeps, compressRequestBody = { null }).stream(
+                    model.copy(baseUrl = server.url("/").toString()),
+                    context,
+                    OpenAICodexResponsesOptions(
+                        apiKey = apiKey,
+                        transport = Transport.SSE,
+                        maxRetries = 1,
+                        maxRetryDelayMs = 1000,
+                        onResponse = { response, _ -> statuses.add(response.status) }
+                    )
+                ).toList()
+            }
+            val error = assertIs<AssistantMessageEvent.Error>(events.single())
+            assertTrue(error.error.errorMessage.orEmpty().startsWith("terminated: "))
+            assertEquals(listOf(1000L), sleeps)
+            assertEquals(listOf(429, 429), statuses)
+        }
+    }
+
+    @Test
     fun `SSE header timeout is reported without invoking the hook`() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))

@@ -455,7 +455,7 @@ class OpenAiCompletionsApi(
     private fun formatProviderError(error: Exception): String = when (error) {
         is ProviderHttpException -> withOpenRouterRawMetadata(
             formatProviderError(normalizeProviderError(error)),
-            parseHttpErrorBody(error.body)?.obj("error")
+            error.body?.let(::parseHttpErrorBody)?.obj("error")
         )
 
         is OpenAiSseApiException -> withOpenRouterRawMetadata(

@@ -23,6 +23,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import works.resolve.pathfinder.ai.AssistantMessage
@@ -522,6 +523,35 @@ class MistralConversationsApiTest {
                 val error = assertIs<AssistantMessageEvent.Error>(failure.single())
                 assertEquals("Mistral API error (401): denied", error.error.errorMessage)
                 assertEquals(listOf(200, 401), statuses)
+            }
+        }
+
+    @Test
+    fun `error body read timeout surfaces terminated without an HTTP error or retry`() =
+        runBlocking {
+            MockWebServer().use { server ->
+                server.enqueue(
+                    MockResponse().setResponseCode(503).setBody("unavailable")
+                        .setBodyDelay(750, TimeUnit.MILLISECONDS)
+                )
+                val client = OkHttpClient.Builder().readTimeout(200, TimeUnit.MILLISECONDS).build()
+                val api = MistralConversationsApi(OkHttpTransport(client))
+                val statuses = mutableListOf<Int>()
+                val events = withTimeout(3_000) {
+                    api.stream(
+                        model.copy(baseUrl = server.url("/").toString()),
+                        context,
+                        MistralOptions(
+                            apiKey = "test",
+                            maxRetries = 1,
+                            onResponse = { response, _ -> statuses.add(response.status) }
+                        )
+                    ).toList()
+                }
+                val error = assertIs<AssistantMessageEvent.Error>(events.single())
+                assertEquals("terminated", error.error.errorMessage)
+                assertEquals(listOf(503), statuses)
+                assertEquals(1, server.requestCount)
             }
         }
 

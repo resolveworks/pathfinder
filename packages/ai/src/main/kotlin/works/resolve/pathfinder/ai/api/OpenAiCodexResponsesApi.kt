@@ -731,8 +731,9 @@ class OpenAICodexResponsesApi(
                         timeoutMs = options.timeoutMs?.takeIf { it > 0 }
                     )
                 ) { options.onResponse?.invoke(it, model) }
-            } catch (error: Exception) {
-                if (error is CancellationException) throw error
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                val error = (failure as? ProviderHttpException)?.bodyReadFailure ?: failure
                 // Terminal usage limits surface their friendly message and
                 // never retry.
                 val terminal: Exception = when (error) {
@@ -740,7 +741,8 @@ class OpenAICodexResponsesApi(
                         // Retryability is decided first; the body is parsed for
                         // a friendly message only on the final attempt or a
                         // non-retryable error (pi's loop order).
-                        if (attempt < maxRetries && isRetryableError(error.status, error.body)) {
+                        val errorText = checkNotNull(error.body)
+                        if (attempt < maxRetries && isRetryableError(error.status, errorText)) {
                             val retryAfter = getRetryAfterDelayMs(
                                 error.header("retry-after-ms"),
                                 error.header("retry-after"),
@@ -756,7 +758,7 @@ class OpenAICodexResponsesApi(
                         }
                         val (message, friendly) = parseCodexErrorResponse(
                             error.status,
-                            error.body,
+                            errorText,
                             error.statusText,
                             ::nowMs
                         )

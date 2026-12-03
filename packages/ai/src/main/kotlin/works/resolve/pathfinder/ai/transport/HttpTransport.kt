@@ -11,9 +11,10 @@ import works.resolve.pathfinder.ai.ProviderResponse
  * `onHeaders` once if supplied, on any HTTP status, before reading the body.
  * Neither the hook nor the body read is subject to that deadline. A failing
  * hook closes the response and propagates unchanged. Non-2xx responses throw
- * [ProviderHttpException] after reading the error body; transport failures
- * throw [NetworkException]. Collect a successful response's events within
- * the posting coroutine's lifetime. Never log headers, auth values, or bodies.
+ * [ProviderHttpException] with either the error body or its read failure.
+ * Other transport failures throw [NetworkException]. Collect a successful
+ * response's events within the posting coroutine's lifetime. Never log
+ * headers, auth values, or bodies.
  */
 interface HttpStreamingTransport {
     suspend fun post(
@@ -74,18 +75,39 @@ data class TransportResponse(
     fun header(name: String): String? = headers[name.lowercase()]?.firstOrNull { it.isNotBlank() }
 }
 
-/** Carries status/headers/body for retry classification. Message mirrors the
- * SDK shape pi's error handling matches against: an empty body yields
- * `"<status> status code (no body)"` (see the Cerebras overflow pattern). */
-class ProviderHttpException(
+/** OpenAI and Anthropic retain the HTTP status when reading the body fails. Raw fetch callers
+ * instead handle [bodyReadFailure] as a network error, without the status or retry headers. */
+class ProviderHttpException private constructor(
     val status: Int,
     val headers: Map<String, List<String>>,
-    val body: String,
+    /** Null only when the read failed; a successfully read empty body is a string. */
+    val body: String?,
     /** Status line reason phrase (fetch's Response.statusText); empty on HTTP/2. */
-    val statusText: String? = null
+    val statusText: String?,
+    internal val bodyReadFailure: NetworkException?
 ) : java.io.IOException(
-    if (body.isBlank()) "$status status code (no body)" else "Provider returned HTTP $status"
+    when {
+        bodyReadFailure != null -> "$status ${bodyReadFailure.message}"
+        body.isNullOrBlank() -> "$status status code (no body)"
+        else -> "Provider returned HTTP $status"
+    }
 ) {
+    constructor(
+        status: Int,
+        headers: Map<String, List<String>>,
+        body: String,
+        statusText: String? = null
+    ) : this(status, headers, body, statusText, null)
+
+    internal constructor(
+        status: Int,
+        headers: Map<String, List<String>>,
+        bodyReadFailure: NetworkException,
+        statusText: String
+    ) : this(status, headers, null, statusText, bodyReadFailure) {
+        initCause(bodyReadFailure)
+    }
+
     fun header(name: String): String? = headers[name.lowercase()]?.firstOrNull { it.isNotBlank() }
 }
 

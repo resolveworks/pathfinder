@@ -425,8 +425,8 @@ class MistralConversationsApi(
 
     /** Mistral-specific error formatting, as in pi — not the shared provider error formatter. */
     internal fun formatMistralError(error: Exception): String = when (error) {
-        is ProviderHttpException -> {
-            val bodyText = trimJsWhitespace(error.body)
+        is ProviderHttpException -> error.bodyReadFailure?.message ?: run {
+            val bodyText = trimJsWhitespace(checkNotNull(error.body))
             if (bodyText.isNotEmpty()) {
                 "Mistral API error (${error.status}): ${truncateErrorText(
                     bodyText,
