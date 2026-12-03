@@ -25,6 +25,7 @@ import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.SystemMessage
 import works.resolve.pathfinder.ai.TextContent
+import works.resolve.pathfinder.ai.Transport
 import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.toThinkingLevelOrNull
 import works.resolve.pathfinder.ai.utils.ClientIdentity
@@ -314,7 +315,9 @@ class Agent(
             // later runs.
             val runModel = _state.value.model
             val runOptions = streamOptions.copy(
-                reasoning = _state.value.thinkingLevel.toThinkingLevelOrNull()
+                reasoning = _state.value.thinkingLevel.toThinkingLevelOrNull(),
+                // Raw Codex requests with no transport do not opt into WebSocket continuation.
+                transport = streamOptions.transport ?: Transport.AUTO
             )
             val contextSnapshot = AgentContext(
                 messages = _state.value.messages.toList(),

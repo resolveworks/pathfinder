@@ -35,6 +35,7 @@ import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
+import works.resolve.pathfinder.ai.Transport
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.utils.ClientAttribution
 import works.resolve.pathfinder.ai.utils.ClientAttributionSetting
@@ -499,6 +500,31 @@ class AgentTest {
         val agent = agent(streamFn = StreamFn { _, _, _ -> okStream() })
         agent.abort() // must not throw
         assertFalse(agent.state.value.isStreaming)
+    }
+
+    @Test
+    fun `agent forwards auto transport when none is set`() = runTest {
+        val transports = mutableListOf<Transport?>()
+        val agent = Agent(model) { _, _, options ->
+            transports.add(options.transport)
+            okStream()
+        }
+
+        agent.prompt(listOf(UserMessage.ofText("hello")))
+        assertEquals(listOf(Transport.AUTO), transports)
+    }
+
+    @Test
+    fun `agent preserves explicit sse transport`() = runTest {
+        val transports = mutableListOf<Transport?>()
+        val streamOptions = SimpleStreamOptions(transport = Transport.SSE)
+        val agent = Agent(model, streamOptions = streamOptions) { _, _, options ->
+            transports.add(options.transport)
+            okStream()
+        }
+
+        agent.prompt(listOf(UserMessage.ofText("hello")))
+        assertEquals(listOf(Transport.SSE), transports)
     }
 
     @Test
