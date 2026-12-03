@@ -39,10 +39,10 @@ import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.TranscriptContext
 import works.resolve.pathfinder.ai.Transport
 import works.resolve.pathfinder.ai.Usage
-import works.resolve.pathfinder.ai.headersToRecord
 import works.resolve.pathfinder.ai.toModelThinkingLevel
 import works.resolve.pathfinder.ai.toToolChoice
 import works.resolve.pathfinder.ai.transport.ProviderHttpException
+import works.resolve.pathfinder.ai.transport.ResponseHeadersTimeoutException
 import works.resolve.pathfinder.ai.transport.SseEvent
 import works.resolve.pathfinder.ai.transport.TransportRequest
 import works.resolve.pathfinder.ai.transport.TransportResponse
@@ -722,30 +722,17 @@ class OpenAICodexResponsesApi(
         val url = resolveCodexUrl(model.baseUrl)
         for (attempt in 0..maxRetries) {
             try {
-                val response = transport.post(
+                return transport.post(
                     TransportRequest(
                         url = url,
                         bearerToken = null,
                         headers = headers,
                         body = body,
-                        timeoutMs = options.timeoutMs
+                        timeoutMs = options.timeoutMs?.takeIf { it > 0 }
                     )
-                )
-                options.onResponse?.invoke(
-                    ProviderResponse(response.status, headersToRecord(response.headers)),
-                    model
-                )
-                return response
+                ) { options.onResponse?.invoke(it, model) }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                if (error is ProviderHttpException) {
-                    // Non-2xx: onResponse fired before the ok check, so fire
-                    // it here too, from the exception.
-                    options.onResponse?.invoke(
-                        ProviderResponse(error.status, headersToRecord(error.headers)),
-                        model
-                    )
-                }
                 // Terminal usage limits surface their friendly message and
                 // never retry.
                 val terminal: Exception = when (error) {
@@ -775,6 +762,10 @@ class OpenAICodexResponsesApi(
                         )
                         ProviderStreamException(friendly ?: message)
                     }
+
+                    is ResponseHeadersTimeoutException -> ProviderStreamException(
+                        "Codex SSE response headers timed out after ${error.timeoutMs}ms"
+                    )
 
                     else -> error
                 }

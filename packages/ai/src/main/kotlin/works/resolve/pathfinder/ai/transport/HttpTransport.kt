@@ -1,19 +1,25 @@
 package works.resolve.pathfinder.ai.transport
 
 import kotlinx.coroutines.flow.Flow
+import works.resolve.pathfinder.ai.ProviderResponse
 
 /**
  * Minimal HTTP SSE transport so request execution and event parsing stay
  * testable without a live network.
  *
- * [post] returns after response headers are received; collecting
- * [TransportResponse.events] reads the body. Non-2xx responses throw
- * [ProviderHttpException] with status, headers, and the full error body;
- * transport-level failures throw [NetworkException]. Implementations must
- * never log headers, auth values, or body content.
+ * [post] awaits headers within [TransportRequest.timeoutMs], then invokes
+ * `onHeaders` once if supplied, on any HTTP status, before reading the body.
+ * Neither the hook nor the body read is subject to that deadline. A failing
+ * hook closes the response and propagates unchanged. Non-2xx responses throw
+ * [ProviderHttpException] after reading the error body; transport failures
+ * throw [NetworkException]. Collect a successful response's events within
+ * the posting coroutine's lifetime. Never log headers, auth values, or bodies.
  */
 interface HttpStreamingTransport {
-    suspend fun post(request: TransportRequest): TransportResponse
+    suspend fun post(
+        request: TransportRequest,
+        onHeaders: (suspend (ProviderResponse) -> Unit)? = null
+    ): TransportResponse
 }
 
 data class TransportRequest(
@@ -89,4 +95,10 @@ class ProviderHttpException(
  * pre-header fetch rejection and `"terminated"` for a failure after response
  * headers, with the platform failure kept as [cause].
  */
-class NetworkException(cause: Throwable, message: String) : java.io.IOException(message, cause)
+open class NetworkException(cause: Throwable, message: String) : java.io.IOException(message, cause)
+
+internal class ResponseHeadersTimeoutException(val timeoutMs: Long) :
+    NetworkException(
+        java.net.SocketTimeoutException("timeout"),
+        "fetch failed"
+    )

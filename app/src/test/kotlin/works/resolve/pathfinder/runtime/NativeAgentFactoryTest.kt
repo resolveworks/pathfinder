@@ -24,6 +24,7 @@ import works.resolve.pathfinder.agent.AgentToolUpdateCallback
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.Models
+import works.resolve.pathfinder.ai.ProviderResponse
 import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.Tool
@@ -105,8 +106,12 @@ class NativeAgentFactoryTest {
     private class RecordingTransport : HttpStreamingTransport {
         val requests = mutableListOf<TransportRequest>()
 
-        override suspend fun post(request: TransportRequest): TransportResponse {
+        override suspend fun post(
+            request: TransportRequest,
+            onHeaders: (suspend (ProviderResponse) -> Unit)?
+        ): TransportResponse {
             requests.add(request)
+            onHeaders?.invoke(ProviderResponse(200, mapOf("content-type" to "text/event-stream")))
             return TransportResponse(
                 status = 200,
                 headers = mapOf("content-type" to listOf("text/event-stream")),

@@ -3,8 +3,12 @@ package works.resolve.pathfinder.ai.testing
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withTimeoutOrNull
+import works.resolve.pathfinder.ai.ProviderResponse
+import works.resolve.pathfinder.ai.headersToRecord
 import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
 import works.resolve.pathfinder.ai.transport.ProviderHttpException
+import works.resolve.pathfinder.ai.transport.ResponseHeadersTimeoutException
 import works.resolve.pathfinder.ai.transport.SseEvent
 import works.resolve.pathfinder.ai.transport.TransportRequest
 import works.resolve.pathfinder.ai.transport.TransportResponse
@@ -18,10 +22,27 @@ internal class FakeTransport : HttpStreamingTransport {
     /** Set when the caller stopped consuming a response's events. */
     var cancelled = MutableStateFlow(false)
 
-    override suspend fun post(request: TransportRequest): TransportResponse {
+    override suspend fun post(
+        request: TransportRequest,
+        onHeaders: (suspend (ProviderResponse) -> Unit)?
+    ): TransportResponse {
         requests.add(request)
         check(outcomes.isNotEmpty()) { "unexpected request" }
-        return outcomes.removeAt(0)()
+        val next = outcomes.removeAt(0)
+        val response = try {
+            val timeout = request.timeoutMs
+            if (timeout != null) {
+                withTimeoutOrNull(timeout) { next() }
+                    ?: throw ResponseHeadersTimeoutException(timeout)
+            } else {
+                next()
+            }
+        } catch (error: ProviderHttpException) {
+            onHeaders?.invoke(ProviderResponse(error.status, headersToRecord(error.headers)))
+            throw error
+        }
+        onHeaders?.invoke(ProviderResponse(response.status, headersToRecord(response.headers)))
+        return response
     }
 
     fun enqueueResponse(chunks: List<String>, status: Int = 200) {

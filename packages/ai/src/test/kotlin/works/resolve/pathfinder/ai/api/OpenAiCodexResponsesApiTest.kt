@@ -2,6 +2,7 @@ package works.resolve.pathfinder.ai.api
 
 import java.io.File
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -16,6 +17,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonNull
@@ -26,6 +28,9 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assume.assumeTrue
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
@@ -45,13 +50,16 @@ import works.resolve.pathfinder.ai.ThinkingLevelMap
 import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
+import works.resolve.pathfinder.ai.Transport
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
 import works.resolve.pathfinder.ai.testing.FakeClock
 import works.resolve.pathfinder.ai.testing.FakeTransport
 import works.resolve.pathfinder.ai.testing.NoWebSocketTransport
 import works.resolve.pathfinder.ai.testing.sse
+import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
 import works.resolve.pathfinder.ai.transport.NetworkException
+import works.resolve.pathfinder.ai.transport.OkHttpTransport
 import works.resolve.pathfinder.ai.transport.ProviderHttpException
 import works.resolve.pathfinder.ai.utils.ClientAttributionSetting
 import works.resolve.pathfinder.ai.utils.ClientIdentity
@@ -81,7 +89,7 @@ class OpenAiCodexResponsesApiTest {
     private val apiKey = jwt("acc-123")
 
     private fun api(
-        transport: FakeTransport,
+        transport: HttpStreamingTransport,
         calls: MutableList<Long> = mutableListOf(),
         compressRequestBody: (String) -> ByteArray? = ::compressRequestBodyZstd,
         ioDispatcher: CoroutineDispatcher = Dispatchers.Unconfined
@@ -105,6 +113,67 @@ class OpenAiCodexResponsesApiTest {
 
     private fun bodyOf(transport: FakeTransport, index: Int = 0) =
         responsesJson.parseToJsonElement(requestBodyText(transport, index)).jsonObject
+
+    @Test
+    fun `zero disables the SSE deadline and hooks fire once per attempt`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(503).setBody("unavailable"))
+            val completed = """{"type":"response.completed",""" +
+                """"response":{"id":"r","status":"completed"}}"""
+            server.enqueue(
+                MockResponse().setHeadersDelay(100, TimeUnit.MILLISECONDS)
+                    .setBody("data: $completed\n\n")
+            )
+            val order = mutableListOf<String>()
+            val api = OpenAICodexResponsesApi(
+                OkHttpTransport(),
+                sleep = { order.add("retry") },
+                compressRequestBody = { null },
+                webSocketTransport = NoWebSocketTransport,
+                webSocketSessions = OpenAICodexWebSocketSessions(FakeClock(0L))
+            )
+            val events = withTimeout(3_000) {
+                api.stream(
+                    model.copy(baseUrl = server.url("/").toString()),
+                    context,
+                    OpenAICodexResponsesOptions(
+                        apiKey = apiKey,
+                        transport = Transport.SSE,
+                        timeoutMs = 0,
+                        maxRetries = 1,
+                        onResponse = { response, _ -> order.add("headers:${response.status}") }
+                    )
+                ).toList()
+            }
+            assertIs<AssistantMessageEvent.Done>(events.last())
+            assertEquals(listOf("headers:503", "retry", "headers:200"), order)
+        }
+    }
+
+    @Test
+    fun `SSE header timeout is reported without invoking the hook`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val events = withTimeout(3_000) {
+                api(OkHttpTransport(), compressRequestBody = { null }).stream(
+                    model.copy(baseUrl = server.url("/").toString()),
+                    context,
+                    OpenAICodexResponsesOptions(
+                        apiKey = apiKey,
+                        transport = Transport.SSE,
+                        timeoutMs = 100,
+                        maxRetries = 0,
+                        onResponse = { _, _ -> error("no response headers") }
+                    )
+                ).toList()
+            }
+            val error = assertIs<AssistantMessageEvent.Error>(events.single())
+            assertEquals(
+                "Codex SSE response headers timed out after 100ms",
+                error.error.errorMessage
+            )
+        }
+    }
 
     @Test
     fun `codex urls resolve from base url variants`() {

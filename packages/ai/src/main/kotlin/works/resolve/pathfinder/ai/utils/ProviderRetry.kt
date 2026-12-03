@@ -85,7 +85,7 @@ class ProviderRetry(
                     return validateRetryDelayMs(
                         value,
                         maxRetryDelayMs,
-                        messageSuffix = error.message
+                        providerError = error
                     )
                 }
             }
@@ -102,7 +102,7 @@ class ProviderRetry(
                     return validateRetryDelayMs(
                         delayMs,
                         maxRetryDelayMs,
-                        messageSuffix = error.message
+                        providerError = error
                     )
                 }
             }
@@ -153,23 +153,24 @@ internal fun parseHttpDateMsOrNull(value: String): Long? {
  * throws a plain Error for the same condition; pathfinder folds the latter
  * into this type so both retry policies share one delay-exceeded sentinel.
  */
-internal class RetryDelayExceededError(message: String) : Exception(message)
+internal class RetryDelayExceededError(message: String, val providerError: ProviderHttpException?) :
+    Exception(message, providerError)
 
 /**
- * Shared by both retry policies: provider-retry appends the provider error
- * text ([messageSuffix]); the codex variant passes none, exactly as upstream.
+ * Only the SDK retry policy retains the provider error for display. Keep the
+ * error body out of the exception message.
  */
 internal fun validateRetryDelayMs(
     delayMs: Double,
     maxRetryDelayMs: Long,
-    messageSuffix: String? = null
+    providerError: ProviderHttpException? = null
 ): Long {
     if (maxRetryDelayMs > 0 && delayMs > maxRetryDelayMs) {
         val seconds = ceil(delayMs / 1000).toLong()
         val maxSeconds = (maxRetryDelayMs + 999) / 1000
-        val suffix = if (messageSuffix != null) ". $messageSuffix" else ""
         throw RetryDelayExceededError(
-            "Server requested ${seconds}s retry delay (max: ${maxSeconds}s)$suffix"
+            "Server requested ${seconds}s retry delay (max: ${maxSeconds}s)",
+            providerError
         )
     }
     return delayMs.toLong()

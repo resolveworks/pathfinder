@@ -50,6 +50,7 @@ import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.Models
+import works.resolve.pathfinder.ai.ProviderResponse
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.Tool
@@ -301,8 +302,10 @@ internal class ChatHarness(
      * against the stack built over this transport.
      */
     val transport = object : HttpStreamingTransport {
-        override suspend fun post(request: TransportRequest): TransportResponse =
-            error("network transport reached: scripted streams must bypass it")
+        override suspend fun post(
+            request: TransportRequest,
+            onHeaders: (suspend (ProviderResponse) -> Unit)?
+        ): TransportResponse = error("network transport reached: scripted streams must bypass it")
     }
 
     /**

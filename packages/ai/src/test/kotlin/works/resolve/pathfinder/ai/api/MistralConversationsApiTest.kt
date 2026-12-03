@@ -1,5 +1,6 @@
 package works.resolve.pathfinder.ai.api
 
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -11,7 +12,9 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -20,6 +23,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
 import works.resolve.pathfinder.ai.Context
@@ -45,6 +50,7 @@ import works.resolve.pathfinder.ai.testing.FakeClock
 import works.resolve.pathfinder.ai.testing.FakeTransport
 import works.resolve.pathfinder.ai.testing.sse
 import works.resolve.pathfinder.ai.transport.NetworkException
+import works.resolve.pathfinder.ai.transport.OkHttpTransport
 import works.resolve.pathfinder.ai.transport.SseEvent
 import works.resolve.pathfinder.ai.transport.TransportResponse
 import works.resolve.pathfinder.ai.utils.ProviderRetry
@@ -473,16 +479,51 @@ class MistralConversationsApiTest {
 
     @Test
     fun `applies the request timeout while waiting for response headers`() = runTest {
-        val transport = FakeTransport()
-        transport.outcomes.add { awaitCancellation() }
-        val error = api(transport)
-            .stream(model, context, MistralOptions(apiKey = "test", timeoutMs = 5))
-            .toList()
-            .last()
-        val errorEvent = assertIs<AssistantMessageEvent.Error>(error)
-        assertEquals(StopReason.ERROR, errorEvent.error.stopReason)
-        assertEquals("Mistral response headers timed out after 5ms", errorEvent.error.errorMessage)
+        for (timeoutMs in listOf(0L, 5L)) {
+            val transport = FakeTransport()
+            transport.outcomes.add { awaitCancellation() }
+            val error = api(transport)
+                .stream(model, context, MistralOptions(apiKey = "test", timeoutMs = timeoutMs))
+                .toList()
+                .single()
+            val errorEvent = assertIs<AssistantMessageEvent.Error>(error)
+            assertEquals(StopReason.ERROR, errorEvent.error.stopReason)
+            assertEquals(
+                "Mistral response headers timed out after ${timeoutMs}ms",
+                errorEvent.error.errorMessage
+            )
+        }
     }
+
+    @Test
+    fun `uses the header deadline for both success and error responses with slow bodies`() =
+        runBlocking {
+            MockWebServer().use { server ->
+                val sse = terminalEvent().lineSequence().joinToString("\n") { "data: $it" }
+                server.enqueue(
+                    MockResponse().setBody("$sse\n\ndata: [DONE]\n\n")
+                        .setBodyDelay(750, TimeUnit.MILLISECONDS)
+                )
+                server.enqueue(
+                    MockResponse().setResponseCode(401).setBody("denied")
+                        .setBodyDelay(750, TimeUnit.MILLISECONDS)
+                )
+                val api = MistralConversationsApi(OkHttpTransport())
+                val local = model.copy(baseUrl = server.url("/").toString())
+                val statuses = mutableListOf<Int>()
+                val options = MistralOptions(
+                    apiKey = "test",
+                    timeoutMs = 500,
+                    onResponse = { response, _ -> statuses.add(response.status) }
+                )
+                val success = withTimeout(3_000) { api.stream(local, context, options).toList() }
+                assertIs<AssistantMessageEvent.Done>(success.last())
+                val failure = withTimeout(3_000) { api.stream(local, context, options).toList() }
+                val error = assertIs<AssistantMessageEvent.Error>(failure.single())
+                assertEquals("Mistral API error (401): denied", error.error.errorMessage)
+                assertEquals(listOf(200, 401), statuses)
+            }
+        }
 
     @Test
     fun `does not abort an active stream that lasts longer than the request timeout`() = runTest {

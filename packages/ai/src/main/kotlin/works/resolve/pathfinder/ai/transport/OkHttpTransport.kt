@@ -1,13 +1,19 @@
 package works.resolve.pathfinder.ai.transport
 
 import java.io.IOException
-import java.net.SocketTimeoutException
-import kotlinx.coroutines.CompletableDeferred
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.flow.onCompletion
-import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
@@ -16,11 +22,16 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import works.resolve.pathfinder.ai.ProviderResponse
+import works.resolve.pathfinder.ai.headersToRecord
 
 /** The provider deadline ends at headers; body reads use the client's inter-read idle timeout. */
 class OkHttpTransport(private val client: OkHttpClient = OkHttpClient()) : HttpStreamingTransport {
 
-    override suspend fun post(request: TransportRequest): TransportResponse {
+    override suspend fun post(
+        request: TransportRequest,
+        onHeaders: (suspend (ProviderResponse) -> Unit)?
+    ): TransportResponse {
         val builder = Request.Builder()
             .url(request.url)
             .post(request.body.toRequestBody("application/json".toMediaType()))
@@ -28,77 +39,90 @@ class OkHttpTransport(private val client: OkHttpClient = OkHttpClient()) : HttpS
         for ((name, value) in request.headers) builder.header(name, value)
 
         val call = client.newCall(builder.build())
-        val events = Channel<SseEvent>(Channel.UNLIMITED)
-        val headersReceived = CompletableDeferred<Unit>()
-        val result = CompletableDeferred<TransportResponse>()
-        val cleanup = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
-        call.enqueue(
-            object : Callback {
-                override fun onResponse(call: Call, response: Response) {
-                    headersReceived.complete(Unit)
-                    try {
-                        response.use {
-                            val headers = response.headers.toMultimap()
-                            if (!response.isSuccessful) {
-                                val body = try {
-                                    response.body.string().trim()
-                                } catch (_: IOException) {
-                                    ""
-                                }
-                                result.completeExceptionally(
-                                    ProviderHttpException(
-                                        response.code,
-                                        headers,
-                                        body,
-                                        response.message
-                                    )
-                                )
-                                events.close()
-                                return
-                            }
-                            result.complete(
-                                TransportResponse(
-                                    response.code,
-                                    headers,
-                                    events.receiveAsFlow().onCompletion { call.cancel() }
-                                )
-                            )
-                            readEvents(response, events)
-                        }
-                        events.close()
-                    } catch (e: IOException) {
-                        events.close(NetworkException(e, "terminated"))
-                    } finally {
-                        cleanup?.dispose()
-                    }
-                }
-
-                override fun onFailure(call: Call, e: IOException) {
-                    headersReceived.completeExceptionally(NetworkException(e, "fetch failed"))
-                    events.close()
-                    cleanup?.dispose()
-                }
-            }
-        )
-
+        var received: Response? = null
         try {
             val timeout = request.timeoutMs
-            if (timeout != null) {
-                val received = withTimeoutOrNull(timeout) { headersReceived.await() }
-                if (received == null) {
-                    throw NetworkException(SocketTimeoutException("timeout"), "fetch failed")
-                }
+            val response = if (timeout != null) {
+                // Keep ownership even if the deadline wins just as the headers arrive.
+                withTimeoutOrNull(timeout) { call.awaitHeaders().also { received = it } }
+                    ?: throw ResponseHeadersTimeoutException(timeout)
             } else {
-                headersReceived.await()
+                call.awaitHeaders().also { received = it }
             }
-            return result.await()
+            val headers = response.headers.toMultimap()
+            onHeaders?.invoke(ProviderResponse(response.code, headersToRecord(headers)))
+            currentCoroutineContext().ensureActive()
+            if (!response.isSuccessful) {
+                throw ProviderHttpException(
+                    response.code,
+                    headers,
+                    call.readErrorBody(response),
+                    response.message
+                )
+            }
+
+            // SDK-style callers may fail before collecting (e.g. in their response hook).
+            val uncollected = currentCoroutineContext()[Job]?.invokeOnCompletion {
+                call.cancel()
+                response.close()
+            }
+            val events = channelFlow<SseEvent> {
+                val reader = launch(Dispatchers.IO) {
+                    try {
+                        response.use { readEvents(it, channel) }
+                        channel.close()
+                    } catch (e: IOException) {
+                        channel.close(NetworkException(e, "terminated"))
+                    }
+                }
+                reader.invokeOnCompletion { cause -> if (cause != null) response.close() }
+                uncollected?.dispose()
+                try {
+                    reader.join()
+                } finally {
+                    if (!reader.isCompleted) call.cancel()
+                }
+            }.buffer(Channel.UNLIMITED)
+            return TransportResponse(response.code, headers, events)
         } catch (error: Throwable) {
             call.cancel()
+            received?.close()
             throw error
         }
     }
 
-    private fun readEvents(response: Response, events: Channel<SseEvent>) {
+    private suspend fun Call.awaitHeaders(): Response =
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { cancel() }
+            enqueue(
+                object : Callback {
+                    override fun onResponse(call: Call, response: Response) {
+                        continuation.resume(response) { _, undelivered, _ -> undelivered.close() }
+                    }
+
+                    override fun onFailure(call: Call, e: IOException) {
+                        continuation.resumeWithException(NetworkException(e, "fetch failed"))
+                    }
+                }
+            )
+        }
+
+    private suspend fun Call.readErrorBody(response: Response): String = coroutineScope {
+        val reader = async(Dispatchers.IO) {
+            try {
+                response.body.string().trim()
+            } catch (_: IOException) {
+                ""
+            }
+        }
+        try {
+            reader.await()
+        } finally {
+            if (!reader.isCompleted) cancel()
+        }
+    }
+
+    private fun readEvents(response: Response, events: SendChannel<SseEvent>) {
         val decoder = SseDecoder { events.trySend(it) }
         val reader = response.body.byteStream().reader(Charsets.UTF_8)
         val chars = CharArray(8192)

@@ -73,6 +73,10 @@ private const val MAX_CAUSE_DEPTH = 5
  * such property, so none is appended.
  */
 fun withCauseDetail(error: Throwable): String {
+    if (error is RetryDelayExceededError && error.providerError != null) {
+        val providerMessage = formatProviderError(normalizeProviderError(error.providerError))
+        return "${error.message}. $providerMessage"
+    }
     var deepest: Throwable? = null
     var current = error.cause
     var depth = 0

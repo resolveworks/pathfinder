@@ -6,7 +6,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.transformWhile
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -40,12 +39,12 @@ import works.resolve.pathfinder.ai.TranscriptContext
 import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.calculateCost
 import works.resolve.pathfinder.ai.clampThinkingLevel
-import works.resolve.pathfinder.ai.headersToRecord
 import works.resolve.pathfinder.ai.toModelThinkingLevel
 import works.resolve.pathfinder.ai.toToolChoice
 import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
 import works.resolve.pathfinder.ai.transport.NetworkException
 import works.resolve.pathfinder.ai.transport.ProviderHttpException
+import works.resolve.pathfinder.ai.transport.ResponseHeadersTimeoutException
 import works.resolve.pathfinder.ai.transport.SseEvent
 import works.resolve.pathfinder.ai.transport.TransportRequest
 import works.resolve.pathfinder.ai.utils.ClientIdentity
@@ -235,29 +234,17 @@ class MistralConversationsApi(
                 url = url,
                 bearerToken = bearerToken,
                 headers = headers,
-                body = payload.toString().toByteArray(Charsets.UTF_8)
+                body = payload.toString().toByteArray(Charsets.UTF_8),
+                // AbortSignal.timeout(0) schedules an immediate timer; it does not disable it.
+                timeoutMs = if (timeoutMs == 0L) 1L else timeoutMs
             )
-
-            // The timeout covers only the wait for response headers. Long streams
-            // (e.g. extended thinking) must not be cut off by a fixed deadline;
-            // body stalls are left to the HTTP client idle timeout.
-            val response = withTimeoutOrNull(timeoutMs) {
-                try {
-                    transport.post(request)
-                } catch (error: ProviderHttpException) {
-                    options.onResponse?.invoke(
-                        ProviderResponse(error.status, headersToRecord(error.headers)),
-                        model
-                    )
-                    throw error
-                }
-            } ?: throw ProviderStreamException(
-                "Mistral response headers timed out after ${timeoutMs}ms"
-            )
-            options.onResponse?.invoke(
-                ProviderResponse(response.status, headersToRecord(response.headers)),
-                model
-            )
+            val response = try {
+                transport.post(request) { options.onResponse?.invoke(it, model) }
+            } catch (_: ResponseHeadersTimeoutException) {
+                throw ProviderStreamException(
+                    "Mistral response headers timed out after ${timeoutMs}ms"
+                )
+            }
 
             emit(AssistantMessageEvent.Start(state.snapshot()))
 

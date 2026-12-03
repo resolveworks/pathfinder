@@ -1,18 +1,25 @@
 package works.resolve.pathfinder.ai.transport
 
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -127,24 +134,53 @@ class OkHttpTransportTest {
     }
 
     @Test
-    fun `cancelling event collection closes the connection promptly`() {
-        val server = MockWebServer()
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "text/event-stream")
-                .setBody("data: one\n\n")
-                .setSocketPolicy(SocketPolicy.KEEP_OPEN)
-        )
-        server.start()
-        runBlocking {
-            val response = transport().post(request(server))
-            val first = withTimeout(5_000) { response.events.first() }
-            assertEquals("one", first.data)
-            val remaining = withTimeout(2_000) { response.events.toList() }
-            assertTrue(remaining.isEmpty(), "stream must be closed after collection stops")
+    fun `headers hook precedes the error body and outlives the deadline`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setResponseCode(401).setBody("unauthorized")
+                    .setBodyDelay(750, TimeUnit.MILLISECONDS)
+            )
+            val observed = CallEvents()
+            val transport = OkHttpTransport(OkHttpClient.Builder().eventListener(observed).build())
+            var hooks = 0
+            val error = assertFailsWith<ProviderHttpException> {
+                withTimeout(3_000) {
+                    transport.post(request(server).copy(timeoutMs = 500)) {
+                        hooks++
+                        assertEquals(401, it.status)
+                        assertFalse(observed.bodyStarted.get())
+                        delay(600)
+                        assertFalse(observed.bodyStarted.get())
+                    }
+                }
+            }
+            assertEquals(1, hooks)
+            assertEquals("unauthorized", error.body)
+            assertTrue(observed.bodyStarted.get())
         }
-        server.shutdown()
+    }
+
+    @Test
+    fun `throwing from the headers hook cancels both success and error responses`() = runBlocking {
+        MockWebServer().use { server ->
+            for (status in listOf(200, 401)) {
+                server.enqueue(MockResponse().setResponseCode(status).setBody("ignored"))
+                val observed = CallEvents()
+                val client = OkHttpClient.Builder().eventListener(observed).build()
+                val transport = OkHttpTransport(client)
+                val failure = IllegalStateException("hook rejected response")
+                val error = assertFailsWith<IllegalStateException> {
+                    transport.post(request(server)) {
+                        assertEquals(status, it.status)
+                        assertFalse(observed.bodyStarted.get())
+                        throw failure
+                    }
+                }
+                assertSame(failure, error)
+                assertTrue(observed.canceled.get())
+                assertTrue(observed.released.get())
+            }
+        }
     }
 
     @Test
@@ -248,9 +284,14 @@ class OkHttpTransportTest {
             assertEquals("ok", response.events.first().data)
 
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-            assertFailsWith<NetworkException> {
-                withTimeout(2_000) { transport().post(request(server).copy(timeoutMs = 100)) }
+            val timeout = assertFailsWith<ResponseHeadersTimeoutException> {
+                withTimeout(2_000) {
+                    transport().post(request(server).copy(timeoutMs = 100)) {
+                        error("no response headers")
+                    }
+                }
             }
+            assertEquals(100L, timeout.timeoutMs)
         }
     }
 
@@ -263,10 +304,33 @@ class OkHttpTransportTest {
                         "data: x\n\n".repeat(512)
                     ).throttleBody(16, 50, TimeUnit.MILLISECONDS)
                 )
+                val observed = CallEvents()
+                val client = OkHttpClient.Builder().eventListener(observed).build()
+                val transport = OkHttpTransport(client)
                 assertEquals(
                     "x",
-                    withTimeout(2_000) { transport().post(request(server)).events.first().data }
+                    withTimeout(2_000) { transport.post(request(server)).events.first().data }
                 )
+                assertTrue(observed.canceled.get())
+                assertTrue(observed.released.get())
             }
         }
+
+    private class CallEvents : EventListener() {
+        val bodyStarted = AtomicBoolean()
+        val canceled = AtomicBoolean()
+        val released = AtomicBoolean()
+
+        override fun responseBodyStart(call: Call) {
+            bodyStarted.set(true)
+        }
+
+        override fun canceled(call: Call) {
+            canceled.set(true)
+        }
+
+        override fun connectionReleased(call: Call, connection: okhttp3.Connection) {
+            released.set(true)
+        }
+    }
 }

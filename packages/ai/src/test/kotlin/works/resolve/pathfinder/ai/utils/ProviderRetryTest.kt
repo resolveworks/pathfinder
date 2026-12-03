@@ -3,6 +3,7 @@ package works.resolve.pathfinder.ai.utils
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
@@ -195,6 +196,25 @@ class ProviderRetryTest {
         assertEquals(1, calls)
         assertTrue(h.sleeps.isEmpty())
         assertTrue("60s retry delay" in (error.message ?: ""))
+    }
+
+    @Test
+    fun `capped delay keeps normalized quota detail out of the exception message`() = runTest {
+        val h = Harness()
+        val body = "quota exceeded " + "x".repeat(MAX_PROVIDER_ERROR_BODY_CHARS) + "unshown tail"
+        val error = assertFailsWith<RetryDelayExceededError> {
+            h.retry.retryProviderRequest(maxRetries = 1, maxRetryDelayMs = 5000) {
+                throw ProviderHttpException(429, mapOf("retry-after" to listOf("60")), body)
+            }
+        }
+        assertEquals("Server requested 60s retry delay (max: 5s)", error.message)
+        val display = withCauseDetail(error)
+        assertTrue(
+            display.startsWith("Server requested 60s retry delay (max: 5s). 429: quota exceeded")
+        )
+        assertTrue("[truncated" in display)
+        assertFalse("unshown tail" in display)
+        assertTrue(h.sleeps.isEmpty())
     }
 
     @Test
