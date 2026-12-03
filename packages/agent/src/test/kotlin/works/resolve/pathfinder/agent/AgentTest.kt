@@ -1,6 +1,7 @@
 package works.resolve.pathfinder.agent
 
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -779,6 +780,123 @@ class AgentTest {
 
         assertTrue(error is CancellationException)
         assertEquals("Prompt aborted", error.message)
+        assertFalse(agent.state.value.isStreaming)
+    }
+
+    @Test
+    fun `abort waits for the AgentEnd sink and does not synthesize a second lifecycle`() = runTest {
+        val agent = Agent(model, streamFn = StreamFn { _, _, _ -> okStream() })
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val events = mutableListOf<AgentEvent>()
+        agent.attachEventSink { event ->
+            if (event is AgentEvent.AgentEnd) {
+                entered.complete(Unit)
+                release.await()
+            }
+            events.add(event)
+        }
+        val run = launch {
+            assertFailsWith<CancellationException> {
+                agent.prompt(listOf(UserMessage.ofText("hi")))
+            }
+        }
+
+        entered.await()
+        try {
+            agent.abort()
+            yield()
+            assertTrue(agent.state.value.isStreaming)
+            assertFalse(run.isCompleted)
+            assertTrue(events.none { it is AgentEvent.AgentEnd })
+        } finally {
+            release.complete(Unit)
+        }
+        run.join()
+
+        assertFalse(agent.state.value.isStreaming)
+        assertEquals(1, events.count { it is AgentEvent.AgentEnd })
+        assertEquals(1, events.count { it is AgentEvent.TurnEnd })
+        assertEquals(
+            listOf(assistant()),
+            agent.state.value.messages.filterIsInstance<AssistantMessage>()
+        )
+        assertEquals(AgentEvent.AgentEnd(agent.state.value.messages), events.last())
+    }
+
+    @Test
+    fun `prompt rethrows provider cancellation after committing the aborted partial`() = runTest {
+        val cancelled = CancellationException("provider cancelled")
+        val partial = assistant("", stopReason = StopReason.PENDING)
+        val streamFn = StreamFn { _, _, _ ->
+            flow {
+                emit(AssistantMessageEvent.Start(partial))
+                emit(AssistantMessageEvent.TextDelta(0, "partial"))
+                throw cancelled
+            }
+        }
+        val agent = Agent(model, streamFn = streamFn)
+        val events = mutableListOf<AgentEvent>()
+        agent.attachEventSink { events.add(it) }
+
+        val failure = assertFailsWith<CancellationException> {
+            agent.prompt(listOf(UserMessage.ofText("hi")))
+        }
+
+        // Coroutine stack-trace recovery may wrap the exception at await().
+        assertTrue(generateSequence<Throwable>(failure) { it.cause }.any { it === cancelled })
+        val state = agent.state.value
+        val aborted = state.messages.filterIsInstance<AssistantMessage>().single()
+        assertEquals(StopReason.ABORTED, aborted.stopReason)
+        assertEquals(listOf(TextContent("partial")), aborted.content)
+        assertEquals(
+            AgentEvent.AgentEnd(state.messages),
+            events.filterIsInstance<AgentEvent.AgentEnd>().single()
+        )
+        assertEquals(AgentEvent.TurnEnd(aborted), events[events.lastIndex - 1])
+        assertFalse(state.isStreaming)
+    }
+
+    @Test
+    fun `unterminated tool stream fails the run without executing the partial call`() = runTest {
+        var executions = 0
+        val tool = object : AgentTool {
+            override val definition = Tool("test_tool", "test tool", buildJsonObject {})
+            override val label = definition.name
+
+            override suspend fun execute(
+                toolCallId: String,
+                arguments: JsonObject,
+                onUpdate: AgentToolUpdateCallback
+            ): AgentToolResult {
+                executions++
+                return AgentToolResult(emptyList(), terminate = true)
+            }
+        }
+        val call = ToolCall("c1", tool.definition.name, buildJsonObject {})
+        val partial = assistant(stopReason = StopReason.PENDING).copy(content = listOf(call))
+        val agent = agent(
+            tools = listOf(tool),
+            streamFn = StreamFn { _, _, _ ->
+                flowOf(
+                    AssistantMessageEvent.Start(partial),
+                    AssistantMessageEvent.ToolCallStart(0, partial),
+                    AssistantMessageEvent.ToolCallDelta(0, "{}")
+                )
+            }
+        )
+        val events = mutableListOf<AgentEvent>()
+        agent.attachEventSink { events.add(it) }
+
+        agent.prompt(listOf(UserMessage.ofText("hi")))
+
+        assertEquals(0, executions)
+        assertTrue(events.none { it is AgentEvent.ToolExecutionStart })
+        val failure = agent.state.value.messages.filterIsInstance<AssistantMessage>().single()
+        assertEquals(StopReason.ERROR, failure.stopReason)
+        assertEquals("Assistant stream ended without a terminal event", failure.errorMessage)
+        assertEquals(AgentEvent.TurnEnd(failure), events[events.lastIndex - 1])
+        assertEquals(AgentEvent.AgentEnd(listOf(failure)), events.last())
         assertFalse(agent.state.value.isStreaming)
     }
 

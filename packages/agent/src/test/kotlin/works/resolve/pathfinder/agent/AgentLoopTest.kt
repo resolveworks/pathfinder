@@ -1,5 +1,6 @@
 package works.resolve.pathfinder.agent
 
+import kotlin.test.assertFailsWith
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -18,6 +19,7 @@ import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import works.resolve.pathfinder.ai.AssistantMessage
@@ -254,24 +256,22 @@ class AgentLoopTest {
     }
 
     @Test
-    fun `terminal event cancels upstream and first terminal wins`() = runTest {
+    fun `first terminal wins and upstream cleanup finishes before the message commits`() = runTest {
         val final = assistant("done")
-        val secondTerminal = assistant("second")
-        var upstreamCancelled = false
-        var eventsAfterTerminal = 0
+        val lateError = assistant(stopReason = StopReason.ERROR, errorMessage = "late error")
+        var cleanedUp = false
+        var continuedPastTerminal = false
         val streamFn = StreamFn { _, _, _ ->
             flow {
                 emit(AssistantMessageEvent.Start(assistant("")))
                 emit(AssistantMessageEvent.TextDelta(0, "done"))
-                emit(AssistantMessageEvent.Done(StopReason.STOP, final))
                 try {
-                    awaitCancellation()
-                } catch (e: CancellationException) {
-                    upstreamCancelled = true
-                    throw e
+                    emit(AssistantMessageEvent.Done(StopReason.STOP, final))
+                    continuedPastTerminal = true
+                    emit(AssistantMessageEvent.Error(StopReason.ERROR, lateError))
+                } finally {
+                    cleanedUp = true
                 }
-                eventsAfterTerminal++
-                emit(AssistantMessageEvent.Done(StopReason.STOP, secondTerminal))
             }
         }
 
@@ -280,7 +280,12 @@ class AgentLoopTest {
             listOf(UserMessage.ofText("q")),
             AgentContext(messages = emptyList()),
             AgentLoopConfig(model, streamFn = streamFn)
-        ) { events.add(it) }
+        ) { event ->
+            if (event is AgentEvent.MessageEnd && event.message is AssistantMessage) {
+                assertTrue(cleanedUp)
+            }
+            events.add(event)
+        }
 
         assertEquals(
             listOf(
@@ -290,8 +295,7 @@ class AgentLoopTest {
             ),
             typeLabels(events)
         )
-        assertTrue("upstream must be cancelled after the first terminal event", upstreamCancelled)
-        assertEquals(0, eventsAfterTerminal)
+        assertFalse(continuedPastTerminal)
         assertEquals(final, (events[6] as AgentEvent.MessageEnd).message)
         assertEquals(final, result[1])
     }
@@ -1534,85 +1538,87 @@ class AgentLoopTest {
     }
 
     @Test
-    fun `stream completing without a terminal event finalizes the materialized partial`() =
-        runTest {
-            val streamFn = StreamFn { _, _, _ ->
-                flowOf(
-                    AssistantMessageEvent.Start(assistant("")),
-                    AssistantMessageEvent.TextDelta(0, "partial ")
-                )
+    fun `unterminated streams fail without committing an assistant`() = runTest {
+        for (providerEvents in listOf(
+            emptyList(),
+            listOf(
+                AssistantMessageEvent.Start(assistant("", stopReason = StopReason.PENDING)),
+                AssistantMessageEvent.TextDelta(0, "partial ")
+            )
+        )) {
+            val events = mutableListOf<AgentEvent>()
+            val prompt = UserMessage.ofText("q")
+            val failure = assertFailsWith<IllegalStateException> {
+                runAgentLoop(
+                    listOf(prompt),
+                    AgentContext(messages = emptyList()),
+                    AgentLoopConfig(
+                        model,
+                        streamFn = StreamFn { _, _, _ ->
+                            flowOf(*providerEvents.toTypedArray())
+                        }
+                    )
+                ) { events.add(it) }
             }
 
-            val events = mutableListOf<AgentEvent>()
-            val result = runAgentLoop(
-                listOf(UserMessage.ofText("q")),
-                AgentContext(messages = emptyList()),
-                AgentLoopConfig(model, streamFn = streamFn)
-            ) { events.add(it) }
-
-            val finalized = result.last() as AssistantMessage
-            assertEquals("partial ", (finalized.content.single() as TextContent).text)
-            val finalizedEnd = events.filterIsInstance<AgentEvent.MessageEnd>().last()
-            assertEquals(finalized, finalizedEnd.message)
-            val finalizedTurnEnd = events.filterIsInstance<AgentEvent.TurnEnd>().single()
-            assertEquals(finalized, finalizedTurnEnd.message)
-            assertTrue(events.last() is AgentEvent.AgentEnd)
-
-            // A stream that never started finalizes the pre-allocated empty output.
-            val emptyEvents = mutableListOf<AgentEvent>()
-            val emptyResult = runAgentLoop(
-                listOf(UserMessage.ofText("q")),
-                AgentContext(messages = emptyList()),
-                AgentLoopConfig(model, streamFn = StreamFn { _, _, _ -> flowOf() })
-            ) { emptyEvents.add(it) }
-
-            val empty = emptyResult.last() as AssistantMessage
-            assertTrue(empty.content.isEmpty())
-            assertEquals(model.api, empty.api)
-            assertEquals(model.provider, empty.provider)
-            assertEquals(model.id, empty.model)
+            assertEquals("Assistant stream ended without a terminal event", failure.message)
             assertEquals(
-                listOf(
-                    "AgentStart",
-                    "TurnStart",
-                    "MessageStart",
-                    "MessageEnd", // prompt
-                    "MessageStart",
-                    "MessageEnd", // empty assistant
-                    "TurnEnd",
-                    "AgentEnd"
-                ),
-                typeLabels(emptyEvents)
+                listOf(AgentEvent.MessageEnd(prompt)),
+                events.filterIsInstance<AgentEvent.MessageEnd>()
             )
+            assertTrue(events.none { it is AgentEvent.TurnEnd || it is AgentEvent.AgentEnd })
         }
+    }
 
     @Test
-    fun `stream completing without a terminal event materializes partial tool arguments`() =
-        runTest {
-            val scaffold = toolCallAssistant(
-                ToolCall("c1", "my_tool", buildJsonObject {}),
-                stopReason = StopReason.ABORTED
-            )
-            val streamFn = StreamFn { _, _, _ ->
-                flowOf(
-                    AssistantMessageEvent.Start(scaffold),
-                    AssistantMessageEvent.ToolCallDelta(0, "{\"a\":\""),
-                    AssistantMessageEvent.ToolCallDelta(0, "x\"}")
-                )
+    fun `cancellation salvages only unfinished tool arguments`() = runTest {
+        val tool = FakeTool()
+        val first = ToolCall("c1", tool.definition.name, buildJsonObject {})
+        val second = ToolCall("c2", tool.definition.name, buildJsonObject {})
+        val finished = first.copy(arguments = buildJsonObject { put("a", "replacement") })
+        val scaffold = toolCallAssistant(first, second, stopReason = StopReason.PENDING)
+        val boundary = scaffold.copy(content = listOf(finished, second))
+        val cancelled = CancellationException("provider cancelled")
+        val streamFn = StreamFn { _, _, _ ->
+            flow {
+                emit(AssistantMessageEvent.Start(scaffold))
+                emit(AssistantMessageEvent.ToolCallDelta(0, "{\"a\":\"stale\"}"))
+                emit(AssistantMessageEvent.ToolCallDelta(1, "{\"b\":\""))
+                emit(AssistantMessageEvent.ToolCallEnd(0, finished, boundary))
+                emit(AssistantMessageEvent.ToolCallDelta(1, "unfinished"))
+                throw cancelled
             }
-
-            val result = runAgentLoop(
-                listOf(UserMessage.ofText("q")),
-                AgentContext(messages = emptyList()),
-                AgentLoopConfig(model, streamFn = streamFn)
-            ) {}
-
-            val finalized = result.last() as AssistantMessage
-            assertEquals(
-                listOf(ToolCall("c1", "my_tool", buildJsonObject { put("a", "x") })),
-                finalized.content
-            )
         }
+        val prompt = UserMessage.ofText("q")
+        val events = mutableListOf<AgentEvent>()
+        val failure = assertFailsWith<CancellationException> {
+            runAgentLoop(
+                listOf(prompt),
+                toolContext(tool),
+                AgentLoopConfig(model, streamFn = streamFn)
+            ) {
+                events.add(it)
+            }
+        }
+
+        assertSame(cancelled, failure)
+        val aborted = events.filterIsInstance<AgentEvent.TurnEnd>().single().message
+        assertEquals(StopReason.ABORTED, aborted.stopReason)
+        assertEquals(
+            listOf(
+                finished,
+                second.copy(
+                    arguments = buildJsonObject {
+                        put("b", "unfinished")
+                    }
+                )
+            ),
+            aborted.content
+        )
+        assertEquals(AgentEvent.MessageEnd(aborted), events[events.lastIndex - 2])
+        assertEquals(AgentEvent.AgentEnd(listOf(prompt, aborted)), events.last())
+        assertTrue(tool.executedCalls.isEmpty())
+    }
 
     @Test
     fun `assistant prompt is declared and emitted like any other message`() = runTest {

@@ -13,9 +13,10 @@ import works.resolve.pathfinder.ai.TranscriptContext
  * declarations are carried by the transcript's system messages, never by a
  * separate `systemPrompt`/`tools` context field.
  *
- * Must not throw for request/model/runtime failures — failures are encoded in
- * the returned flow via a terminal [AssistantMessageEvent.Error]. The returned
- * flow is collected exactly once per assistant turn.
+ * Must emit a terminal [AssistantMessageEvent.Done] or [AssistantMessageEvent.Error]
+ * unless cancelled. Request failures are encoded as Error events; coroutine
+ * cancellation propagates unchanged. The loop collects once and stops at the
+ * first terminal event, so upstream cleanup must not depend on emit returning.
  */
 fun interface StreamFn {
     fun stream(

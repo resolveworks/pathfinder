@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -13,7 +14,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -100,8 +100,8 @@ class Agent(
     @Volatile
     private var activeJob: Job? = null
 
-    /** Set by the AgentEnd reduction; read by [prompt] to skip synthesized lifecycle for aborts the loop already terminated. */
-    private var sawAgentEnd = false
+    /** Set once AgentEnd delivery finishes; cancellation then needs no synthesized lifecycle. */
+    private var deliveredAgentEnd = false
 
     /** pi's steeringQueue: messages injected after the current assistant turn. */
     private val steeringQueue = PendingMessageQueue(steeringMode)
@@ -308,7 +308,7 @@ class Agent(
         messages: List<Message>,
         skipInitialSteeringPoll: Boolean
     ) {
-        sawAgentEnd = false
+        deliveredAgentEnd = false
 
         try {
             // Start-of-run snapshot: setter calls during the run affect only
@@ -350,18 +350,12 @@ class Agent(
                 // Lazily started so that activeJob is published before the
                 // job can run anything: an abort() that fires as soon as the
                 // state reports isStreaming is guaranteed to reach this job.
-                val job = launch(start = CoroutineStart.LAZY) {
+                val job = async(start = CoroutineStart.LAZY) {
                     runAgentLoop(messages, contextSnapshot, config) { event -> processEvent(event) }
                 }
                 activeJob = job
                 reduce { it.copy(isStreaming = true, streamingMessage = null, errorMessage = null) }
-                job.start()
-
-                job.join()
-                if (job.isCancelled) {
-                    // Aborted via abort(): surface as cancellation to the caller.
-                    throw CancellationException("Prompt aborted")
-                }
+                job.await()
             }
         } catch (e: CancellationException) {
             // Abort adaptation: pi's loop always completes its terminal
@@ -369,7 +363,7 @@ class Agent(
             // resolves; this port rethrows, so the synthesized lifecycle
             // covers only cancellations the loop could not terminate itself
             // (for example during a run's first emits).
-            if (!sawAgentEnd) {
+            if (!deliveredAgentEnd) {
                 withContext(NonCancellable) { handleRunFailure(aborted = true) }
             }
             throw e
@@ -453,7 +447,7 @@ class Agent(
         synchronized(lock) {
             val job = activeJob ?: return
             abortRequested = true
-            job.cancel()
+            job.cancel(CancellationException("Prompt aborted"))
         }
     }
 
@@ -580,13 +574,11 @@ class Agent(
                 if (message != null) reduce { it.copy(errorMessage = message) }
             }
 
-            is AgentEvent.AgentEnd -> {
-                sawAgentEnd = true
-                reduce { it.copy(streamingMessage = null) }
-            }
+            is AgentEvent.AgentEnd -> reduce { it.copy(streamingMessage = null) }
         }
         _events.emit(event)
         eventSink(event)
+        if (event is AgentEvent.AgentEnd) deliveredAgentEnd = true
     }
 
     private fun reduce(reducer: (AgentState) -> AgentState) {

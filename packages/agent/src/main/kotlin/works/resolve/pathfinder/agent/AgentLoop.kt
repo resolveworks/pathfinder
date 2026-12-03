@@ -9,11 +9,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -35,7 +36,6 @@ import works.resolve.pathfinder.ai.toThinkingLevelOrNull
 import works.resolve.pathfinder.ai.utils.ClientAttributionSetting
 import works.resolve.pathfinder.ai.utils.ClientIdentity
 import works.resolve.pathfinder.ai.utils.PATHFINDER_ATTRIBUTION
-import works.resolve.pathfinder.ai.utils.ToolCallArgumentsStream
 import works.resolve.pathfinder.ai.utils.ToolStateChanges
 import works.resolve.pathfinder.ai.utils.getCurrentTools
 import works.resolve.pathfinder.ai.utils.getToolStateChanges
@@ -193,7 +193,7 @@ private suspend fun runLoop(
             }
             pendingMessages = emptyList()
 
-            val message = streamAssistantResponse(
+            val (message, streamCancellation) = streamAssistantResponse(
                 llmContext = normalizeContext(Context(messages = llmMessages.toList())),
                 config = config,
                 emit = emit
@@ -204,12 +204,13 @@ private suspend fun runLoop(
             if (message.stopReason == StopReason.ERROR ||
                 message.stopReason == StopReason.ABORTED
             ) {
-                // The ABORTED case runs in an already-cancelled coroutine; the
-                // terminal events must still be delivered.
+                // An aborted stream can reach this tail with a cancelled job.
                 withContext(NonCancellable) {
                     emit(AgentEvent.TurnEnd(message))
                     emit(AgentEvent.AgentEnd(newMessages.toList()))
                 }
+                if (streamCancellation != null) throw streamCancellation
+                currentCoroutineContext().ensureActive()
                 return
             }
 
@@ -312,7 +313,9 @@ private suspend fun runLoop(
         break
     }
 
-    emit(AgentEvent.AgentEnd(newMessages.toList()))
+    // The awaited AgentEnd sink is part of run settlement, even if the run is aborted here.
+    withContext(NonCancellable) { emit(AgentEvent.AgentEnd(newMessages.toList())) }
+    currentCoroutineContext().ensureActive()
 }
 
 /**
@@ -466,156 +469,87 @@ private fun withToolChanges(message: SystemMessage, changes: ToolStateChanges): 
         toolsRemoved = changes.toolsRemoved.ifEmpty { null }
     )
 
-/**
- * Streams one assistant response, folding provider events into message
- * lifecycle events. The provider stream is created and collected exactly
- * once per turn.
- *
- * Like pi — whose loop returns via `response.result()` at the terminal event
- * without draining the source — collection stops at the first terminal
- * Done/Error event. Cancellation mid-stream finalizes the accumulated
- * partial the way pi's providers do (their catch block pushes the finalized
- * output as the terminal error event; here the provider flow rethrows the
- * cancellation, so the loop folds the deltas since the last boundary
- * snapshot and finalizes the partial itself): stopReason ABORTED,
- * errorMessage set, partial content preserved.
- *
- * The terminal break cancels a child collector rather than using a
- * truncation operator: the break must carry the terminal message out of
- * the fold, and cancelling — unlike operator truncation, which aborts the
- * source mid-emission — lets the provider flow observe cancellation at its
- * next suspension point, the pinned upstream contract.
- */
+private data class AssistantResponse(
+    val message: AssistantMessage,
+    val cancellation: CancellationException?
+)
+
 private suspend fun streamAssistantResponse(
     llmContext: TranscriptContext,
     config: AgentLoopConfig,
     emit: suspend (AgentEvent) -> Unit
-): AssistantMessage {
-    val response = config.streamFn.stream(
-        config.model,
-        llmContext,
-        config.options.copy(
-            identity = mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity)
-        )
-    )
-
+): AssistantResponse {
     var started = false
     val fold = AssistantStreamFold()
     var finalMessage: AssistantMessage? = null
-
-    try {
-        coroutineScope {
-            launch {
-                response.collect { event ->
-                    when (event) {
-                        is AssistantMessageEvent.Start -> {
-                            started = true
-                            fold.onBoundary(event.partial)
-                            emit(AgentEvent.MessageStart(event.partial))
-                        }
-
-                        is AssistantMessageEvent.Boundary -> {
-                            if (started) {
-                                fold.onBoundary(event.partial)
-                                emit(AgentEvent.MessageUpdate(event))
-                            }
-                        }
-
-                        is AssistantMessageEvent.TextDelta -> {
-                            if (started) {
-                                fold.appendText(event.contentIndex, event.delta)
-                                emit(AgentEvent.MessageUpdate(event))
-                            }
-                        }
-
-                        is AssistantMessageEvent.ThinkingDelta -> {
-                            if (started) {
-                                fold.appendThinking(event.contentIndex, event.delta)
-                                emit(AgentEvent.MessageUpdate(event))
-                            }
-                        }
-
-                        is AssistantMessageEvent.ToolCallDelta -> {
-                            if (started) {
-                                fold.appendToolArguments(event.contentIndex, event.delta)
-                                emit(AgentEvent.MessageUpdate(event))
-                            }
-                        }
-
-                        is AssistantMessageEvent.Done,
-                        is AssistantMessageEvent.Error
-                        -> {
-                            finalMessage = when (event) {
-                                is AssistantMessageEvent.Done -> event.message
-                                is AssistantMessageEvent.Error -> event.error
-                            }
-                            this@launch.cancel()
-                        }
-                    }
-                }
-            }.join()
-        }
-    } catch (cancellation: CancellationException) {
-        // pi's providers finalize the accumulated output on abort; with no
-        // events received the output is an empty message with the run's model
-        // metadata, exactly like pi's pre-allocated assistant output.
-        val aborted = (fold.materialize() ?: config.emptyAssistantMessage()).copy(
-            stopReason = StopReason.ABORTED,
-            errorMessage = ABORT_ERROR_MESSAGE,
-            thinkingLevel = config.requestedThinkingLevel()
+    var cancellation: CancellationException? = null
+    val message = try {
+        val response = config.streamFn.stream(
+            config.model,
+            llmContext,
+            config.options.copy(
+                identity = mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity)
+            )
         )
-        withContext(NonCancellable) {
-            if (!started) {
-                emit(AgentEvent.MessageStart(aborted))
+        // Unlike pi's EventStream, Flow has no separate result to await on exhaustion.
+        response.takeWhile { event ->
+            when (event) {
+                is AssistantMessageEvent.Done -> {
+                    finalMessage = event.message
+                    return@takeWhile false
+                }
+
+                is AssistantMessageEvent.Error -> {
+                    finalMessage = event.error
+                    return@takeWhile false
+                }
+
+                is AssistantMessageEvent.Start -> {
+                    started = true
+                    fold.onBoundary(event.partial)
+                    emit(AgentEvent.MessageStart(event.partial))
+                }
+
+                else -> if (started) {
+                    fold.onUpdate(event)
+                    emit(AgentEvent.MessageUpdate(event))
+                }
             }
-            emit(AgentEvent.MessageEnd(aborted))
-        }
-        return aborted
-    }
-    // pi falls back to `response.result()` when the source ends without a
-    // terminal event; the fold's materialized state is that result here, and
-    // a stream that never started finalizes the pre-allocated empty output.
-    val message = (finalMessage ?: fold.materialize() ?: config.emptyAssistantMessage()).copy(
-        thinkingLevel = config.requestedThinkingLevel()
-    )
+            true
+        }.collect()
+        currentCoroutineContext().ensureActive()
+        checkNotNull(finalMessage) { "Assistant stream ended without a terminal event" }
+    } catch (e: CancellationException) {
+        cancellation = e
+        // The provider rethrows on abort rather than delivering its partial as an Error event.
+        (finalMessage ?: fold.materialize() ?: config.emptyAssistantMessage()).copy(
+            stopReason = StopReason.ABORTED,
+            errorMessage = ABORT_ERROR_MESSAGE
+        )
+    }.copy(thinkingLevel = config.requestedThinkingLevel())
+
     suspend fun emitFinalMessage() {
         if (!started) emit(AgentEvent.MessageStart(message))
         emit(AgentEvent.MessageEnd(message))
     }
 
-    if (message.stopReason != StopReason.ERROR && message.stopReason != StopReason.ABORTED &&
-        message.content.any { it is ToolCall }
-    ) {
-        // A committed tool call must reach batch finalization even if message delivery suspends.
+    val committedToolCalls = message.stopReason != StopReason.ERROR &&
+        message.stopReason != StopReason.ABORTED && message.content.any { it is ToolCall }
+    if (cancellation != null || committedToolCalls) {
+        // Aborted streams and committed tool batches must reach turn finalization.
         withContext(NonCancellable) { emitFinalMessage() }
     } else {
         emitFinalMessage()
     }
-    return message
+    return AssistantResponse(message, cancellation)
 }
 
-/**
- * Folds a provider stream so an aborted run can still finalize the
- * accumulated partial (pi's providers do this themselves by pushing the
- * live output as the terminal error event; here cancellation propagates
- * out of the provider flow, so the loop materializes at its own boundary).
- *
- * Boundary snapshots are accurate as emitted: text/thinking content is the
- * base plus the deltas appended since the last boundary (providers append
- * those incrementally). Tool-call argument deltas are not plain text —
- * Google emits the complete arguments as a single redundant delta after a
- * complete start scaffold, while other providers stream JSON fragments — so
- * each content index keeps one [ToolCallArgumentsStream] across boundaries,
- * and materialize salvages every call's complete accumulated text with
- * [parseStreamingJson], replacing the scaffold's arguments whenever any
- * delta arrived. The stream's own snapshot lags while its copy credit is
- * exhausted, so the full text is parsed once here instead.
- */
+/** Boundary snapshots already include preceding text/thinking deltas. */
 private class AssistantStreamFold {
     private var boundary: AssistantMessage? = null
     private val textSinceBoundary = mutableMapOf<Int, StringBuilder>()
     private val thinkingSinceBoundary = mutableMapOf<Int, StringBuilder>()
-    private val toolArguments = mutableMapOf<Int, ToolCallArgumentsStream>()
+    private val toolArguments = mutableMapOf<Int, StringBuilder>()
 
     fun onBoundary(partial: AssistantMessage) {
         boundary = partial
@@ -623,16 +557,32 @@ private class AssistantStreamFold {
         thinkingSinceBoundary.clear()
     }
 
-    fun appendText(contentIndex: Int, delta: String) {
-        textSinceBoundary.getOrPut(contentIndex) { StringBuilder() }.append(delta)
-    }
+    fun onUpdate(event: AssistantMessageEvent) {
+        when (event) {
+            is AssistantMessageEvent.Boundary -> {
+                // The end snapshot can replace, rather than just finish, the streamed arguments.
+                if (event is AssistantMessageEvent.ToolCallEnd) {
+                    toolArguments.remove(
+                        event.contentIndex
+                    )
+                }
+                onBoundary(event.partial)
+            }
 
-    fun appendThinking(contentIndex: Int, delta: String) {
-        thinkingSinceBoundary.getOrPut(contentIndex) { StringBuilder() }.append(delta)
-    }
+            is AssistantMessageEvent.TextDelta ->
+                textSinceBoundary.getOrPut(event.contentIndex) {
+                    StringBuilder()
+                }.append(event.delta)
 
-    fun appendToolArguments(contentIndex: Int, delta: String) {
-        toolArguments.getOrPut(contentIndex) { ToolCallArgumentsStream() }.append(delta)
+            is AssistantMessageEvent.ThinkingDelta ->
+                thinkingSinceBoundary
+                    .getOrPut(event.contentIndex) { StringBuilder() }.append(event.delta)
+
+            is AssistantMessageEvent.ToolCallDelta ->
+                toolArguments.getOrPut(event.contentIndex) { StringBuilder() }.append(event.delta)
+
+            else -> Unit
+        }
     }
 
     fun materialize(): AssistantMessage? {
@@ -652,9 +602,9 @@ private class AssistantStreamFold {
 
                     is ToolCall ->
                         toolArguments[index]
-                            ?.let { stream ->
+                            ?.let {
                                 block.copy(
-                                    arguments = parseStreamingJson<JsonObject>(stream.text)
+                                    arguments = parseStreamingJson<JsonObject>(it.toString())
                                 )
                             }
                             ?: block
