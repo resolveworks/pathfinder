@@ -33,6 +33,26 @@ class ConstrainedSamplingTest {
     )
 
     @Test
+    fun `strict sampling rejects untyped properties but accepts a bare enum`() {
+        val parameters = Json.parseToJsonElement(
+            """{"type":"object","properties":{"scope":{"const":"all"}}}"""
+        )
+        val error = assertFailsWith<UnsupportedStrictJsonSchemaError> {
+            makeStrictJsonSchema(parameters)
+        }
+        assertEquals("schemas without a type are unsupported", error.message)
+
+        val withEnum = Json.parseToJsonElement(
+            """{"type":"object","properties":{"scope":{"enum":["all"]}},"required":["scope"]}"""
+        )
+        assertEquals(
+            """{"enum":["all"]}""",
+            makeStrictJsonSchema(withEnum)["properties"]!!
+                .jsonObject["scope"].toString()
+        )
+    }
+
+    @Test
     fun `derives strict provider schemas without changing tool definitions`() {
         val parameters = schema(
             """

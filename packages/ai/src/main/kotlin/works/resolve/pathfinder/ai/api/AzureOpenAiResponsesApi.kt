@@ -239,10 +239,10 @@ class AzureOpenAiResponsesApi(
 
             val response = retry.retryProviderRequest<TransportResponse>(
                 options.maxRetries,
-                options.maxRetryDelayMs
+                options.maxRetryDelayMs,
+                onErrorResponse = { options.onResponse?.invoke(it, model) }
             ) { transport.post(request) }
 
-            // Only runs for 2xx: the transport throws before this on non-2xx.
             options.onResponse?.invoke(
                 ProviderResponse(response.status, headersToRecord(response.headers)),
                 model

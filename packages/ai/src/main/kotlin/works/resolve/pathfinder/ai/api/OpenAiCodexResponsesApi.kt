@@ -91,18 +91,6 @@ import works.resolve.pathfinder.telemetry.TelemetryContext
  *   preserved without the attached diagnostic). The diagnostics field
  *   itself now exists ([AssistantMessage.diagnostics]) and is populated by
  *   the Anthropic adapter.
- * - pi flushes unterminated SSE frames at EOF (fix for pi #9047: a server
- *   closing the stream without a trailing blank line after the terminal
- *   event). SSE framing here is delegated to okhttp-sse, which never
- *   dispatches such a frame and fails the stream with an internal okio
- *   error instead — or, on an idle keep-alive connection, blocks the read
- *   indefinitely (verified against okhttp-sse 5.5.0 — see
- *   [works.resolve.pathfinder.ai.transport.OkHttpTransport] for the full
- *   characterization and the probe pinning it). This accepted
- *   transport-boundary divergence means the terminal
- *   event of a truncated Codex stream surfaces as a mid-stream transport
- *   failure (or a stall until the call is cancelled), never as the
- *   flushed terminal event.
  * - pi's Node session-lifecycle cleanup hook has no counterpart; the public
  *   close/reset API ([closeOpenAICodexWebSocketSessions]) plus the pool's
  *   idle TTL and max connection age own cleanup.
@@ -481,9 +469,10 @@ class OpenAICodexResponsesApi(
             // right after the terminal event cancels the HTTP call.
             emitAll(
                 response.events.transformWhile { event ->
-                    if (trimJsWhitespace(event.data) == "[DONE]") return@transformWhile true
+                    val data = trimJsWhitespace(event.data)
+                    if (data.isEmpty() || data == "[DONE]") return@transformWhile true
                     val parsed = try {
-                        responsesJson.parseToJsonElement(event.data)
+                        responsesJson.parseToJsonElement(data)
                     } catch (error: Exception) {
                         throw ProviderStreamException(
                             "Invalid Codex SSE JSON: ${error.message ?: error::class.simpleName}"

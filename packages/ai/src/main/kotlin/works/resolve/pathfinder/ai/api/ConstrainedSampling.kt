@@ -141,6 +141,12 @@ private fun makeJsonSchemaNodeStrict(
         }
     }
 
+    if (!schema.containsKey("type") && !schema.containsKey("anyOf") &&
+        !schema.containsKey("enum")
+    ) {
+        throw UnsupportedStrictJsonSchemaError("schemas without a type are unsupported")
+    }
+
     if (schema.containsKey("anyOf")) {
         val anyOf = schema["anyOf"]
         if (anyOf !is MutableList<*> || anyOf.isEmpty()) {

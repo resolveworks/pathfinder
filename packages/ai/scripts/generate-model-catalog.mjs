@@ -92,17 +92,17 @@ const PROVIDER_IDENTITY = {
 	opencode: { name: "OpenCode Zen", label: "OpenCode API key", envKey: "OPENCODE_API_KEY" },
 	"opencode-go": { name: "OpenCode Go", label: "OpenCode API key", envKey: "OPENCODE_API_KEY" },
 	openrouter: { name: "OpenRouter", label: "OpenRouter API key", envKey: "OPENROUTER_API_KEY" },
-	"qwen-token-plan": { name: "Qwen Token Plan", label: "Qwen Token Plan API key", envKey: "QWEN_TOKEN_PLAN_API_KEY" },
-	"qwen-token-plan-cn": { name: "Qwen Token Plan CN", label: "Qwen Token Plan CN API key", envKey: "QWEN_TOKEN_PLAN_CN_API_KEY" },
+	"qwen-token-plan": { name: "Qwen Token Plan Team", label: "Qwen Token Plan Team API key", envKey: "QWEN_TOKEN_PLAN_TEAM_API_KEY" },
+	"qwen-token-plan-cn": { name: "Qwen Token Plan Team CN", label: "Qwen Token Plan Team CN API key", envKey: "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY" },
 	"qwen-token-plan-individual": {
 		name: "Qwen Token Plan Individual",
 		label: "Qwen Token Plan Individual API key",
-		envKey: "QWEN_TOKEN_PLAN_API_KEY",
+		envKey: "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
 	},
 	"qwen-token-plan-individual-cn": {
 		name: "Qwen Token Plan Individual CN",
 		label: "Qwen Token Plan Individual CN API key",
-		envKey: "QWEN_TOKEN_PLAN_CN_API_KEY",
+		envKey: "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
 	},
 	together: { name: "Together", label: "Together API key", envKey: "TOGETHER_API_KEY" },
 	"vercel-ai-gateway": {

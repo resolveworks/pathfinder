@@ -385,15 +385,15 @@ class DefaultModelSelectionTest {
 
     @Test
     fun `openai defaults track current models`() {
-        assertEquals("gpt-6.1-sol", defaults["openai"])
-        assertEquals("gpt-6.1-sol", defaults["openai-codex"])
+        assertEquals("gpt-6.2-sol", defaults["openai"])
+        assertEquals("gpt-6.2-sol", defaults["openai-codex"])
         assertEquals("claude-opus-5-5", defaults["anthropic"])
         assertEquals("gemini-4-argon", defaults["google"])
     }
 
     @Test
     fun `provider defaults track current catalog models`() {
-        assertEquals("gpt-6.1-sol", defaults["azure"])
+        assertEquals("gpt-6.2-sol", defaults["azure"])
         assertEquals("gpt-6.1-sol", defaults["github-copilot"])
         assertEquals("nvidia/nemotron-3.5-super-vl-120b-a12b", defaults["nvidia"])
         assertEquals("accounts/fireworks/models/kimi-k3", defaults["fireworks"])
@@ -413,7 +413,7 @@ class DefaultModelSelectionTest {
         assertEquals("MiniMax-M3", defaults["minimax"])
         assertEquals("MiniMax-M3", defaults["minimax-cn"])
         assertEquals("gpt-oss-120b", defaults["cerebras"])
-        assertEquals("Ring-2.6-1T", defaults["ant-ling"])
+        assertEquals("Ling-3.1-flash", defaults["ant-ling"])
     }
 
     @Test
@@ -424,10 +424,10 @@ class DefaultModelSelectionTest {
         assertEquals("zai-org/GLM-5.3", defaults["baseten"])
         assertEquals("kimi-k2.7-code", defaults["moonshotai"])
         assertEquals("kimi-k2.7-code", defaults["moonshotai-cn"])
-        assertEquals("kimi-k2.7-code", defaults["opencode"])
-        assertEquals("@cf/moonshotai/kimi-k2.7-code", defaults["cloudflare-workers-ai"])
+        assertEquals("kimi-k3.1-pro", defaults["opencode"])
+        assertEquals("@cf/zai-org/glm-5.3", defaults["cloudflare-workers-ai"])
         assertEquals(
-            "workers-ai/@cf/moonshotai/kimi-k2.7-code",
+            "workers-ai/@cf/zai-org/glm-5.3",
             defaults["cloudflare-ai-gateway"]
         )
         assertEquals("qwen3.8-max", defaults["qwen-token-plan"])

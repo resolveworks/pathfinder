@@ -1,6 +1,5 @@
 package works.resolve.pathfinder.ai.transport
 
-import java.util.Collections
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -46,7 +45,7 @@ class OkHttpTransportTest {
             assertEquals("text/event-stream", response.header("Content-Type"))
             response.events.toList()
         }
-        assertEquals(listOf(SseEvent("""{"a":1}"""), SseEvent("[DONE]")), events)
+        assertEquals(listOf("""{"a":1}""", "[DONE]"), events.map { it.data })
 
         val recorded = server.takeRequest()
         assertEquals("/v1/chat/completions", recorded.path)
@@ -58,9 +57,9 @@ class OkHttpTransportTest {
     }
 
     @Test
-    fun `multiline and fragmented sse data is handled by okhttp-sse`() {
+    fun `reads multiline fragmented UTF-8 SSE with mixed delimiters`() {
         val server = MockWebServer()
-        val body = ": comment\ndata: line1\ndata: line2\n\ndata: second\n\n"
+        val body = "\uFEFF: comment\revent: update\r\ndata: å🌱\ndata: line2\r\rdata: second\n\n"
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -69,7 +68,17 @@ class OkHttpTransportTest {
         )
         server.start()
         val events = runBlocking { transport().post(request(server)).events.toList() }
-        assertEquals(listOf(SseEvent("line1\nline2"), SseEvent("second")), events)
+        assertEquals(
+            listOf(
+                SseEvent(
+                    "å🌱\nline2",
+                    "update",
+                    listOf(": comment", "event: update", "data: å🌱", "data: line2")
+                ),
+                SseEvent("second", raw = listOf("data: second"))
+            ),
+            events
+        )
         server.shutdown()
     }
 
@@ -131,7 +140,7 @@ class OkHttpTransportTest {
         runBlocking {
             val response = transport().post(request(server))
             val first = withTimeout(5_000) { response.events.first() }
-            assertEquals(SseEvent("one"), first)
+            assertEquals("one", first.data)
             val remaining = withTimeout(2_000) { response.events.toList() }
             assertTrue(remaining.isEmpty(), "stream must be closed after collection stops")
         }
@@ -215,96 +224,49 @@ class OkHttpTransportTest {
         server.shutdown()
     }
 
-    /**
-     * Probe (E1 drift, pi #9047 class): what does okhttp-sse do with a
-     * terminal SSE frame whose `data:` line is never terminated by a
-     * newline? pi's adapters flush the residual buffer at EOF and dispatch
-     * the frame. okhttp-sse 5.5.0 never dispatches it, and how the stream
-     * breaks is timing- and environment-dependent: either its reader throws
-     * an internal okio `IllegalArgumentException("byteCount < 0: -1")` —
-     * surfaced by this transport as a mid-stream [NetworkException] failure
-     * of the event flow — or the read blocks on the open connection until
-     * OkHttp's client-level readTimeout fires (okhttp-sse cancels the
-     * per-call call timeout before reading, but not the read timeout). Both
-     * modes were verified against okhttp-sse 5.5.0: the crash via a
-     * standalone JVM reproduction, the stall via OkHttp's readTimeout. This
-     * test bounds collection below the default 10 s readTimeout, so it pins
-     * the one stable property — the truncated terminal event is never
-     * dispatched and the flow never completes cleanly. This is the accepted
-     * transport-boundary divergence (see the OkHttpTransport KDoc). If this
-     * test ever fails, okhttp changed truncated-frame handling and the
-     * divergence note should be revisited.
-     */
     @Test
-    fun `unterminated terminal sse frame never dispatches nor completes cleanly`() {
-        val server = MockWebServer()
-        server.enqueue(
-            MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "text/event-stream")
-                .setBody("data: {\"a\":1}\n\ndata: [DONE]")
-                .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
-        )
-        server.start()
-        val events = mutableListOf<SseEvent>()
-        val failure = runBlocking {
-            try {
-                withTimeout(2_000) {
-                    transport().post(request(server)).events.collect { events.add(it) }
-                }
-                null
-            } catch (error: Exception) {
-                error
+    fun `clean EOF flushes an unterminated terminal SSE frame`() {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().setChunkedBody("data: one\n\nevent: terminal\rdata: [DONE]", 1)
+            )
+            val events = runBlocking {
+                withTimeout(2_000) { transport().post(request(server)).events.toList() }
             }
+            assertEquals(listOf("one", "[DONE]"), events.map { it.data })
+            assertEquals("terminal", events.last().name)
         }
-        // The terminated frame dispatches; the truncated terminal frame never
-        // does — the flow must fail (okhttp-sse internal error) or stall
-        // (timeout) rather than complete as a clean stream end.
-        assertEquals(listOf(SseEvent("""{"a":1}""")), events)
-        assertNotNull(
-            failure,
-            "truncated frame was flushed and dispatched — revisit the divergence notes"
-        )
-        server.shutdown()
     }
 
-    /**
-     * Regression (square/okhttp#9038 crash class): once okhttp-sse starts
-     * streaming, OkHttp 5 replaces the response body handed to
-     * [okhttp3.sse.EventSourceListener] callbacks with a stripped one that
-     * throws IllegalStateException on read. Cancelling a live stream used to
-     * hit that path in onFailure, crashing the OkHttp dispatcher thread. The
-     * throttled long body guarantees the reader is blocked mid-stream when
-     * the collector cancels, so the failure is delivered with the stripped
-     * response; the transport must fail without touching it.
-     */
     @Test
-    fun `cancelling mid-stream never reads okhttp-sse's stripped response body`() {
-        val uncaught = Collections.synchronizedList(mutableListOf<Throwable>())
-        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught.add(e) }
-        val server = MockWebServer()
-        try {
+    fun `provider timeout stops at headers and does not limit reads`(): Unit = runBlocking {
+        MockWebServer().use { server ->
             server.enqueue(
-                MockResponse()
-                    .setResponseCode(200)
-                    .setHeader("Content-Type", "text/event-stream")
-                    .setBody("data: x\n\n".repeat(512))
-                    .throttleBody(16, 100, TimeUnit.MILLISECONDS)
+                MockResponse().setBody("data: ok\n\n").setBodyDelay(750, TimeUnit.MILLISECONDS)
             )
-            server.start()
-            runBlocking {
-                val response = transport().post(request(server))
-                val first = withTimeout(5_000) { response.events.first() }
-                assertEquals(SseEvent("x"), first)
-                // first() cancelled the collection; give the dispatcher thread
-                // time to observe the cancel and run the failure callback.
-                Thread.sleep(1_000)
+            val response = transport().post(request(server).copy(timeoutMs = 500))
+            assertEquals("ok", response.events.first().data)
+
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            assertFailsWith<NetworkException> {
+                withTimeout(2_000) { transport().post(request(server).copy(timeoutMs = 100)) }
             }
-            assertTrue(uncaught.isEmpty(), "listener threw on the OkHttp thread: $uncaught")
-        } finally {
-            Thread.setDefaultUncaughtExceptionHandler(previousHandler)
-            server.shutdown()
         }
     }
+
+    @Test
+    fun `ending collection early cancels a throttled body instead of waiting for EOF`() =
+        runBlocking {
+            MockWebServer().use { server ->
+                server.enqueue(
+                    MockResponse().setBody(
+                        "data: x\n\n".repeat(512)
+                    ).throttleBody(16, 50, TimeUnit.MILLISECONDS)
+                )
+                assertEquals(
+                    "x",
+                    withTimeout(2_000) { transport().post(request(server)).events.first().data }
+                )
+            }
+        }
 }

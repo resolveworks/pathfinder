@@ -490,7 +490,7 @@ private data class CompatDto(
                 parsePromptCacheKeyMode(it, where)
             } ?: PromptCacheKeyMode.AUTO,
             supportsLongCacheRetention = supportsLongCacheRetention ?: true,
-            supportsStrictMode = supportsStrictMode ?: true,
+            supportsStrictMode = supportsStrictMode ?: false,
             supportsOpenAIGrammarTools = supportsOpenAIGrammarTools ?: false,
             supportsMidConvoSystemMessages = supportsMidConvoSystemMessages ?: false,
             supportsMidConvoToolAdditions = supportsMidConvoToolAdditions ?: false,

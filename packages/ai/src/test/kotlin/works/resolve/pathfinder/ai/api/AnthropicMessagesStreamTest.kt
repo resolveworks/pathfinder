@@ -1480,7 +1480,7 @@ class AnthropicMessagesStreamTest {
     fun `thinking off sends disabled for budget and adaptive models and omits it when off is null`() =
         runTest {
             val catalog = realAsset()
-            val budget = catalog.getModel("anthropic", "claude-sonnet-4-5")!!
+            val budget = catalog.getModel("anthropic", "claude-haiku-4-5")!!
             val adaptive = catalog.getModel("anthropic", "claude-opus-4-8")!!
             val offUnsupported = catalog.getModel("anthropic", "claude-fable-5")!!
 

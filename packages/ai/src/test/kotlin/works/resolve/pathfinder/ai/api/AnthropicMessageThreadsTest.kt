@@ -421,7 +421,7 @@ class AnthropicMessageThreadsTest {
         val file = File("src/main/assets/models-catalog.json")
         val catalog = ProviderCatalog.parse(file.readText())
         for ((provider, id) in listOf(
-            "anthropic" to "claude-sonnet-4-5",
+            "anthropic" to "claude-haiku-4-5",
             "github-copilot" to "claude-haiku-4.5",
             "openrouter" to "~anthropic/claude-sonnet-latest"
         )) {

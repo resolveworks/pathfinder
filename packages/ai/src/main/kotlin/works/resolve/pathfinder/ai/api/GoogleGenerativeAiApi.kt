@@ -176,7 +176,10 @@ class GoogleGenerativeAiApi(
                             .toString().toByteArray(Charsets.UTF_8),
                         timeoutMs = options.timeoutMs,
                         maxRetries = options.maxRetries,
-                        maxRetryDelayMs = options.maxRetryDelayMs
+                        maxRetryDelayMs = options.maxRetryDelayMs,
+                        onErrorResponse = options.onResponse?.let { hook ->
+                            { response -> hook(response.copy(headers = emptyMap()), model) }
+                        }
                     )
                 )
             )
@@ -242,7 +245,8 @@ internal object GoogleStreamEngine {
         val timeoutMs: Long? = null,
         val maxRetries: Int = 0,
         val maxRetryDelayMs: Long =
-            works.resolve.pathfinder.ai.StreamOptions.DEFAULT_MAX_RETRY_DELAY_MS
+            works.resolve.pathfinder.ai.StreamOptions.DEFAULT_MAX_RETRY_DELAY_MS,
+        val onErrorResponse: (suspend (ProviderResponse) -> Unit)? = null
     ) {
         override fun toString(): String = "Plan(url=$url, headers=${headers.filterKeys {
             !it.equals("x-goog-api-key", true)
@@ -276,7 +280,8 @@ internal object GoogleStreamEngine {
             // and the shared policy honors them.)
             val response = retry.retryProviderRequest<TransportResponse>(
                 plan.maxRetries,
-                plan.maxRetryDelayMs
+                plan.maxRetryDelayMs,
+                onErrorResponse = plan.onErrorResponse
             ) {
                 transport.post(
                     TransportRequest(

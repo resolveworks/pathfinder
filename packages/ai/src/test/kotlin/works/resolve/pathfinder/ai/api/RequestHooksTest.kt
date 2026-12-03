@@ -129,16 +129,16 @@ class RequestHooksTest {
     }
 
     @Test
-    fun `completions onResponse is not invoked for non-2xx`() = runTest {
+    fun `completions onResponse reports non-2xx attempts`() = runTest {
         val transport = FakeTransport()
-        transport.enqueueError(500, "boom")
+        transport.enqueueError(400, "bad request")
         val responses = mutableListOf<ProviderResponse>()
         OpenAiCompletionsApi(transport, retry).streamSimple(
             works.resolve.pathfinder.ai.testing.TestCatalogs.GLM_5_2,
             normalizeContext(Context(messages = listOf(UserMessage.ofText("hi")))),
             SimpleStreamOptions(apiKey = "k", onResponse = { r, _ -> responses.add(r) })
         ).toList()
-        assertTrue(responses.isEmpty())
+        assertEquals(400, responses.single().status)
     }
 
     @Test
@@ -254,57 +254,72 @@ class RequestHooksTest {
     }
 
     @Test
-    fun `anthropic onResponse is not invoked for non-2xx`() = runTest {
+    fun `anthropic onResponse reports non-2xx attempts`() = runTest {
         val transport = FakeTransport()
-        transport.enqueueError(500, "boom")
+        transport.enqueueError(400, "bad request")
         val responses = mutableListOf<ProviderResponse>()
         AnthropicMessagesApi(transport, retry).streamSimple(
             claude,
             anthropicContext,
             SimpleStreamOptions(apiKey = "k", onResponse = { r, _ -> responses.add(r) })
         ).toList()
-        assertTrue(responses.isEmpty())
+        assertEquals(400, responses.single().status)
     }
 
+    private val gemini = Model(
+        id = "gemini-2.5-flash",
+        name = "gemini-2.5-flash",
+        api = "google-generative-ai",
+        provider = "google",
+        baseUrl = "",
+        reasoning = true,
+        input = listOf(InputModality.TEXT, InputModality.IMAGE),
+        contextWindow = 128_000,
+        maxTokens = 8_192
+    )
+
     @Test
-    fun `google onPayload fires, onResponse never fires, samplingParams are ignored`() = runTest {
-        val transport = FakeTransport()
-        transport.enqueueResponse(
-            sse(
-                """{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],
+    fun `google onPayload fires, successful response is not reported, samplingParams are ignored`() =
+        runTest {
+            val transport = FakeTransport()
+            transport.enqueueResponse(
+                sse(
+                    """{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],
                     "usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}"""
+                )
             )
-        )
-        val model = Model(
-            id = "gemini-2.5-flash",
-            name = "gemini-2.5-flash",
-            api = "google-generative-ai",
-            provider = "google",
-            baseUrl = "",
-            reasoning = true,
-            input = listOf(InputModality.TEXT, InputModality.IMAGE),
-            contextWindow = 128_000,
-            maxTokens = 8_192
-        )
-        val seen = mutableListOf<JsonObject>()
+            val seen = mutableListOf<JsonObject>()
+            val responses = mutableListOf<ProviderResponse>()
+            GoogleGenerativeAiApi(transport, retry).streamSimple(
+                gemini,
+                normalizeContext(Context(messages = listOf(UserMessage.ofText("hi")))),
+                SimpleStreamOptions(
+                    apiKey = "k",
+                    onPayload = { payload, _ ->
+                        seen.add(payload)
+                        null
+                    },
+                    onResponse = { r, _ -> responses.add(r) },
+                    samplingParams = mapOf("top_k" to JsonPrimitive(9))
+                )
+            ).toList()
+            assertEquals(bodyOf(transport), seen.single())
+            // The Google SDK only exposes rejected HTTP attempts to this hook.
+            assertTrue(responses.isEmpty())
+            assertNull(bodyOf(transport)["top_k"])
+        }
+
+    @Test
+    fun `google reports the status but not headers of a failed HTTP attempt`() = runTest {
+        val transport = FakeTransport()
+        transport.enqueueError(400, "bad request", mapOf("x-test" to listOf("present")))
         val responses = mutableListOf<ProviderResponse>()
         GoogleGenerativeAiApi(transport, retry).streamSimple(
-            model,
+            gemini,
             normalizeContext(Context(messages = listOf(UserMessage.ofText("hi")))),
-            SimpleStreamOptions(
-                apiKey = "k",
-                onPayload = { payload, _ ->
-                    seen.add(payload)
-                    null
-                },
-                onResponse = { r, _ -> responses.add(r) },
-                samplingParams = mapOf("top_k" to JsonPrimitive(9))
-            )
+            SimpleStreamOptions(apiKey = "k", onResponse = { response, _ -> responses += response })
         ).toList()
-        assertEquals(bodyOf(transport), seen.single())
-        // pi's google-generative-ai has no onResponse call site.
-        assertTrue(responses.isEmpty())
-        assertNull(bodyOf(transport)["top_k"])
+        assertEquals(listOf(ProviderResponse(400, emptyMap())), responses)
     }
 
     private val mistral = Model(

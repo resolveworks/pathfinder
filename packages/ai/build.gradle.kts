@@ -26,7 +26,6 @@ dependencies {
     implementation(project(":packages:telemetry"))
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.okhttp)
-    implementation(libs.okhttp.sse)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.zstd.jni) { artifact { type = "aar" } }
 

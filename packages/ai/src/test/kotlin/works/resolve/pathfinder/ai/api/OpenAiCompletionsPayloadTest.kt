@@ -48,6 +48,7 @@ import works.resolve.pathfinder.ai.utils.shortHash
 class OpenAiCompletionsPayloadTest {
 
     private val model = TestCatalogs.GLM_5_2
+    private val strictModel = model.copy(compat = model.compat.copy(supportsStrictMode = true))
     private val openaiModel = TestCatalogs.GPT_4O
     private val schema = Json.parseToJsonElement(
         """{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"""
@@ -530,7 +531,8 @@ class OpenAiCompletionsPayloadTest {
         val b = body(
             normalizeContext(
                 Context(messages = listOf(UserMessage.ofText("hi")), tools = listOf(tool))
-            )
+            ),
+            model = strictModel
         )
         val function = b["tools"]!!.jsonArray.single().jsonObject["function"]!!.jsonObject
         assertEquals(false, function["strict"]!!.jsonPrimitive.content.toBoolean())
@@ -568,7 +570,8 @@ class OpenAiCompletionsPayloadTest {
         val b = body(
             normalizeContext(
                 Context(messages = listOf(UserMessage.ofText("hi")), tools = listOf(tool))
-            )
+            ),
+            model = strictModel
         )
         val function = b["tools"]!!.jsonArray.single().jsonObject["function"]!!.jsonObject
         assertEquals(true, function["strict"]!!.jsonPrimitive.content.toBoolean())
@@ -599,7 +602,8 @@ class OpenAiCompletionsPayloadTest {
         val b = body(
             normalizeContext(
                 Context(messages = listOf(UserMessage.ofText("hi")), tools = listOf(tool))
-            )
+            ),
+            model = strictModel
         )
         val function = b["tools"]!!.jsonArray.single().jsonObject["function"]!!.jsonObject
         assertEquals(false, function["strict"]!!.jsonPrimitive.content.toBoolean())
@@ -622,7 +626,8 @@ class OpenAiCompletionsPayloadTest {
             body(
                 normalizeContext(
                     Context(messages = listOf(UserMessage.ofText("hi")), tools = listOf(tool))
-                )
+                ),
+                model = strictModel
             )
         }
         assertEquals(

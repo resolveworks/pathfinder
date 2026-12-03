@@ -732,7 +732,7 @@ class MistralConversationsApiTest {
     @Test
     fun `preserves raw finish reasons for provider error stops`() = runTest {
         for ((reason, message) in listOf(
-            "error" to "Provider stopped with: error (server error)",
+            "error" to "Provider stopped with: error",
             "unmapped_error" to "Provider stopped with: unmapped_error"
         )) {
             val transport = FakeTransport()

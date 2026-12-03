@@ -558,9 +558,9 @@ data class SimpleStreamOptions(
      */
     val onPayload: (suspend (payload: JsonObject, model: Model) -> JsonObject?)? = null,
     /**
-     * Invoked after HTTP response headers are received and before the body
-     * stream is consumed. Whether it fires for non-2xx responses is per
-     * adapter. Never included in toString().
+     * Observes HTTP responses, including failed retry attempts. Coverage and
+     * header availability depend on the adapter. Successful responses are
+     * reported before their body stream is consumed.
      */
     val onResponse: (suspend (response: ProviderResponse, model: Model) -> Unit)? = null,
     /**
@@ -753,7 +753,7 @@ data class OpenAiCompletionsCompat(
     val promptCacheKeyMode: PromptCacheKeyMode = PromptCacheKeyMode.AUTO,
     /** Whether `prompt_cache_retention: "24h"` is supported. */
     val supportsLongCacheRetention: Boolean = true,
-    val supportsStrictMode: Boolean = true,
+    val supportsStrictMode: Boolean = false,
     val supportsOpenAIGrammarTools: Boolean = false,
     /** Whether the exact model accepts system or developer messages after the conversation has started. Default: false; the generated model catalog enables it for verified models. */
     val supportsMidConvoSystemMessages: Boolean = false,

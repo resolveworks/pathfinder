@@ -44,6 +44,28 @@ class RetryTest {
     private val enabled = RetryPolicy(enabled = true, maxRetries = 3, baseDelayMs = 0)
 
     @Test
+    fun `retries transient native and proxy stream failures`() {
+        for (error in listOf(
+            "Provider finish_reason: error",
+            "Provider stopped with: error",
+            "Provider stopped with: MALFORMED_RESPONSE",
+            "Provider returned an empty response",
+            "The provider ended the response before it was complete.",
+            "Responses websocket connection limit reached",
+            "Cloudflare responded with 525",
+            "read ECONNRESET",
+            """{"type":"error","error":{"type":"api_error","message":"Unable to complete this request right now."}}"""
+        )) {
+            assertTrue(
+                Retry().isRetryableAssistantError(
+                    fauxAssistantMessage(stopReason = StopReason.ERROR, errorMessage = error)
+                ),
+                error
+            )
+        }
+    }
+
+    @Test
     fun `matches explicit provider retry guidance`() {
         val retry = Retry()
         assertTrue(

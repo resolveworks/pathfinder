@@ -23,7 +23,8 @@ private val OVERFLOW_PATTERNS = listOf(
     Regex("prompt (?:is )?too long", RegexOption.IGNORE_CASE), // Anthropic and z.ai token overflow
     Regex("prompt exceeds max length", RegexOption.IGNORE_CASE), // z.ai CN endpoint token overflow
     // Anthropic request byte-size overflow (HTTP 413)
-    Regex("request_too_large", RegexOption.IGNORE_CASE),
+    Regex("(?<![a-z0-9_])request_too_large(?![a-z0-9_])", RegexOption.IGNORE_CASE),
+    Regex("decoded body exceeds \\d+ bytes", RegexOption.IGNORE_CASE),
     Regex("input is too long for requested model", RegexOption.IGNORE_CASE), // Amazon Bedrock
     // OpenAI (Completions & Responses API)
     Regex("exceeds the context window", RegexOption.IGNORE_CASE),

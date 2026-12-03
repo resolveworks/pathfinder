@@ -49,7 +49,8 @@ data class TransportRequest(
 data class SseEvent(
     val data: String,
     /** SSE `event:` field name, when the server sent one. */
-    val name: String? = null
+    val name: String? = null,
+    val raw: List<String>? = null
 )
 
 data class TransportResponse(

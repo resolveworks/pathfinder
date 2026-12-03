@@ -432,7 +432,7 @@ class MistralConversationsApi(
         "stop" -> StopReason.STOP to null
         "length", "model_length" -> StopReason.LENGTH to null
         "tool_calls" -> StopReason.TOOL_USE to null
-        "error" -> StopReason.ERROR to "Provider stopped with: error (server error)"
+        "error" -> StopReason.ERROR to "Provider stopped with: error"
         else -> StopReason.ERROR to "Provider stopped with: $reason"
     }
 

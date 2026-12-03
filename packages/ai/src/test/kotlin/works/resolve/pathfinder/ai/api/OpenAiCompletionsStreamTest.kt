@@ -2057,9 +2057,9 @@ class OpenAiCompletionsStreamTest {
         return cached
     }
 
-    private fun cloudflareKimi() = realAsset()
+    private fun cloudflareGatewayModel() = realAsset()
         .getProvider("cloudflare-ai-gateway")!!
-        .model("workers-ai/@cf/moonshotai/kimi-k2.6")!!
+        .model("workers-ai/@cf/zai-org/glm-4.7-flash")!!
 
     private fun cloudflareEnv() = mapOf(
         "CLOUDFLARE_ACCOUNT_ID" to "account-id",
@@ -2074,7 +2074,7 @@ class OpenAiCompletionsStreamTest {
         )
         api(transport)
             .stream(
-                cloudflareKimi(),
+                cloudflareGatewayModel(),
                 normalizeContext(
                     Context(
                         systemPrompt = "You are helpful.",
@@ -2119,7 +2119,7 @@ class OpenAiCompletionsStreamTest {
         )
         api(transport)
             .stream(
-                cloudflareKimi(),
+                cloudflareGatewayModel(),
                 context,
                 OpenAiCompletionsOptions(
                     headers = mapOf(
@@ -2144,7 +2144,7 @@ class OpenAiCompletionsStreamTest {
         )
         api(transport)
             .stream(
-                cloudflareKimi(),
+                cloudflareGatewayModel(),
                 context,
                 OpenAiCompletionsOptions(
                     apiKey = "k",

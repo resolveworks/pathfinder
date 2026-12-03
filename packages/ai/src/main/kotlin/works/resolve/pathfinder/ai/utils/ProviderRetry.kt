@@ -5,6 +5,11 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.random.Random
 import kotlin.time.Clock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import works.resolve.pathfinder.ai.ProviderResponse
+import works.resolve.pathfinder.ai.headersToRecord
 import works.resolve.pathfinder.ai.transport.NetworkException
 import works.resolve.pathfinder.ai.transport.ProviderHttpException
 
@@ -29,6 +34,7 @@ class ProviderRetry(
         maxRetryDelayMs: Long,
         /** HTTP statuses that fail at once although the default policy would retry them. */
         noRetryStatuses: List<Int> = emptyList(),
+        onErrorResponse: (suspend (ProviderResponse) -> Unit)? = null,
         request: suspend () -> T
     ): T {
         var retriesRemaining = maxRetries
@@ -36,7 +42,13 @@ class ProviderRetry(
             try {
                 return request()
             } catch (error: Exception) {
-                if (error is kotlinx.coroutines.CancellationException) throw error
+                if (error is CancellationException) throw error
+                currentCoroutineContext().ensureActive()
+                if (error is ProviderHttpException) {
+                    onErrorResponse?.invoke(
+                        ProviderResponse(error.status, headersToRecord(error.headers))
+                    )
+                }
                 if (retriesRemaining <= 0 || !isRetryable(error)) throw error
                 if (error is ProviderHttpException && error.status in noRetryStatuses) {
                     throw error

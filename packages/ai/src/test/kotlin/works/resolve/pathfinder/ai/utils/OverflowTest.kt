@@ -46,6 +46,20 @@ class OverflowTest {
     )
 
     @Test
+    fun `detects request byte limits without matching longer error codes`() {
+        assertTrue(
+            isContextOverflow(
+                createErrorMessage("400 decoded body exceeds 50331648 bytes"),
+                128_000
+            )
+        )
+        assertTrue(isContextOverflow(createErrorMessage("type: request_too_large"), 128_000))
+        assertFalse(
+            isContextOverflow(createErrorMessage("metadata_request_too_large_for_field"), 128_000)
+        )
+    }
+
+    @Test
     fun `detects provider-independent request-size overflow`() {
         // The 413 pattern is provider-agnostic, so a Copilot-prefixed string and
         // a non-Copilot string cover both prefix branches; the bare forms cover

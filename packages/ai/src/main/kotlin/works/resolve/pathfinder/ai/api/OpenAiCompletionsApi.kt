@@ -272,13 +272,12 @@ class OpenAiCompletionsApi(
             // response starts the request is never retried.
             val response = retry.retryProviderRequest<TransportResponse>(
                 options.maxRetries,
-                options.maxRetryDelayMs
+                options.maxRetryDelayMs,
+                onErrorResponse = { options.onResponse?.invoke(it, model) }
             ) {
                 transport.post(request)
             }
 
-            // Only runs for 2xx: the transport throws ProviderHttpException
-            // on non-2xx before reaching this point.
             options.onResponse?.invoke(
                 ProviderResponse(response.status, headersToRecord(response.headers)),
                 model
@@ -1642,11 +1641,6 @@ object OpenAiCompletionsPayload {
         return JsonObject(mapOf("role" to JsonPrimitive("assistant")) + assistant)
     }
 
-    /**
-     * pi's supportsStrictMode is tri-state (`!== false`, undefined means
-     * supported); [OpenAiCompletionsCompat.supportsStrictMode] is a non-null
-     * Boolean defaulting to true, so it is passed through directly.
-     */
     private fun convertTool(tool: Tool, compat: OpenAiCompletionsCompat): JsonObject {
         val grammar = resolveGrammarConstrainedSampling(tool, compat.supportsOpenAIGrammarTools)
         if (grammar != null) {

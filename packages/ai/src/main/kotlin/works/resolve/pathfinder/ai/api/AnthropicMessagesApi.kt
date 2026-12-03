@@ -568,7 +568,11 @@ class AnthropicMessagesApi(
                     body = wireBody,
                     timeoutMs = options.timeoutMs
                 )
-                return retry.retryProviderRequest(options.maxRetries, options.maxRetryDelayMs) {
+                return retry.retryProviderRequest(
+                    options.maxRetries,
+                    options.maxRetryDelayMs,
+                    onErrorResponse = { options.onResponse?.invoke(it, model) }
+                ) {
                     transport.post(request)
                 }
             }
@@ -816,16 +820,12 @@ class AnthropicMessagesApi(
         }
     }
 
-    /**
-     * pi's error text carries the event's raw framing lines; the transport
-     * boundary discards them, so they are rebuilt from the retained fields
-     * in pi's line order (joined with a literal `\n`, as upstream joins).
-     */
-    private fun rawEventLines(event: works.resolve.pathfinder.ai.transport.SseEvent): String =
-        buildList {
+    private fun rawEventLines(event: works.resolve.pathfinder.ai.transport.SseEvent): String = (
+        event.raw ?: buildList {
             event.name?.let { add("event: $it") }
             event.data.split('\n').forEach { add("data: $it") }
-        }.joinToString("\\n")
+        }
+        ).joinToString("\\n")
 
     private fun assertRequestAuth(
         provider: String,

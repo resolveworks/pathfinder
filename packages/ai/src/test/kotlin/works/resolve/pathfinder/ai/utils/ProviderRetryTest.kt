@@ -36,6 +36,25 @@ class ProviderRetryTest {
     )
 
     @Test
+    fun `reports each failed HTTP attempt before sleeping or surfacing it`() = runTest {
+        val order = mutableListOf<String>()
+        val retry = ProviderRetry(sleep = { order.add("sleep:$it") })
+        var attempts = 0
+        val error = assertFailsWith<ProviderHttpException> {
+            retry.retryProviderRequest(
+                maxRetries = 1,
+                maxRetryDelayMs = 10,
+                onErrorResponse = { order.add("${it.status}:${it.headers["retry-after-ms"]}") }
+            ) {
+                if (++attempts == 1) throw httpError(429, mapOf("Retry-After-Ms" to listOf("5")))
+                throw httpError(400)
+            }
+        }
+        assertEquals(400, error.status)
+        assertEquals(listOf("429:5", "sleep:5", "400:null"), order)
+    }
+
+    @Test
     fun `retries 408 409 429 and 5xx`() = runTest {
         for (status in listOf(408, 409, 429, 500, 503)) {
             val h = Harness()

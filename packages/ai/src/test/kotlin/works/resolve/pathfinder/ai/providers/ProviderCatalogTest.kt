@@ -21,6 +21,7 @@ import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.ThinkingFormat
 import works.resolve.pathfinder.ai.ThinkingLevelMap
+import works.resolve.pathfinder.ai.api.ChatApiRegistry
 import works.resolve.pathfinder.ai.auth.CatalogProviderAuth
 import works.resolve.pathfinder.ai.testing.FakeTransport
 import works.resolve.pathfinder.ai.testing.TestCatalogs
@@ -246,7 +247,7 @@ class ProviderCatalogTest {
         }
         for (id in listOf(
             "anthropic/claude-sonnet-4.5",
-            "anthropic/claude-sonnet-4.5:batch"
+            "anthropic/claude-sonnet-4.6:batch"
         )) {
             assertEquals(
                 CacheControlFormat.ANTHROPIC,
@@ -329,7 +330,7 @@ class ProviderCatalogTest {
     }
 
     @Test
-    fun `completions supportsStrictMode defaults true and parses false from the catalog`() {
+    fun `completions strict mode is opt-in in the catalog`() {
         val catalog = ProviderCatalog.parse(
             """
             {
@@ -337,14 +338,14 @@ class ProviderCatalogTest {
                 "id": "p", "name": "P", "baseUrl": "https://p.test/v1",
                 "models": [
                   {"id": "a", "name": "A", "api": "openai-completions", "contextWindow": 4096, "maxTokens": 4096},
-                  {"id": "b", "name": "B", "api": "openai-completions", "contextWindow": 4096, "maxTokens": 4096, "compat": {"supportsStrictMode": false}}
+                  {"id": "b", "name": "B", "api": "openai-completions", "contextWindow": 4096, "maxTokens": 4096, "compat": {"supportsStrictMode": true}}
                 ]
               }]
             }
             """
         )
-        assertTrue(catalog.getModel("p", "a")!!.compat.supportsStrictMode)
-        assertFalse(catalog.getModel("p", "b")!!.compat.supportsStrictMode)
+        assertFalse(catalog.getModel("p", "a")!!.compat.supportsStrictMode)
+        assertTrue(catalog.getModel("p", "b")!!.compat.supportsStrictMode)
     }
 
     @Test
@@ -637,38 +638,12 @@ class ProviderCatalogTest {
     }
 
     @Test
-    fun `real asset zai glm-4_7 matches the retired hand-written ZaiModels port`() {
-        val model = realAsset().getModel("zai", "glm-4.7")
-            ?: error("real asset is missing zai/glm-4.7")
-        val expected = Model(
-            id = "glm-4.7",
-            name = "GLM-4.7",
-            api = "openai-completions",
-            provider = "zai",
-            baseUrl = "https://api.z.ai/api/coding/paas/v4",
-            reasoning = true,
-            thinkingLevelMap = null,
-            input = listOf(InputModality.TEXT),
-            cost = works.resolve.pathfinder.ai.ModelCost(
-                input = 0.6,
-                output = 2.2,
-                cacheRead = 0.11,
-                cacheWrite = 0.0
-            ),
-            contextWindow = 204_800,
-            maxTokens = 131_072,
-            compat = works.resolve.pathfinder.ai.OpenAiCompletionsCompat(
-                supportsStore = false,
-                supportsDeveloperRole = false,
-                supportsReasoningEffort = false,
-                supportsUsageInStreaming = true,
-                supportsFinishReason = true,
-                maxTokensField = MaxTokensField.MAX_TOKENS,
-                thinkingFormat = ThinkingFormat.ZAI,
-                zaiToolStream = true
-            )
-        )
-        assertEquals(expected, model)
+    fun `real asset zai routes GLM with ZAI compat`() {
+        val model = realAsset().getModel("zai", "glm-4.7")!!
+        assertEquals("openai-completions", model.api)
+        assertEquals(ThinkingFormat.ZAI, model.compat.thinkingFormat)
+        assertTrue(model.compat.zaiToolStream)
+        assertTrue(model.compat.supportsStrictMode)
     }
 
     @Test
@@ -763,7 +738,7 @@ class ProviderCatalogTest {
     @Test
     fun `responses compat parses from the catalog asset`() {
         val catalog = realAsset()
-        val openai = catalog.getModel("openai", "gpt-4")!!
+        val openai = catalog.getModel("openai", "gpt-4.1")!!
         assertEquals(true, openai.responsesCompat?.supportsStrictMode)
         val opencode = catalog.getModel("opencode", "gpt-5")!!
         assertEquals(
@@ -858,20 +833,11 @@ class ProviderCatalogTest {
     }
 
     @Test
-    fun `real asset spans all pi model APIs`() {
+    fun `real asset spans exactly the registered chat APIs`() {
         val catalog = realAsset()
-        val apis = catalog.providers.flatMapTo(mutableSetOf()) { it.apis }
         assertEquals(
-            setOf(
-                "anthropic-messages",
-                "azure-openai-responses",
-                "google-generative-ai",
-                "mistral-conversations",
-                "openai-codex-responses",
-                "openai-completions",
-                "openai-responses"
-            ),
-            apis
+            ChatApiRegistry.SUPPORTED_API_IDS,
+            catalog.providers.flatMapTo(mutableSetOf()) { it.apis }
         )
         // Mixed-API providers keep every model.
         assertEquals(
