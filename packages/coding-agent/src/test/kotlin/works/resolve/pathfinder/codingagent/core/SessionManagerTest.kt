@@ -220,34 +220,6 @@ class SessionManagerTest {
     }
 
     @Test
-    fun `branchWithSummary records the abandoned leaf and lands at the target`() = runTest {
-        val dir = createTempDirectory()
-        val m = manager(dir)
-        m.appendMessage(user("a"))
-        m.appendMessage(assistant())
-        val firstUserId = m.getEntries().first().id
-        val oldLeaf = m.getLeafId()
-
-        val summaryId = m.branchWithSummary(
-            firstUserId,
-            summary = "went elsewhere",
-            usage = null
-        )
-
-        val summary = assertIs<BranchSummaryEntry>(m.getEntry(summaryId))
-        assertEquals(oldLeaf, summary.fromId)
-        assertEquals(firstUserId, summary.parentId)
-        assertEquals(summaryId, m.getLeafId())
-        // The summary is persisted too.
-        val file = jsonlFiles(dir).single()
-        assertTrue("went elsewhere" in file.readText())
-
-        assertFailsWith<SessionError> {
-            m.branchWithSummary("nope", "s", null)
-        }.let { assertEquals(SessionErrorCode.NOT_FOUND, it.code) }
-    }
-
-    @Test
     fun `branch and resetLeaf move the leaf`() = runTest {
         val dir = createTempDirectory()
         val m = manager(dir)

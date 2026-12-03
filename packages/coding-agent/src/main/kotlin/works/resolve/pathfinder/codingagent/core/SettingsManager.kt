@@ -49,7 +49,6 @@ data class Settings(
     val modelThinkingLevels: Map<String, ModelThinkingLevel>? = null,
     val enabledModels: List<String>? = null,
     val compaction: CompactionSettings? = null,
-    val branchSummary: BranchSummarySettings? = null,
     val retry: RetrySettings? = null,
     val steeringMode: QueueMode? = null,
     val followUpMode: QueueMode? = null
@@ -90,12 +89,6 @@ data class CompactionSettings internal constructor(internal val values: JsonObje
         }
     )
 }
-
-/** pi's `BranchSummarySettings`: the raw optional stored shape. */
-data class BranchSummarySettings(val reserveTokens: Long? = null, val skipPrompt: Boolean? = null)
-
-/** pi's `getBranchSummarySettings` return shape: budgets with defaults applied. */
-data class ResolvedBranchSummarySettings(val reserveTokens: Long, val skipPrompt: Boolean)
 
 /**
  * Atomic read-modify-write access to persisted settings content.
@@ -144,7 +137,6 @@ private fun encodeSettings(settings: Settings): JsonObject = JsonObject(
         }
         settings.enabledModels?.let { put("enabledModels", JsonArray(it.map(::JsonPrimitive))) }
         settings.compaction?.let { put("compaction", it.values) }
-        settings.branchSummary?.let { put("branchSummary", encodeBranchSummary(it)) }
         settings.retry?.let { put("retry", encodeRetry(it)) }
         settings.steeringMode?.let { put("steeringMode", JsonPrimitive(it.wire)) }
         settings.followUpMode?.let { put("followUpMode", JsonPrimitive(it.wire)) }
@@ -167,8 +159,6 @@ private fun encodeField(settings: Settings, field: String): JsonElement? = when 
 
     "compaction" -> settings.compaction?.values
 
-    "branchSummary" -> settings.branchSummary?.let(::encodeBranchSummary)
-
     "retry" -> settings.retry?.let(::encodeRetry)
 
     "steeringMode" -> settings.steeringMode?.let { JsonPrimitive(it.wire) }
@@ -177,13 +167,6 @@ private fun encodeField(settings: Settings, field: String): JsonElement? = when 
 
     else -> throw IllegalStateException("Unknown settings field: $field")
 }
-
-private fun encodeBranchSummary(branchSummary: BranchSummarySettings): JsonObject = JsonObject(
-    buildMap {
-        branchSummary.reserveTokens?.let { put("reserveTokens", JsonPrimitive(it)) }
-        branchSummary.skipPrompt?.let { put("skipPrompt", JsonPrimitive(it)) }
-    }
-)
 
 private fun encodeRetry(retry: RetrySettings): JsonObject = JsonObject(
     mapOf(
@@ -213,7 +196,6 @@ private fun decodeSettings(content: String): Settings {
             (it as? JsonPrimitive)?.content
         },
         compaction = obj.obj("compaction")?.let(::CompactionSettings),
-        branchSummary = (obj["branchSummary"] as? JsonObject)?.let(::decodeBranchSummary),
         retry = (obj["retry"] as? JsonObject)?.let(::decodeRetry),
         steeringMode = obj.str("steeringMode")?.let(::queueModeFromWire),
         followUpMode = obj.str("followUpMode")?.let(::queueModeFromWire)
@@ -225,11 +207,6 @@ private fun decodeModelThinkingLevels(obj: JsonObject): Map<String, ModelThinkin
         (value as? JsonPrimitive)?.content?.let(::modelThinkingLevelFromWire)?.let { put(key, it) }
     }
 }
-
-private fun decodeBranchSummary(obj: JsonObject) = BranchSummarySettings(
-    reserveTokens = obj.long("reserveTokens"),
-    skipPrompt = obj.boolean("skipPrompt")
-)
 
 private fun decodeRetry(obj: JsonObject) = RetrySettings(
     enabled = obj.boolean("enabled") ?: true,
@@ -436,13 +413,6 @@ class SettingsManager private constructor(
             reserveTokens = getCompactionReserveTokens(model),
             keepRecentTokens = getCompactionKeepRecentTokens(model)
         )
-
-    fun getBranchSummarySettings(): ResolvedBranchSummarySettings = ResolvedBranchSummarySettings(
-        reserveTokens = settings.branchSummary?.reserveTokens ?: 16384L,
-        skipPrompt = settings.branchSummary?.skipPrompt ?: false
-    )
-
-    fun getBranchSummarySkipPrompt(): Boolean = settings.branchSummary?.skipPrompt ?: false
 
     fun getRetrySettings(): RetrySettings = settings.retry ?: RetrySettings()
 

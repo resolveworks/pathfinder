@@ -5,7 +5,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -58,19 +57,13 @@ import works.resolve.pathfinder.ai.utils.getCurrentTools
 import works.resolve.pathfinder.ai.utils.isContextOverflow
 import works.resolve.pathfinder.ai.utils.isRecoverableLength
 import works.resolve.pathfinder.ai.utils.retryDelayMs
-import works.resolve.pathfinder.codingagent.core.compaction.BranchSummaryCallResult
-import works.resolve.pathfinder.codingagent.core.compaction.BranchSummaryErrorCode
-import works.resolve.pathfinder.codingagent.core.compaction.BranchSummaryResult
 import works.resolve.pathfinder.codingagent.core.compaction.CompactionErrorCode
 import works.resolve.pathfinder.codingagent.core.compaction.CompactionPreparation
 import works.resolve.pathfinder.codingagent.core.compaction.CompactionResult as CompactionOutcome
-import works.resolve.pathfinder.codingagent.core.compaction.GenerateBranchSummaryOptions
-import works.resolve.pathfinder.codingagent.core.compaction.collectEntriesForBranchSummary
 import works.resolve.pathfinder.codingagent.core.compaction.compact
 import works.resolve.pathfinder.codingagent.core.compaction.estimateContextTokens
 import works.resolve.pathfinder.codingagent.core.compaction.estimateProjectedContextTokens
 import works.resolve.pathfinder.codingagent.core.compaction.estimateTokens
-import works.resolve.pathfinder.codingagent.core.compaction.generateBranchSummary
 import works.resolve.pathfinder.codingagent.core.compaction.prepareCompaction
 import works.resolve.pathfinder.codingagent.core.compaction.shouldCompact
 
@@ -234,15 +227,10 @@ class AgentSession(
     private val followUpMessages = mutableListOf<String>()
 
     /**
-     * pi's three compaction-state controllers. Manual compaction, the
-     * pre-prompt preflight compaction, and branch summarization (tree
-     * navigation) run in their caller's coroutine under a tracked child job
-     * so [abort] can cancel and await them (pi's AbortControllers; the
-     * preflight job is pi's _autoCompactionAbortController registration on
-     * the pre-prompt path, which lives outside the prompt job). In-cycle
-     * automatic compaction — the post-run continuation and the mid-run hook
-     * — is cancelled through the prompt job it lives in, so only its marker
-     * is tracked here.
+     * Manual compaction, pre-prompt compaction, and tree navigation each run
+     * under a tracked child job so [abort] can cancel and await them. In-cycle
+     * automatic compaction is cancelled through the prompt job it lives in,
+     * so only its marker is tracked here.
      */
     @Volatile
     private var manualCompactionJob: Job? = null
@@ -254,16 +242,15 @@ class AgentSession(
     private var autoCompactionInProgress = false
 
     @Volatile
-    private var branchSummaryJob: Job? = null
+    private var navigationJob: Job? = null
 
-    /** pi's isCompacting: manual compaction, automatic compaction, or branch summarization is running. */
+    /** Navigation shares compaction's busy slot even without summary generation. */
     val isCompacting: Boolean
         get() = manualCompactionJob != null ||
             prePromptCompactionJob != null ||
             autoCompactionInProgress ||
-            branchSummaryJob != null
+            navigationJob != null
 
-    /** pi's isIdle: no agent run and no compaction or branch summarization is active. */
     val isIdle: Boolean get() = !agentRunActive && !isCompacting
 
     /** The session's complete prompt configuration, derived once from the constructor inputs. */
@@ -504,7 +491,7 @@ class AgentSession(
      * rechecks the run slot after auth. A message queued as the cycle settles
      * can be left for the next run's queue polls.
      *
-     * Guards, in pi's order: manual compaction or branch summarization in
+     * Guards, in pi's order: manual compaction or tree navigation in
      * progress, then the active prompt cycle. Auth reserves the context against
      * tree navigation via [promptPreflightCount]. The run slot is claimed before
      * pre-prompt compaction, so an abort there stops the run at its first `agent_start`.
@@ -513,8 +500,8 @@ class AgentSession(
      * deferred and run once the settlement finishes (pi's
      * _deferredSettledActions).
      *
-     * @throws IllegalStateException when manual compaction or branch
-     *   summarization is running, or a prompt cycle is active and
+     * @throws IllegalStateException when manual compaction or tree navigation
+     *   is running, or a prompt cycle is active and
      *   [streamingBehavior] was not specified.
      * @throws CancellationException when the session is retiring, the
      *   cycle is aborted, or the caller is cancelled. An active agent run
@@ -529,7 +516,7 @@ class AgentSession(
                 deferredSettledActions.add { prompt(text, streamingBehavior) }
                 return
             }
-            if (manualCompactionJob != null || branchSummaryJob != null) {
+            if (manualCompactionJob != null || navigationJob != null) {
                 throw IllegalStateException(COMPACTION_IN_PROGRESS)
             }
             if (agentRunActive) {
@@ -839,7 +826,7 @@ class AgentSession(
     /**
      * pi's abort: request abortion of the active prompt cycle, cancel
      * in-flight retry backoff (through the prompt job), manual compaction,
-     * pre-prompt auto-compaction, and branch summarization, then await idle.
+     * pre-prompt auto-compaction, and tree navigation, then await idle.
      * In-cycle automatic compaction is cancelled through the prompt job it
      * lives in. May be called from any coroutine outside the cycle it aborts.
      *
@@ -853,7 +840,7 @@ class AgentSession(
                 promptJob,
                 manualCompactionJob,
                 prePromptCompactionJob,
-                branchSummaryJob
+                navigationJob
             )
             if (agentRunActive) agentRunAbortRequested = true
             // Mark the current Agent run aborted before it can settle and hand off its slot.
@@ -866,7 +853,7 @@ class AgentSession(
         waitForIdle()
     }
 
-    /** pi's waitForIdle: suspend until no agent run or compaction is active. */
+    /** Suspend until no agent run, compaction, or tree navigation is active. */
     suspend fun waitForIdle() {
         // The idle check and waiter registration are one critical section: a
         // resolve must either observe this waiter or the check must observe idle.
@@ -1017,16 +1004,6 @@ class AgentSession(
 
     // ---- tree navigation ----
 
-    /** Options of [navigateTree]. */
-    data class NavigateTreeOptions(
-        /** Whether the user wants the abandoned branch summarized. */
-        val summarize: Boolean = false,
-        /** Custom instructions appended to (or replacing) the default prompt. */
-        val customInstructions: String? = null,
-        /** Replace the default prompt with [customInstructions] instead of appending. */
-        val replaceInstructions: Boolean = false
-    )
-
     /** What [navigateTree] did with the request. */
     enum class NavigationOutcome {
         /** The leaf moved to (or past) the target. */
@@ -1046,40 +1023,27 @@ class AgentSession(
         /** Re-edit text for a user-message target (goes to the editor only when empty). */
         val editorText: String? = null,
         val cancelled: Boolean = false,
-        val aborted: Boolean = false,
-        /** The appended branch-summary entry, when one was generated. */
-        val summaryEntry: BranchSummaryEntry? = null
+        val aborted: Boolean = false
     )
 
     /**
      * Navigate to a different node in the session tree, staying in the same
-     * session (unlike fork). Idle-only; a session [abort] (or caller
-     * cancellation) aborts an in-flight navigation — pi's branch-summary
-     * AbortController — surfacing as the aborted result. Rejected while a
-     * prompt cycle, prompt preflight, compaction, or another navigation runs
-     * (pi's isStreaming, _promptPreflightCount, and isCompacting guards).
+     * session (unlike fork). A session [abort] returns an aborted result;
+     * cancellation of the caller propagates.
      *
      * A user-message target re-edits instead of moving the leaf onto it:
      * the leaf moves to the target's parent (or root) and the text is
      * returned as [NavigationResult.editorText]
      * ([NavigationOutcome.RE_EDIT]), including when the prompt is the
      * current leaf. A non-user target already at the leaf is a no-op.
-     * When summarizing, the [BranchSummaryEntry] is
-     * appended at the navigation target position (the abandoned leaf is
-     * recorded as its fromId inside the manager), and the rebuilt context
-     * projects branch summaries via [buildSessionContext].
      *
-     * @throws IllegalStateException when a prompt cycle, compaction, or
-     *   another navigation is running, or summarization was requested
-     *   without a provider stack.
+     * @throws IllegalStateException when a prompt cycle, prompt preflight,
+     *   compaction, or another navigation is running.
      * @throws IllegalArgumentException when [targetId] does not exist.
      */
-    suspend fun navigateTree(
-        targetId: String,
-        options: NavigateTreeOptions = NavigateTreeOptions()
-    ): NavigationResult {
+    suspend fun navigateTree(targetId: String): NavigationResult {
         val parentJob = currentCoroutineContext()[Job]
-        val controller: CompletableJob = synchronized(lock) {
+        val controller = synchronized(lock) {
             ensureAcceptingWork()
             if (agentRunActive || promptPreflightCount > 0) {
                 throw IllegalStateException(
@@ -1092,19 +1056,17 @@ class AgentSession(
                         "navigating the session tree."
                 )
             }
-            Job(parentJob).also { branchSummaryJob = it }
+            Job(parentJob).also { navigationJob = it }
         }
 
         try {
-            return withContext(controller) { navigateTreeBody(targetId, options) }
+            return withContext(controller) { navigateTreeBody(targetId) }
         } catch (e: CancellationException) {
-            // Caller cancellation propagates; only the tracked controller
-            // was aborted (pi's abortBranchSummary), which lands as the
-            // aborted navigation result.
+            // Caller cancellation propagates; session abort only cancels the child job.
             currentCoroutineContext().ensureActive()
             return NavigationResult(cancelled = true, aborted = true)
         } finally {
-            branchSummaryJob = null
+            navigationJob = null
             // withContext treats the controller as the block's parent job;
             // complete it so it does not outlive the caller.
             controller.complete()
@@ -1112,74 +1074,18 @@ class AgentSession(
         }
     }
 
-    private suspend fun navigateTreeBody(
-        targetId: String,
-        options: NavigateTreeOptions
-    ): NavigationResult {
+    private suspend fun navigateTreeBody(targetId: String): NavigationResult {
         val oldLeafId = manager.getLeafId()
         val targetEntry = manager.getEntry(targetId)
             ?: throw IllegalArgumentException("Entry $targetId not found")
         val userMessage = (targetEntry as? MessageEntry)?.message as? UserMessage
         val newLeafId = if (userMessage != null) targetEntry.parentId else targetId
         if (targetId == oldLeafId && newLeafId == targetId) {
-            return NavigationResult(outcome = NavigationOutcome.NO_OP, cancelled = false)
+            return NavigationResult(outcome = NavigationOutcome.NO_OP)
         }
         val editorText = userMessage?.let { contentText(it.content, "") }
 
-        val summarizationModels = models
-        if (options.summarize && summarizationModels == null) {
-            throw IllegalStateException("No model available for summarization")
-        }
-
-        // A selected prompt leaves context too, so summarize against its parent.
-        val collected = collectEntriesForBranchSummary(manager, oldLeafId, newLeafId)
-
-        var summary: BranchSummaryResult? = null
-        if (options.summarize && collected.entries.isNotEmpty()) {
-            val branchSummarySettings = settingsManager.getBranchSummarySettings()
-            val reserveTokens = branchSummarySettings.reserveTokens
-            check(reserveTokens <= Int.MAX_VALUE) {
-                "branchSummary.reserveTokens setting $reserveTokens exceeds the Int range of the " +
-                    "branch-summary budget."
-            }
-            when (
-                val outcome = generateBranchSummary(
-                    collected.entries,
-                    GenerateBranchSummaryOptions(
-                        models = summarizationModels!!,
-                        model = model,
-                        customInstructions = options.customInstructions,
-                        replaceInstructions = options.replaceInstructions,
-                        thinkingLevel = agent.thinkingLevel,
-                        reserveTokens = reserveTokens.toInt(),
-                        retry = retryPolicy(),
-                        callbacks = summarizationRetryCallbacks(
-                            AgentEvent.SummarizationSource.BranchSummary
-                        ),
-                        clock = clock
-                    )
-                )
-            ) {
-                is BranchSummaryCallResult.Err -> {
-                    if (outcome.error.code == BranchSummaryErrorCode.ABORTED) {
-                        return NavigationResult(cancelled = true, aborted = true)
-                    }
-                    throw outcome.error
-                }
-
-                is BranchSummaryCallResult.Ok -> summary = outcome.value
-            }
-        }
-
-        var summaryEntry: BranchSummaryEntry? = null
-        if (summary != null) {
-            val entryId = manager.branchWithSummary(
-                branchFromId = newLeafId,
-                summary = summary.summary,
-                usage = summary.usage
-            )
-            summaryEntry = manager.getEntry(entryId) as BranchSummaryEntry
-        } else if (newLeafId == null) {
+        if (newLeafId == null) {
             manager.resetLeaf()
         } else {
             manager.branch(newLeafId)
@@ -1196,9 +1102,7 @@ class AgentSession(
             } else {
                 NavigationOutcome.NAVIGATED
             },
-            editorText = editorText,
-            cancelled = false,
-            summaryEntry = summaryEntry
+            editorText = editorText
         )
     }
 
@@ -1777,9 +1681,8 @@ class AgentSession(
     /**
      * Manually compact the session context (pi's compact: the `/compact`
      * entry point). Aborts the current agent operation first — including an
-     * in-flight navigation, whose branch summary pi's abort cancels through
-     * the branch-summary controller — and awaits idle; manual compaction
-     * never retries or continues the interrupted agent turn.
+     * in-flight navigation — and awaits idle. Manual compaction never retries
+     * or continues the interrupted agent turn.
      *
      * Divergence: pi signals manual-compaction abort through an
      * AbortController; here the body runs under a tracked child job so a

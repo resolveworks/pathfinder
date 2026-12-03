@@ -437,40 +437,6 @@ class TreeTraversalTest {
     }
 
     @Test
-    fun `branchWithSummary inserts summary with source and destination and advances leaf`() =
-        runTest {
-            val m = manager(createTempDirectory())
-
-            m.appendMessage(user("1"))
-            val id1 = m.getLeafId()!!
-            m.appendMessage(assistant("2"))
-            m.appendMessage(user("3"))
-            val id3 = m.getLeafId()!!
-
-            val summaryId = m.branchWithSummary(id1, "Summary of abandoned work", usage)
-
-            assertEquals(summaryId, m.getLeafId())
-
-            val summary = assertIs<BranchSummaryEntry>(m.getEntry(summaryId))
-            assertEquals(id1, summary.parentId)
-            assertEquals(id3, summary.fromId)
-            assertEquals("Summary of abandoned work", summary.summary)
-            assertEquals(usage, summary.usage)
-        }
-
-    @Test
-    fun `branchWithSummary throws for non-existent entry`() = runTest {
-        val m = manager(createTempDirectory())
-        m.appendMessage(user("hello"))
-
-        assertFailsWith<SessionError> { m.branchWithSummary("nonexistent", "summary", null) }
-            .let {
-                assertEquals(SessionErrorCode.NOT_FOUND, it.code)
-                assertEquals("Entry nonexistent not found", it.message)
-            }
-    }
-
-    @Test
     fun `leaf entry is null for empty session and the current leaf otherwise`() = runTest {
         val m = manager(createTempDirectory())
         assertNull(m.getLeafId()?.let { m.getEntry(it) })
@@ -555,9 +521,16 @@ class TreeTraversalTest {
             )
         )
         m.appendCompaction("summary", rootId, 100, usage)
-        m.branchWithSummary(rootId, "branch summary", usage)
-
         val file = dir.listFiles { f: File -> f.name.endsWith(".jsonl") }!!.single()
+        val existingSummary = BranchSummaryEntry(
+            id = "pi-summary",
+            parentId = rootId,
+            timestamp = clock.now().toEpochMilliseconds(),
+            fromId = checkNotNull(m.getLeafId()),
+            summary = "branch summary",
+            usage = usage
+        )
+        file.appendText(JsonlCodec.encodeEntryLine(existingSummary))
         val reopened = SessionManager.open(file, clock, ioDispatcher = Dispatchers.Unconfined)
 
         val compaction =
@@ -565,7 +538,7 @@ class TreeTraversalTest {
         assertEquals(usage, compaction.usage)
         val branchSummary =
             assertIs<BranchSummaryEntry>(reopened.getEntries().first { it is BranchSummaryEntry })
-        assertEquals(usage, branchSummary.usage)
+        assertEquals(existingSummary, branchSummary)
         val toolResult = reopened.getEntries()
             .filterIsInstance<MessageEntry>()
             .map { it.message }

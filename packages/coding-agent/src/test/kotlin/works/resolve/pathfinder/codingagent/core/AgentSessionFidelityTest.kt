@@ -11,7 +11,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -34,24 +33,17 @@ import works.resolve.pathfinder.agent.AgentEvent
 import works.resolve.pathfinder.agent.StreamFn
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
-import works.resolve.pathfinder.ai.ChatApi
 import works.resolve.pathfinder.ai.Model
-import works.resolve.pathfinder.ai.Models
-import works.resolve.pathfinder.ai.Provider
-import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.TextContent
-import works.resolve.pathfinder.ai.TranscriptContext
 import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.testing.FakeClock
-import works.resolve.pathfinder.ai.testing.fixedApiKeyAuth
 
 /**
  * Event-contract and orchestration fidelity against pi's agent-session:
  * event ordering around persistence, agent_end willRetry, run-active state
- * across the prompt cycle, abort reach into navigation and compaction, and
- * pi's prompt-guard breadth.
+ * across the prompt cycle, and abort during a prompt cycle.
  */
 class AgentSessionFidelityTest {
 
@@ -436,206 +428,5 @@ class AgentSessionFidelityTest {
             }
         )
         dir.setWritable(true)
-    }
-
-    // ---- findings 5, 7, 11: navigation, compaction, and the prompt guard ----
-
-    /**
-     * A summarization API whose single response is held behind a gate; the
-     * prompt text routes requests: the branch-summary prompt carries
-     * "conversation branch", the compaction prompt "context checkpoint".
-     */
-    private class GatedSummaryApi {
-        val responses = ArrayDeque<AssistantMessage>()
-        val entered = CompletableDeferred<Unit>()
-        val gate = CompletableDeferred<Unit>()
-
-        val api = object : ChatApi {
-            override fun streamSimple(
-                model: Model,
-                context: TranscriptContext,
-                options: SimpleStreamOptions
-            ): Flow<AssistantMessageEvent> = flow {
-                entered.complete(Unit)
-                gate.await()
-                val response = responses.removeFirstOrNull()
-                    ?: error("No faux summary response queued")
-                emit(AssistantMessageEvent.Done(response.stopReason, response))
-            }
-        }
-    }
-
-    private fun summaryModels(api: ChatApi): Models = Models(
-        listOf(
-            Provider(
-                model.provider,
-                model.provider,
-                "https://faux.test",
-                auth = fixedApiKeyAuth("faux-key"),
-                models = listOf(model),
-                apis = mapOf(model.api to api)
-            )
-        )
-    )
-
-    /** user("hello") ← assistant("branch A") ← assistant("branch B"), leaf on B. */
-    private suspend fun forkedSession(): Pair<SessionManager, String> {
-        val manager = newManager()
-        manager.appendMessage(UserMessage.ofText("hello"))
-        clock.advanceMillis(1)
-        manager.appendMessage(assistant("branch A:" + "a".repeat(900_000)))
-        val branchA = manager.getLeafId()!!
-        clock.advanceMillis(1)
-        manager.appendMessage(assistant("branch B"))
-        return manager to branchA
-    }
-
-    @Test
-    fun `abort cancels an in-flight navigation`() = runTest {
-        val faux = GatedSummaryApi()
-        val (manager, branchA) = forkedSession()
-        val agent = AgentSession(
-            agent = Agent(model = model, streamFn = StreamFn { _, _, _ -> flow { } }),
-            manager = manager,
-            models = summaryModels(faux.api),
-            settingsManager = SettingsManager.inMemory(
-                Settings(retry = RetrySettings(enabled = false))
-            )
-        )
-
-        val navigation = async(start = CoroutineStart.DEFAULT) {
-            agent.navigateTree(branchA, AgentSession.NavigateTreeOptions(summarize = true))
-        }
-        faux.entered.await()
-        agent.abort()
-        val result = navigation.await()
-
-        assertTrue(result.cancelled)
-        assertTrue(result.aborted)
-        assertNull(result.summaryEntry)
-        assertTrue(manager.getBranch().none { it is BranchSummaryEntry })
-    }
-
-    @Test
-    fun `compact aborts an in-flight navigation before proceeding`() = runTest {
-        val navigationApi = GatedSummaryApi()
-        val compactionApi = object : ChatApi {
-            val responses = ArrayDeque<AssistantMessage>()
-            val entered = CompletableDeferred<Unit>()
-
-            override fun streamSimple(
-                model: Model,
-                context: TranscriptContext,
-                options: SimpleStreamOptions
-            ): Flow<AssistantMessageEvent> = flow {
-                entered.complete(Unit)
-                val response = responses.removeFirstOrNull()
-                    ?: error("No faux compaction response queued")
-                emit(AssistantMessageEvent.Done(response.stopReason, response))
-            }
-        }
-        // Route by prompt content: the branch-summary prompt is the gated
-        // one; the compaction prompt goes to the plain api.
-        val models = Models(
-            listOf(
-                Provider(
-                    model.provider,
-                    model.provider,
-                    "https://faux.test",
-                    auth = fixedApiKeyAuth("faux-key"),
-                    models = listOf(model),
-                    apis = mapOf(
-                        model.api to object : ChatApi {
-                            override fun streamSimple(
-                                model: Model,
-                                context: TranscriptContext,
-                                options: SimpleStreamOptions
-                            ): Flow<AssistantMessageEvent> = flow {
-                                val prompt = context.messages
-                                    .filterIsInstance<UserMessage>()
-                                    .singleOrNull()
-                                    ?.content
-                                    ?.singleOrNull()
-                                    ?.let { it as? TextContent }?.text.orEmpty()
-                                val target = if ("conversation branch" in prompt) {
-                                    navigationApi.api
-                                } else {
-                                    compactionApi
-                                }
-                                target.streamSimple(model, context, options)
-                                    .collect { emit(it) }
-                            }
-                        }
-                    )
-                )
-            )
-        )
-        val (manager, branchA) = forkedSession()
-        val agent = AgentSession(
-            agent = Agent(model = model, streamFn = StreamFn { _, _, _ -> flow { } }),
-            manager = manager,
-            models = models,
-            settingsManager = SettingsManager.inMemory(
-                Settings(retry = RetrySettings(enabled = false))
-            )
-        )
-
-        val navigation = async(start = CoroutineStart.DEFAULT) {
-            agent.navigateTree(branchA, AgentSession.NavigateTreeOptions(summarize = true))
-        }
-        navigationApi.entered.await()
-
-        compactionApi.responses.add(assistant("## Progress\ncompacted"))
-        agent.compact()
-        val result = navigation.await()
-
-        // The navigation was aborted by compact's leading abort; the
-        // compaction itself then completed.
-        assertTrue(result.cancelled)
-        assertTrue(result.aborted)
-        assertTrue(manager.getBranch().none { it is BranchSummaryEntry })
-        assertTrue(manager.getBranch().any { it is CompactionEntry })
-    }
-
-    @Test
-    fun `prompt during navigation is rejected while the branch summary runs`() = runTest {
-        val faux = GatedSummaryApi().apply { responses.add(assistant("## Goal\nraced summary")) }
-        val (manager, branchA) = forkedSession()
-        val agent = AgentSession(
-            agent = Agent(model = model, streamFn = StreamFn { _, _, _ -> flow { } }),
-            manager = manager,
-            models = summaryModels(faux.api),
-            settingsManager = SettingsManager.inMemory(
-                Settings(
-                    retry = RetrySettings(enabled = false),
-                    compaction = CompactionSettings(enabled = false)
-                )
-            )
-        )
-
-        val navigation = async(start = CoroutineStart.DEFAULT) {
-            agent.navigateTree(branchA, AgentSession.NavigateTreeOptions(summarize = true))
-        }
-        faux.entered.await()
-
-        // pi's prompt rejects a running branch summarization (#9154): the
-        // navigation keeps the tree to itself.
-        val error = runCatching { agent.prompt("raced") }.exceptionOrNull()
-        assertEquals(
-            "Cannot submit a prompt while compaction is in progress. " +
-                "Wait for compaction to finish and retry.",
-            (error as? IllegalStateException)?.message
-        )
-
-        faux.gate.complete(Unit)
-        val result = navigation.await()
-        assertFalse(result.cancelled)
-        assertNotNull(result.summaryEntry)
-        val racedUserMessages = manager.getBranch()
-            .filterIsInstance<MessageEntry>()
-            .map { it.message }
-            .filterIsInstance<UserMessage>()
-            .map { user -> (user.content.single() as TextContent).text }
-        assertFalse("raced" in racedUserMessages)
     }
 }

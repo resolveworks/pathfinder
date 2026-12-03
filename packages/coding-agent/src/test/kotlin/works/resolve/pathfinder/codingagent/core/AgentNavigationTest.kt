@@ -1,16 +1,25 @@
 package works.resolve.pathfinder.codingagent.core
 
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.io.path.createTempDirectory
+import kotlin.test.assertFailsWith
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -30,12 +39,6 @@ import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.testing.FakeClock
 import works.resolve.pathfinder.ai.testing.fixedApiKeyAuth
-import works.resolve.pathfinder.codingagent.core.BranchSummaryEntry
-import works.resolve.pathfinder.codingagent.core.MessageEntry
-import works.resolve.pathfinder.codingagent.core.RetrySettings
-import works.resolve.pathfinder.codingagent.core.SessionManager
-import works.resolve.pathfinder.codingagent.core.compaction.BranchSummaryError
-import works.resolve.pathfinder.codingagent.core.createBranchSummaryMessage
 
 class AgentNavigationTest {
 
@@ -49,26 +52,20 @@ class AgentNavigationTest {
 
     private val clock = FakeClock()
 
-    private class FauxApi : ChatApi {
-        val responses = ArrayDeque<AssistantMessage>()
-        val seenPrompts = java.util.concurrent.CopyOnWriteArrayList<String>()
-        override fun streamSimple(
-            model: Model,
-            context: TranscriptContext,
-            options: SimpleStreamOptions
-        ): Flow<AssistantMessageEvent> = flow {
-            seenPrompts.add(
-                context.messages.mapNotNull { message ->
-                    (message as? UserMessage)?.content?.singleOrNull()
-                        ?.let { (it as? TextContent)?.text }
-                }.joinToString("\n")
+    private fun models(apis: Map<String, ChatApi> = emptyMap()): Models = Models(
+        listOf(
+            Provider(
+                model.provider,
+                model.provider,
+                model.baseUrl,
+                auth = fixedApiKeyAuth("faux-key"),
+                models = listOf(model),
+                apis = apis
             )
-            val response = responses.removeFirstOrNull() ?: error("No faux summary response queued")
-            emit(AssistantMessageEvent.Done(response.stopReason, response))
-        }
-    }
+        )
+    )
 
-    private suspend fun newManager(): SessionManager {
+    private suspend fun newManager(beforeEntryId: () -> Unit = {}): SessionManager {
         var sessions = 0
         var entries = 0
         return SessionManager.create(
@@ -76,13 +73,18 @@ class AgentNavigationTest {
             clock = clock,
             idFactory = { "sess-${sessions++}" },
             ioDispatcher = Dispatchers.Unconfined,
-            entryIdFactory = { "e${entries++}" }
+            entryIdFactory = {
+                beforeEntryId()
+                "e${entries++}"
+            }
         )
     }
 
     /** user("hello") ← assistant("branch A") ← assistant("branch B"), leaf on B. */
-    private suspend fun forkedSession(): Pair<SessionManager, String> {
-        val manager = newManager()
+    private suspend fun forkedSession(
+        beforeEntryId: () -> Unit = {}
+    ): Pair<SessionManager, String> {
+        val manager = newManager(beforeEntryId)
         manager.appendMessage(UserMessage.ofText("hello"))
         clock.advanceMillis(1)
         manager.appendMessage(assistant("branch A"))
@@ -108,164 +110,89 @@ class AgentNavigationTest {
         usage = Usage()
     )
 
-    private fun summaryResponse(text: String) = AssistantMessage(
-        content = listOf(TextContent(text)),
-        api = model.api,
-        provider = model.provider,
-        model = model.id,
-        stopReason = StopReason.STOP
-    )
-
     private fun okStream(): Flow<AssistantMessageEvent> = flowOf(
         AssistantMessageEvent.Start(assistant("")),
         AssistantMessageEvent.Done(StopReason.STOP, assistant("ok"))
     )
 
-    /**
-     * user("hello") ← assistant(huge "branch A") ← assistant("branch B"),
-     * leaf on B; the huge middle entry makes the branch-summary token
-     * budget observable.
-     */
-    private suspend fun heavyForkedSession(): Pair<SessionManager, String> {
-        val manager = newManager()
-        manager.appendMessage(UserMessage.ofText("hello"))
-        val user = manager.getLeafId()!!
-        clock.advanceMillis(1)
-        manager.appendMessage(assistant("branch A:" + "a".repeat(380_000)))
-        clock.advanceMillis(1)
-        manager.appendMessage(assistant("branch B"))
-        return manager to user
-    }
-
     @Test
-    fun `branch summary reserveTokens comes from the branchSummary settings`() = runTest {
-        // The default reserve fits the whole abandoned branch, while a
-        // reserve leaving a ~10-token budget keeps only the trailing entry.
-        val wide = model.copy(contextWindow = 128_000)
-        val sessions = mutableListOf<String>()
-        for (reserveTokens in listOf<Long?>(null, 127_990L)) {
-            val api = FauxApi().apply { responses.add(summaryResponse("## Goal\nexplore")) }
-            val models = Models(
-                listOf(
-                    Provider(
-                        wide.provider,
-                        wide.provider,
-                        "https://faux.test",
-                        auth = fixedApiKeyAuth("faux-key"),
-                        models = listOf(wide),
-                        apis = mapOf(wide.api to api)
-                    )
-                )
-            )
-            val (manager, userEntryId) = heavyForkedSession()
-            val session = AgentSession(
-                agent = Agent(model = wide, streamFn = StreamFn { _, _, _ -> flow { } }).apply {
-                    replaceTranscript(manager.buildSessionContext().messages)
-                },
-                manager = manager,
-                models = models,
-                settingsManager = SettingsManager.inMemory(
-                    Settings(
-                        retry = RetrySettings(enabled = false),
-                        branchSummary = reserveTokens?.let {
-                            BranchSummarySettings(reserveTokens = it)
-                        }
-                    )
-                )
-            )
-
-            val result = session.navigateTree(
-                userEntryId,
-                AgentSession.NavigateTreeOptions(summarize = true)
-            )
-            assertNotNull(result.summaryEntry)
-            sessions.add(api.seenPrompts.single())
+    fun `navigation moves the leaf without appending entries or requesting a model`() = runTest {
+        val (manager, branchA) = forkedSession()
+        val entries = manager.getEntries()
+        val file = checkNotNull(manager.getSessionFile())
+        val originalJsonl = file.readText()
+        val api = object : ChatApi {
+            override fun streamSimple(
+                model: Model,
+                context: TranscriptContext,
+                options: SimpleStreamOptions
+            ): Flow<AssistantMessageEvent> = error("Navigation must not call the provider")
         }
-
-        assertTrue("branch A" in sessions[0])
-        assertTrue("branch B" in sessions[0])
-        assertTrue("branch B" in sessions[1])
-        assertTrue(
-            "the settings-derived reserve truncates the summarized range",
-            "branch A" !in sessions[1]
-        )
-    }
-
-    @Test
-    fun `navigation with summarize appends a branch summary on the target`() = runTest {
-        val api = FauxApi().apply { responses.add(summaryResponse("## Goal\nexplore")) }
-        val models = Models(
-            listOf(
-                Provider(
-                    model.provider,
-                    model.provider,
-                    "https://faux.test",
-                    auth = fixedApiKeyAuth("faux-key"),
-                    models = listOf(model),
-                    apis = mapOf(model.api to api)
-                )
-            )
-        )
-        val (manager, branchA) = forkedSession()
-        val oldLeaf = manager.getLeafId()
         val session = AgentSession(
-            agent = restoredAgent(StreamFn { _, _, _ -> flow { } }, manager),
+            agent = restoredAgent(
+                StreamFn { _, _, _ -> error("Navigation must not call the agent stream") },
+                manager
+            ),
             manager = manager,
-            models = models,
-            settingsManager = SettingsManager.inMemory(
-                Settings(retry = RetrySettings(enabled = false))
-            )
-        )
-
-        val result = session.navigateTree(
-            branchA,
-            AgentSession.NavigateTreeOptions(summarize = true)
-        )
-
-        assertNull(result.editorText)
-        assertTrue(!result.cancelled)
-        val summary = result.summaryEntry
-        assertNotNull(summary)
-
-        assertEquals(branchA, summary!!.parentId)
-        assertEquals(oldLeaf, summary.fromId)
-        assertTrue(summary.summary.contains("## Goal"))
-        assertEquals(summary.id, session.sessionManager.getLeafId())
-        assertTrue("branch B" in api.seenPrompts.single())
-        assertTrue("branch A" !in api.seenPrompts.single())
-
-        val context = buildSessionContext(session.sessionManager.getBranch()).messages
-        val projected =
-            createBranchSummaryMessage(summary.summary, summary.fromId, summary.timestamp)
-        val projectedContent = (projected as UserMessage).content
-        assertTrue(
-            context.any { msg ->
-                msg is UserMessage && msg.content == projectedContent
-            }
-        )
-        assertTrue(
-            context.none { msg ->
-                msg is AssistantMessage &&
-                    msg.content.any { c -> c is TextContent && c.text == "branch B" }
-            }
-        )
-    }
-
-    @Test
-    fun `navigation without summarize moves the leaf`() = runTest {
-        val (manager, branchA) = forkedSession()
-        val session = AgentSession(
-            agent = restoredAgent(StreamFn { _, _, _ -> flow { } }, manager),
-            manager = manager,
-            settingsManager = SettingsManager.inMemory(
-                Settings(retry = RetrySettings(enabled = false))
-            )
+            models = models(mapOf(model.api to api)),
+            settingsManager = SettingsManager.inMemory(),
+            hasConfiguredAuth = { error("Navigation must not check provider auth") }
         )
 
         val result = session.navigateTree(branchA)
 
-        assertNull(result.summaryEntry)
-        assertEquals(branchA, session.sessionManager.getLeafId())
+        assertEquals(AgentSession.NavigationOutcome.NAVIGATED, result.outcome)
+        assertFalse(result.cancelled)
+        assertNull(result.editorText)
+        assertEquals(branchA, manager.getLeafId())
+        assertEquals(entries, manager.getEntries())
+        assertEquals(originalJsonl, file.readText())
+        assertEquals(
+            entries.take(2).filterIsInstance<MessageEntry>().map { it.message },
+            session.agent.state.value.messages
+        )
+    }
+
+    @Test
+    fun `navigation projects an existing Pi branch summary and export retains it`() = runTest {
+        val (original, branchA) = forkedSession()
+        val abandoned = checkNotNull(original.getLeafId())
+        val file = checkNotNull(original.getSessionFile())
+        file.appendText(
+            """{"type":"branch_summary","id":"pi-summary","parentId":"$branchA",""" +
+                """"fromId":"$abandoned","timestamp":"2026-01-01T00:00:00.000Z",""" +
+                """"summary":"what we found"}""" + "\n"
+        )
+        val manager = SessionManager.open(file, clock, ioDispatcher = Dispatchers.Unconfined)
+        val summary = manager.getEntry("pi-summary") as BranchSummaryEntry
+        assertEquals(abandoned, summary.fromId)
+        assertEquals(branchA, summary.parentId)
+        manager.branch(abandoned)
+        val session = AgentSession(
+            agent = restoredAgent(StreamFn { _, _, _ -> error("Unexpected stream") }, manager),
+            manager = manager,
+            settingsManager = SettingsManager.inMemory()
+        )
+
+        val result = session.navigateTree(summary.id)
+        assertEquals(AgentSession.NavigationOutcome.NAVIGATED, result.outcome)
+        assertEquals(summary.id, manager.getLeafId())
+        val messages = session.agent.state.value.messages
+        val projectedSummary = UserMessage.ofText(
+            BRANCH_SUMMARY_PREFIX + "what we found" + BRANCH_SUMMARY_SUFFIX,
+            timestamp = summary.timestamp
+        )
+        assertEquals(
+            manager.getBranch().filterIsInstance<MessageEntry>().map { it.message } +
+                projectedSummary,
+            messages
+        )
+
+        val exported =
+            exportSessionToJsonl(manager, checkNotNull(file.parentFile), "exported.jsonl")
+        val reloaded = SessionManager.open(exported, clock, ioDispatcher = Dispatchers.Unconfined)
+        assertEquals(manager.getBranch(), reloaded.getEntries())
+        assertEquals(messages, reloaded.buildSessionContext().messages)
     }
 
     @Test
@@ -278,7 +205,8 @@ class AgentNavigationTest {
         )
 
         val result = session.navigateTree(manager.getLeafId()!!)
-        assertTrue(!result.cancelled)
+        assertFalse(result.cancelled)
+        assertEquals(AgentSession.NavigationOutcome.NO_OP, result.outcome)
         assertEquals(3, session.sessionManager.getEntries().size)
     }
 
@@ -295,142 +223,30 @@ class AgentNavigationTest {
 
         val result = session.navigateTree(userEntryId)
 
-        assertTrue(!result.cancelled)
+        assertFalse(result.cancelled)
         assertEquals(AgentSession.NavigationOutcome.RE_EDIT, result.outcome)
         assertEquals("hello", result.editorText)
         assertNull(session.sessionManager.getLeafId())
     }
 
     @Test
-    fun `summarizing a user target includes the selected prompt even at the root`() = runTest {
-        val api = FauxApi()
-        val models = Models(
-            listOf(
-                Provider(
-                    model.provider,
-                    model.provider,
-                    "https://faux.test",
-                    auth = fixedApiKeyAuth("faux-key"),
-                    models = listOf(model),
-                    apis = mapOf(model.api to api)
-                )
-            )
-        )
-        for (rootTarget in listOf(false, true)) {
-            api.responses.add(summaryResponse("summary"))
-            val manager = newManager()
-            val parentId = if (rootTarget) {
-                null
-            } else {
-                manager.appendMessage(UserMessage.ofText("retained greeting"))
-                manager.appendMessage(assistant("retained reply"))
-            }
-            val target = manager.appendMessage(UserMessage.ofText("selected prompt"))
-            val oldLeafId = manager.appendMessage(assistant("abandoned reply"))
-            val session = AgentSession(
-                agent = restoredAgent(StreamFn { _, _, _ -> flow { } }, manager),
-                manager = manager,
-                models = models,
-                settingsManager = SettingsManager.inMemory()
-            )
-
-            val result = session.navigateTree(
-                target,
-                AgentSession.NavigateTreeOptions(summarize = true)
-            )
-
-            assertEquals(AgentSession.NavigationOutcome.RE_EDIT, result.outcome)
-            assertEquals("selected prompt", result.editorText)
-            assertNotNull(result.summaryEntry)
-            assertEquals(parentId, result.summaryEntry!!.parentId)
-            assertEquals(oldLeafId, result.summaryEntry.fromId)
-            val prompt = api.seenPrompts.last()
-            assertTrue("[User]: selected prompt" in prompt)
-            assertTrue("[Assistant]: abandoned reply" in prompt)
-            assertTrue("retained" !in prompt)
-        }
-    }
-
-    @Test
-    fun `user-message target re-edits and returns the editor text`() = runTest {
+    fun `user-message target moves to its parent for re-editing`() = runTest {
         val (manager, _) = forkedSession()
+        val parent = manager.getLeafId()
+        val target = manager.appendMessage(UserMessage.ofText("selected prompt"))
+        manager.appendMessage(assistant("abandoned reply"))
         val session = AgentSession(
-            agent = restoredAgent(StreamFn { _, _, _ -> flow { } }, manager),
+            agent = restoredAgent(StreamFn { _, _, _ -> error("Unexpected stream") }, manager),
             manager = manager,
             settingsManager = SettingsManager.inMemory()
         )
 
-        val userEntryId = manager.getEntries().first { it.parentId == null }.id
-        val result = session.navigateTree(userEntryId)
+        val result = session.navigateTree(target)
 
-        assertEquals("hello", result.editorText)
-        assertNull(session.sessionManager.getLeafId())
-    }
-
-    @Test
-    fun `summarize without a provider stack is rejected`() = runTest {
-        val (manager, branchA) = forkedSession()
-        val session = AgentSession(
-            agent = restoredAgent(StreamFn { _, _, _ -> flow { } }, manager),
-            manager = manager,
-            settingsManager = SettingsManager.inMemory()
-        )
-        try {
-            session.navigateTree(branchA, AgentSession.NavigateTreeOptions(summarize = true))
-            throw AssertionError("expected IllegalStateException")
-        } catch (e: IllegalStateException) {
-            assertEquals("No model available for summarization", e.message)
-        }
-    }
-
-    @Test
-    fun `failing summarization leaves the tree untouched`() = runTest {
-        val api = FauxApi().apply {
-            responses.add(
-                AssistantMessage(
-                    content = emptyList(),
-                    api = model.api,
-                    provider = model.provider,
-                    model = model.id,
-                    stopReason = StopReason.ERROR,
-                    errorMessage = "provider down"
-                )
-            )
-        }
-        val models = Models(
-            listOf(
-                Provider(
-                    model.provider,
-                    model.provider,
-                    "https://faux.test",
-                    auth = fixedApiKeyAuth("faux-key"),
-                    models = listOf(model),
-                    apis = mapOf(model.api to api)
-                )
-            )
-        )
-        val (manager, branchA) = forkedSession()
-        val oldLeaf = manager.getLeafId()
-        val session = AgentSession(
-            agent = restoredAgent(StreamFn { _, _, _ -> flow { } }, manager),
-            manager = manager,
-            models = models,
-            settingsManager = SettingsManager.inMemory(
-                Settings(retry = RetrySettings(enabled = false))
-            )
-        )
-
-        try {
-            session.navigateTree(branchA, AgentSession.NavigateTreeOptions(summarize = true))
-            throw AssertionError("expected failure")
-        } catch (e: BranchSummaryError) {
-            assertEquals(
-                "provider down",
-                e.message?.substringAfter("Branch summarization failed: ")
-            )
-        }
-        assertTrue(session.sessionManager.getEntries().none { it is BranchSummaryEntry })
-        assertEquals(oldLeaf, session.sessionManager.getLeafId())
+        assertEquals(AgentSession.NavigationOutcome.RE_EDIT, result.outcome)
+        assertEquals("selected prompt", result.editorText)
+        assertEquals(parent, session.sessionManager.getLeafId())
+        assertEquals(3, session.agent.state.value.messages.size)
     }
 
     @Test
@@ -441,18 +257,7 @@ class AgentNavigationTest {
         val session = AgentSession(
             agent = restoredAgent(StreamFn { _, _, _ -> okStream() }, manager),
             manager = manager,
-            models = Models(
-                listOf(
-                    Provider(
-                        model.provider,
-                        model.provider,
-                        "https://faux.test",
-                        auth = fixedApiKeyAuth("faux-key"),
-                        models = listOf(model),
-                        apis = emptyMap()
-                    )
-                )
-            ),
+            models = models(),
             settingsManager = SettingsManager.inMemory(
                 Settings(retry = RetrySettings(enabled = false))
             ),
@@ -478,6 +283,113 @@ class AgentNavigationTest {
             AgentSession.NavigationOutcome.NAVIGATED,
             session.navigateTree(branchA).outcome
         )
+    }
+
+    /** Hold the write mutex so a navigation can suspend before it moves the leaf. */
+    private suspend fun withBlockedTreeWrite(
+        block: suspend CoroutineScope.(AgentSession, String) -> Unit
+    ) = coroutineScope {
+        val writeEntered = CompletableDeferred<Unit>()
+        val releaseWrite = CountDownLatch(1)
+        var blockAppend = false
+        val (manager, target) = forkedSession {
+            if (blockAppend) {
+                writeEntered.complete(Unit)
+                check(releaseWrite.await(10, TimeUnit.SECONDS)) { "Timed out holding tree write" }
+            }
+        }
+        val session = AgentSession(
+            agent = restoredAgent(StreamFn { _, _, _ -> error("Unexpected stream") }, manager),
+            manager = manager,
+            settingsManager = SettingsManager.inMemory()
+        )
+        blockAppend = true
+        val writer = launch(Dispatchers.IO) { manager.appendModelChange(model.provider, model.id) }
+        try {
+            writeEntered.await()
+            block(session, target)
+        } finally {
+            releaseWrite.countDown()
+        }
+        writer.join()
+    }
+
+    @Test
+    fun `navigation holds admission and blocks idle until session abort`() = runTest {
+        withBlockedTreeWrite { session, target ->
+            val oldLeaf = session.sessionManager.getLeafId()
+            val navigation =
+                async(start = CoroutineStart.UNDISPATCHED) { session.navigateTree(target) }
+            val idle = launch(start = CoroutineStart.UNDISPATCHED) { session.waitForIdle() }
+
+            assertFalse(session.isIdle)
+            assertFalse(idle.isCompleted)
+            assertFailsWith<IllegalStateException> { session.navigateTree(target) }
+            val rejectedPrompt = assertFailsWith<IllegalStateException> { session.prompt("raced") }
+            assertEquals(
+                "Cannot submit a prompt while compaction is in progress. " +
+                    "Wait for compaction to finish and retry.",
+                rejectedPrompt.message
+            )
+
+            session.abort()
+            idle.join()
+            val result = navigation.await()
+            assertTrue(result.cancelled)
+            assertTrue(result.aborted)
+            assertTrue(session.isIdle)
+            assertEquals(oldLeaf, session.sessionManager.getLeafId())
+        }
+    }
+
+    @Test
+    fun `manual compaction aborts suspended navigation before preparation`() = runTest {
+        withBlockedTreeWrite { session, target ->
+            val oldLeaf = session.sessionManager.getLeafId()
+            val navigation =
+                async(start = CoroutineStart.UNDISPATCHED) { session.navigateTree(target) }
+            assertFalse(session.isIdle)
+
+            val failure = assertFailsWith<IllegalStateException> { session.compact() }
+
+            assertEquals(formatNoModelSelectedMessage(), failure.message)
+            assertTrue(navigation.await().aborted)
+            assertTrue(session.isIdle)
+            assertEquals(oldLeaf, session.sessionManager.getLeafId())
+        }
+    }
+
+    @Test
+    fun `caller cancellation propagates and releases navigation ownership`() = runTest {
+        withBlockedTreeWrite { session, target ->
+            val oldLeaf = session.sessionManager.getLeafId()
+            val navigation = launch(start = CoroutineStart.UNDISPATCHED) {
+                assertFailsWith<CancellationException> { session.navigateTree(target) }
+            }
+            assertFalse(session.isIdle)
+
+            navigation.cancelAndJoin()
+
+            assertTrue(session.isIdle)
+            assertEquals(oldLeaf, session.sessionManager.getLeafId())
+        }
+    }
+
+    @Test
+    fun `retirement aborts suspended navigation and rejects new navigation`() = runTest {
+        withBlockedTreeWrite { session, target ->
+            val oldLeaf = session.sessionManager.getLeafId()
+            val navigation =
+                async(start = CoroutineStart.UNDISPATCHED) { session.navigateTree(target) }
+            assertFalse(session.isIdle)
+
+            session.dispose()
+
+            assertTrue(navigation.await().aborted)
+            assertFailsWith<CancellationException> { session.navigateTree(target) }
+            assertTrue(session.isIdle)
+            assertEquals(oldLeaf, session.sessionManager.getLeafId())
+        }
     }
 
     @Test

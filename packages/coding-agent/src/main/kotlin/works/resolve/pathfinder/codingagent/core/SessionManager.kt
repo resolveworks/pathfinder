@@ -379,7 +379,7 @@ fun buildContextEntries(
  * it as text for assistant/tool-result content; the typed port always
  * projects the [Content] list.
  */
-internal fun projectContextEntry(entry: SessionEntry, edit: ContextEditEntry?): List<Message> {
+private fun projectContextEntry(entry: SessionEntry, edit: ContextEditEntry?): List<Message> {
     val messages = sessionEntryToContextMessages(entry)
     if (edit == null) return messages
     val replacement = edit.replacement ?: return emptyList()
@@ -1479,33 +1479,6 @@ class SessionManager private constructor(
             rebuildSnapshot()
         }
     }
-
-    /**
-     * Branch from [branchFromId] while appending a summary of the abandoned
-     * path: the summary entry's `fromId` records the old leaf (or "root"),
-     * the leaf moves to [branchFromId], and the entry is appended as its
-     * child. Returns the entry id.
-     */
-    suspend fun branchWithSummary(branchFromId: String?, summary: String, usage: Usage?): String =
-        withContext(ioDispatcher) {
-            mutex.withLock {
-                if (branchFromId != null && !byId.containsKey(branchFromId)) {
-                    throw SessionError(SessionErrorCode.NOT_FOUND, "Entry $branchFromId not found")
-                }
-                val previousLeafId = leafIdLocked
-                val fromId = leafIdLocked ?: "root"
-                val entry = BranchSummaryEntry(
-                    id = generateId(),
-                    parentId = branchFromId,
-                    timestamp = now(),
-                    fromId = fromId,
-                    summary = summary,
-                    usage = usage
-                )
-                commitEntryLocked(entry, previousLeafId)
-                entry.id
-            }
-        }
 
     // =========================================================================
     // Reads (pi's tree traversal and context projection)

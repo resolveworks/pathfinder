@@ -296,6 +296,14 @@ class BuildContextTest {
     }
 
     @Test
+    fun `empty branch summary entries project nothing`() {
+        val root = msg("1", null, "user", "start")
+        val summary = branchSummary("2", root.id, "", "abandoned")
+
+        assertEquals(listOf(root.message), context(listOf(root, summary)))
+    }
+
+    @Test
     fun `complex tree with multiple branches and compaction`() {
         val entries = listOf(
             msg("1", null, "user", "start"),

@@ -426,11 +426,6 @@ class SettingsManagerTest {
             manager.getCompactionSettings()
         )
         assertEquals(
-            ResolvedBranchSummarySettings(reserveTokens = 16384L, skipPrompt = false),
-            manager.getBranchSummarySettings()
-        )
-        assertFalse(manager.getBranchSummarySkipPrompt())
-        assertEquals(
             RetrySettings(enabled = true, maxRetries = 3, baseDelayMs = 2000),
             manager.getRetrySettings()
         )
@@ -454,7 +449,6 @@ class SettingsManagerTest {
                 "keepRecentTokens": 2000,
                 "modelOverrides": {"anthropic/claude-sonnet": {"reserveTokens": 7}}
               },
-              "branchSummary": {"reserveTokens": 2048, "skipPrompt": true},
               "retry": {"enabled": false, "maxRetries": 1, "baseDelayMs": 500}
             }
             """.trimIndent()
@@ -479,11 +473,6 @@ class SettingsManagerTest {
             manager.getCompactionSettings()
         )
         assertEquals(7L, manager.getCompactionReserveTokens(model))
-        assertEquals(
-            ResolvedBranchSummarySettings(reserveTokens = 2048L, skipPrompt = true),
-            manager.getBranchSummarySettings()
-        )
-        assertTrue(manager.getBranchSummarySkipPrompt())
         assertEquals(
             RetrySettings(enabled = false, maxRetries = 1, baseDelayMs = 500),
             manager.getRetrySettings()
@@ -518,8 +507,7 @@ class SettingsManagerTest {
         val storage = InMemorySettingsStorage()
         writeStorage(
             storage,
-            """{"retry":{"enabled":"true","maxRetries":"1","baseDelayMs":"500"},""" +
-                """"branchSummary":{"reserveTokens":"5"}}"""
+            """{"retry":{"enabled":"true","maxRetries":"1","baseDelayMs":"500"}}"""
         )
         val manager = SettingsManager.fromStorage(storage)
         assertTrue(manager.drainErrors().isEmpty())
@@ -527,7 +515,6 @@ class SettingsManagerTest {
             RetrySettings(enabled = true, maxRetries = 1, baseDelayMs = 500),
             manager.getRetrySettings()
         )
-        assertEquals(5L, manager.getBranchSummarySettings().reserveTokens)
 
         writeStorage(storage, """{"compaction":{"reserveTokens":"100"}}"""")
         manager.reload()
