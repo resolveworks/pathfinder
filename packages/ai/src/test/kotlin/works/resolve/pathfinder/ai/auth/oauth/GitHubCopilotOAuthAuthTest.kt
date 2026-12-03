@@ -4,15 +4,15 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertIs
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -744,34 +744,24 @@ class GitHubCopilotOAuthAuthTest {
     }
 
     @Test
-    fun `cancellation after the enterprise prompt resolves fails with Login cancelled`() = runTest {
+    fun `cancellation after the enterprise prompt preserves the caller cancellation`() = runTest {
         val http = FakeHttpClient()
-        val outcome = CompletableDeferred<Throwable?>()
-        lateinit var loginJob: Job
+        val abort = CancellationException("User cancelled sign-in")
         val interaction = object : AuthInteraction {
             override suspend fun prompt(prompt: AuthPrompt): String {
-                // The prompt resolved first; the login signal aborts after,
-                // exactly pi's `interaction.signal.aborted` ordering.
-                loginJob.cancel()
-                return "  "
+                currentCoroutineContext().cancel(abort)
+                return ""
             }
 
-            override suspend fun notify(event: AuthEvent) {}
+            override suspend fun notify(event: AuthEvent) = Unit
         }
-        loginJob = launch {
-            try {
-                auth(http).login(interaction)
-                outcome.complete(null)
-            } catch (e: Throwable) {
-                outcome.complete(e)
-            }
+        val outcome = CompletableDeferred<Throwable?>()
+        launch {
+            outcome.complete(runCatching { auth(http).login(interaction) }.exceptionOrNull())
         }
 
-        val error = assertNotNull(outcome.await())
-        // pi throws a plain Error, so the abort surfaces as a login
-        // failure, not as swallowed user-cancel.
-        assertIs<IllegalStateException>(error)
-        assertEquals("Login cancelled", error.message)
+        assertSame(abort, outcome.await())
+        assertTrue(http.requests.isEmpty())
     }
 
     @Test

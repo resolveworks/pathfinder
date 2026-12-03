@@ -129,11 +129,6 @@ class OpenAiChatGPTOAuth(
                     AuthEvent.Progress("Exchanging authorization code for tokens...")
                 )
                 exchangeAuthorizationCode(result.code, pair.verifier, result.clientId)
-            } catch (error: CancellationException) {
-                // pi maps an interaction abort during login to the same
-                // "Login cancelled" failure as the other OAuth flows; a
-                // bare cancellation would be swallowed as user-cancel.
-                throw IllegalStateException("Login cancelled", error)
             } finally {
                 manual.cancel()
                 callbackResult.cancel()

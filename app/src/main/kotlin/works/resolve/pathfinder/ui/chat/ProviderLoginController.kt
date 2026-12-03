@@ -36,11 +36,8 @@ internal class ProviderLoginController(
     private val loginProcessGuard: LoginProcessGuard,
     /** Runs in [scope] with the flow state already cleared. */
     private val onLoginSucceeded: suspend () -> Unit,
-    /**
-     * Runs in [scope] with the flow state already cleared; the raw cause is
-     * never surfaced — the owner maps it to a safe static error.
-     */
-    private val onLoginFailed: suspend (cause: Throwable) -> Unit
+    /** No cause is passed: OAuth failures can contain provider-supplied descriptions. */
+    private val onLoginFailed: suspend () -> Unit
 ) {
     private var authJob: Job? = null
     private var pendingPromptReply: CompletableDeferred<String>? = null
@@ -74,9 +71,9 @@ internal class ProviderLoginController(
                     // failure: clear and stop without the failure path.
                     _flow.value = null
                     return@launch
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     _flow.value = null
-                    onLoginFailed(e)
+                    onLoginFailed()
                     return@launch
                 }
                 _flow.value = null

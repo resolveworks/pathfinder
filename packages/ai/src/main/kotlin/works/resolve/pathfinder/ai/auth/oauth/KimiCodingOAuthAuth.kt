@@ -6,8 +6,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import works.resolve.pathfinder.ai.auth.AuthEvent
 import works.resolve.pathfinder.ai.auth.AuthInteraction
@@ -91,8 +89,7 @@ class KimiCodingOAuthAuth(
             )
         }
 
-        val json = readJson(response)
-        val record = json as? JsonObject
+        val record = readJson(response)
         val deviceCode = record.string("device_code")
         val userCode = record.string("user_code")
         val verificationUri = trustedHttpUrl(record.string("verification_uri"))
@@ -131,8 +128,7 @@ class KimiCodingOAuthAuth(
         )
     }
 
-    internal fun parseTokenResponse(json: JsonElement?, operation: String): TokenResponse {
-        val record = json as? JsonObject
+    internal fun parseTokenResponse(record: JsonObject?, operation: String): TokenResponse {
         val accessToken = record.string("access_token")
         val refreshToken = record.string("refresh_token")
         val expiresIn = record.strictDouble("expires_in")
@@ -186,11 +182,10 @@ class KimiCodingOAuthAuth(
             )
         }
 
-        val json = readJson(response)
-        val record = json as? JsonObject
+        val record = readJson(response)
         if (response.status in 200..299 && record.string("access_token") != null) {
             return try {
-                OAuthDeviceCodePollResult.Complete(parseTokenResponse(json, "poll"))
+                OAuthDeviceCodePollResult.Complete(parseTokenResponse(record, "poll"))
             } catch (error: IllegalStateException) {
                 OAuthDeviceCodePollResult.Failed(error.message ?: error.toString())
             }
@@ -221,25 +216,13 @@ class KimiCodingOAuthAuth(
         }
     }
 
-    /**
-     * Cancellation: pi checks `signal.aborted` before every attempt (its
-     * `sleep` also rejects on abort) and throws a plain
-     * `Error("Kimi Code token refresh aborted")`; the port retags that
-     * checkpoint onto [IllegalStateException] — a bare
-     * [CancellationException] would be swallowed as a silent user-cancel by
-     * the app instead of surfacing as a failure like pi's Error.
-     */
     internal suspend fun refreshToken(refreshTokenValue: String): TokenResponse {
         var lastError: IllegalStateException? = null
         for (attempt in 0..REFRESH_MAX_RETRIES) {
             if (attempt > 0) {
                 delay(1000L shl (attempt - 1))
             }
-            try {
-                currentCoroutineContext().ensureActive()
-            } catch (error: CancellationException) {
-                throw IllegalStateException("Kimi Code token refresh aborted", error)
-            }
+            currentCoroutineContext().ensureActive()
 
             val response: OAuthHttpResponse
             try {
@@ -266,10 +249,9 @@ class KimiCodingOAuthAuth(
                 continue
             }
 
-            val json = readJson(response)
-            val record = json as? JsonObject
+            val record = readJson(response)
             if (response.status in 200..299) {
-                return parseTokenResponse(json, "refresh")
+                return parseTokenResponse(record, "refresh")
             }
 
             // Unauthorized: the stored credential is dead; Models clears it and prompts re-login.
@@ -290,7 +272,7 @@ class KimiCodingOAuthAuth(
                 continue
             }
 
-            val detail = safeErrorDetail(json)
+            val detail = safeErrorDetail(record)
             throw IllegalStateException(
                 "Kimi Code token refresh failed with status ${response.status}: $detail"
             )
@@ -327,19 +309,10 @@ class KimiCodingOAuthAuth(
         internal fun isRetryableRefreshFailure(status: Int): Boolean =
             status == 429 || status >= 500
 
-        /**
-         * JS `typeof [] === "object"`, so any non-null JSON object *or array*
-         * is returned as-is; scalars and unparseable bodies become null.
-         * Field access still only succeeds on [JsonObject], matching pi's
-         * `json?.field` → `undefined` on arrays.
-         */
-        internal fun readJson(response: OAuthHttpResponse): JsonElement? {
-            val parsed = try {
-                lenientJson.parseToJsonElement(response.body.toString(Charsets.UTF_8))
-            } catch (_: Exception) {
-                return null
-            }
-            return if (parsed is JsonObject || parsed is JsonArray) parsed else null
+        private fun readJson(response: OAuthHttpResponse): JsonObject? = try {
+            lenientJson.parseToJsonElement(response.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
         }
 
         /**
@@ -361,8 +334,7 @@ class KimiCodingOAuthAuth(
          * unparseable body, a non-object, or no error fields — is replaced by
          * [REDACTED_BODY], never interpolated.
          */
-        private fun safeErrorDetail(json: JsonElement?): String {
-            val record = json as? JsonObject
+        private fun safeErrorDetail(record: JsonObject?): String {
             val detail = listOfNotNull(
                 record.string("error"),
                 record.string("error_description")

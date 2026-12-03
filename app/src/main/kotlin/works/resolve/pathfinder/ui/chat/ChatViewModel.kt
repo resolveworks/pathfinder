@@ -139,7 +139,7 @@ class ChatViewModel(
         getDeviceId = settingsStore::deviceId,
         loginProcessGuard = loginProcessGuard,
         onLoginSucceeded = { onCredentialStored() },
-        onLoginFailed = { cause -> setError(UiString(R.string.error_auth_login), cause) }
+        onLoginFailed = { setError(UiString(R.string.error_auth_login)) }
     )
 
     private val providerCredentials = ProviderCredentialsController(

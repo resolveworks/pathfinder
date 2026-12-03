@@ -4,13 +4,12 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
+import kotlin.test.assertIs
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.currentTime
@@ -351,12 +350,9 @@ class DeviceCodePollerTest {
     }
 
     @Test
-    fun `cancelling during sleep fails with Login cancelled`() = runTest {
-        // pi rejects an aborted sleep with a plain Error("Login cancelled"),
-        // so the failure must surface as a non-cancellation exception.
+    fun `cancelling during sleep preserves the caller cancellation`() = runTest {
         val outcome = CompletableDeferred<Throwable?>()
-        lateinit var job: Job
-        job = launch {
+        val job = launch {
             try {
                 pollOAuthDeviceCodeFlow(
                     OAuthDeviceCodePollOptions(
@@ -371,18 +367,13 @@ class DeviceCodePollerTest {
             }
         }
         testScheduler.runCurrent() // first poll, then the 5s sleep
-        job.cancel()
-        val error = assertNotNull(outcome.await())
-        // On Android CancellationException IS an IllegalStateException, so
-        // the discriminating check is that it is NOT a cancellation: pi's
-        // plain-Error abort must not collapse into the silent user-cancel
-        // channel.
-        assertFalse(error is CancellationException)
-        assertEquals("Login cancelled", error.message)
+        val abort = CancellationException("User cancelled sign-in")
+        job.cancel(abort)
+        assertEquals(abort.message, assertIs<CancellationException>(outcome.await()).message)
     }
 
     @Test
-    fun `cancellation observed before the first poll fails with Login cancelled`() = runTest {
+    fun `cancellation before the first poll preserves the caller cancellation`() = runTest {
         // pi checks `signal.aborted` at the top of every poll iteration; the
         // ATOMIC start runs the flow body with an already-cancelled job so
         // the between-polls checkpoint fires before any poll happens.
@@ -390,7 +381,7 @@ class DeviceCodePollerTest {
         val job = launch(start = CoroutineStart.ATOMIC) {
             try {
                 pollOAuthDeviceCodeFlow(
-                    OAuthDeviceCodePollOptions(poll = { OAuthDeviceCodePollResult.Complete("ok") }),
+                    OAuthDeviceCodePollOptions<String>(poll = { error("unexpected poll") }),
                     clock = virtualClock()
                 )
                 outcome.complete(null)
@@ -398,9 +389,8 @@ class DeviceCodePollerTest {
                 outcome.complete(e)
             }
         }
-        job.cancel()
-        val error = assertNotNull(outcome.await())
-        assertFalse(error is CancellationException)
-        assertEquals("Login cancelled", error.message)
+        val abort = CancellationException("User cancelled sign-in")
+        job.cancel(abort)
+        assertEquals(abort.message, assertIs<CancellationException>(outcome.await()).message)
     }
 }

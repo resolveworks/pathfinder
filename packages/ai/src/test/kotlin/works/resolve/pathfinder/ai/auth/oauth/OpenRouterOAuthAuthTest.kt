@@ -345,6 +345,50 @@ class OpenRouterOAuthAuthTest {
     }
 
     @Test
+    fun `login timeout cancels a callback waiting for foreground before exchanging`() =
+        runBlocking {
+            supervisorScope {
+                val foreground = AppForegroundGate().apply { onAppBackgrounded() }
+                val waitingForForeground = CompletableDeferred<Unit>()
+                val gateCancelled = CompletableDeferred<Boolean>()
+                val gate = OAuthForegroundGate {
+                    waitingForForeground.complete(Unit)
+                    try {
+                        foreground.awaitForeground()
+                        gateCancelled.complete(false)
+                    } catch (error: CancellationException) {
+                        gateCancelled.complete(true)
+                        throw error
+                    }
+                }
+                val http = FakeHttpClient()
+                val auth = OpenRouterOAuthAuth(
+                    ForegroundGatedOAuthHttpClient(http, gate),
+                    fixedPkce(),
+                    loginTimeoutMs = 2_000
+                )
+                val interaction = HangingInteraction()
+                val login = async { auth.login(interaction) }
+                val callbackUrl = callbackUrlFrom(interaction.authUrl.await().url)
+                val browser = async {
+                    assertFailsWith<IOException> { httpGet("$callbackUrl?code=authorization-code") }
+                }
+
+                try {
+                    withTimeout(5_000) { waitingForForeground.await() }
+                    val error = assertFailsWith<IllegalStateException> { login.await() }
+                    assertEquals("OpenRouter sign-in timed out", error.message)
+                } finally {
+                    foreground.onAppForegrounded()
+                }
+                assertTrue(withTimeout(5_000) { gateCancelled.await() })
+                assertTrue(http.requests.isEmpty())
+                browser.await()
+            }
+            Unit
+        }
+
+    @Test
     fun `manual-prompt answer wins when no callback arrives`() = runBlocking {
         val (auth, http) = flow()
         val credential = auth.login(

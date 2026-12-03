@@ -48,7 +48,7 @@ internal interface LoopbackCallbackHandle<R> {
     /** Hands the login to the manual path without failing. */
     fun cancelWait()
 
-    /** Idempotent; stops accepting and closes all browser connections. */
+    /** Idempotent; cancels handlers and closes the listener and browser connections. */
     fun close()
 }
 
@@ -136,19 +136,19 @@ internal class LoopbackOAuthServer<R>(
             }
 
             val connections = mutableSetOf<Socket>()
-            fun closeConnections() = synchronized(connections) {
-                runCatching { serverSocket.close() }
-                // A browser can send a later login's callback over a spare connection to this server.
-                connections.forEach { socket -> runCatching { socket.close() } }
-                connections.clear()
-            }
-
             val scope = kotlinx.coroutines.CoroutineScope(SupervisorJob() + Dispatchers.IO)
-            callerJob.invokeOnCompletion { cause ->
-                if (cause is CancellationException) {
-                    closeConnections()
-                    scope.cancel()
+            fun closeServer() {
+                // Closing sockets alone won't stop a callback suspended at the foreground gate.
+                scope.cancel()
+                synchronized(connections) {
+                    runCatching { serverSocket.close() }
+                    // A browser can send a later login's callback over a spare connection to this server.
+                    connections.forEach { socket -> runCatching { socket.close() } }
+                    connections.clear()
                 }
+            }
+            callerJob.invokeOnCompletion { cause ->
+                if (cause is CancellationException) closeServer()
             }
             scope.launch {
                 while (true) {
@@ -189,7 +189,7 @@ internal class LoopbackOAuthServer<R>(
 
                 override fun cancelWait() = settle(null)
 
-                override fun close() = closeConnections()
+                override fun close() = closeServer()
             }
             handle
         }
@@ -210,6 +210,7 @@ internal class LoopbackOAuthServer<R>(
             return
         }
 
+        currentCoroutineContext().ensureActive()
         val response = try {
             handler(request, settle)
         } catch (e: CancellationException) {

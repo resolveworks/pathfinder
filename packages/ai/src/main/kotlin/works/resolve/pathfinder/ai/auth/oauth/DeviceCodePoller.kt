@@ -2,12 +2,10 @@ package works.resolve.pathfinder.ai.auth.oauth
 
 import kotlin.math.max
 import kotlin.time.Clock
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 
-private const val CANCEL_MESSAGE = "Login cancelled"
 private const val TIMEOUT_MESSAGE = "Device flow timed out"
 private const val SLOW_DOWN_TIMEOUT_MESSAGE =
     "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again."
@@ -38,37 +36,12 @@ class OAuthDeviceCodePollOptions<T>(
 )
 
 /**
- * pi rejects an aborted sleep with a plain `Error` carrying the cancel
- * message; the port retags the same condition onto
- * [IllegalStateException] — a bare [CancellationException] would be
- * swallowed as a silent user-cancel by the app instead of surfacing as a
- * login failure like pi's Error.
- */
-private suspend fun abortableSleep(ms: Long, cancelMessage: String) {
-    try {
-        delay(ms)
-    } catch (e: CancellationException) {
-        throw IllegalStateException(cancelMessage, e)
-    }
-}
-
-/**
  * pi sleeps through `setTimeout(ms)`, which truncates fractional
  * milliseconds and clamps sub-1ms delays to 1 (Node `Timeout` clamp,
  * `insert`'s `MathTrunc`).
  */
 private fun setTimeoutMs(ms: Double): Long = if (ms >= 1) ms.toLong() else 1L
 
-/**
- * Divergence from pi: pi cancels through an `AbortSignal` and observes it
- * via `signal.aborted`; here coroutine cancellation surfaces as a
- * [CancellationException], retagged onto [IllegalStateException] with the
- * upstream cancel message so the abort surfaces as a login failure. pi's
- * plain-Error checkpoints would otherwise collapse into Kotlin's silent
- * user-cancel channel. [clock] is injectable for deterministic tests only,
- * and sleeping uses [delay], which virtual-time test schedulers skip
- * automatically.
- */
 internal suspend fun <T> pollOAuthDeviceCodeFlow(
     options: OAuthDeviceCodePollOptions<T>,
     clock: Clock = Clock.System
@@ -90,19 +63,12 @@ internal suspend fun <T> pollOAuthDeviceCodeFlow(
     if (options.waitBeforeFirstPoll) {
         val remainingMs = deadline - now()
         if (remainingMs > 0) {
-            abortableSleep(setTimeoutMs(minOf(intervalMs.toDouble(), remainingMs)), CANCEL_MESSAGE)
+            delay(setTimeoutMs(minOf(intervalMs.toDouble(), remainingMs)))
         }
     }
 
     while (now() < deadline) {
-        // pi checks `signal.aborted` between polls and throws a plain Error;
-        // the retag keeps the abort a surfaced login failure, not a silent
-        // user-cancel.
-        try {
-            currentCoroutineContext().ensureActive()
-        } catch (error: CancellationException) {
-            throw IllegalStateException(CANCEL_MESSAGE, error)
-        }
+        currentCoroutineContext().ensureActive()
 
         when (val result = options.poll()) {
             is OAuthDeviceCodePollResult.Complete -> return result.value
@@ -134,7 +100,7 @@ internal suspend fun <T> pollOAuthDeviceCodeFlow(
             break
         }
 
-        abortableSleep(setTimeoutMs(minOf(intervalMs.toDouble(), remainingMs)), CANCEL_MESSAGE)
+        delay(setTimeoutMs(minOf(intervalMs.toDouble(), remainingMs)))
     }
 
     throw IllegalStateException(

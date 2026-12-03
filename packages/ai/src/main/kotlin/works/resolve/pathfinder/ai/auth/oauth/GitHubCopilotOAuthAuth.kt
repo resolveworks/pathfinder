@@ -72,14 +72,7 @@ class GitHubCopilotOAuthAuth(
                 placeholder = "company.ghe.com"
             )
         )
-        try {
-            currentCoroutineContext().ensureActive()
-        } catch (error: CancellationException) {
-            // pi throws a plain Error("Login cancelled") here, surfacing as a
-            // login failure; a CancellationException would be swallowed as
-            // user-cancel instead.
-            throw IllegalStateException("Login cancelled", error)
-        }
+        currentCoroutineContext().ensureActive()
 
         val trimmed = trimJsWhitespace(input)
         val enterpriseDomain = normalizeDomain(input)

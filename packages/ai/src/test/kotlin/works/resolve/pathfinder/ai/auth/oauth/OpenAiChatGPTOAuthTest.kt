@@ -7,6 +7,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -266,17 +267,16 @@ class OpenAiChatGPTOAuthTest {
     }
 
     @Test
-    fun `caller abort during login fails with Login cancelled`() = runBlocking {
+    fun `caller abort during login preserves the cancellation`() = runBlocking {
         val http = FakeHttpClient { tokenResponse() }
         val auth = flow(http)
-        val interaction = Interaction {
-            throw kotlinx.coroutines.CancellationException("cancelled")
-        }
+        val abort = CancellationException("User cancelled sign-in")
+        val interaction = Interaction { throw abort }
 
-        val error = assertFailsWith<IllegalStateException> {
+        val error = assertFailsWith<CancellationException> {
             auth.login(interaction, LoginOptions(getDeviceId = { deviceId }))
         }
-        assertEquals("Login cancelled", error.message)
+        assertEquals(abort.message, error.message)
         assertTrue(http.requests.isEmpty())
     }
 

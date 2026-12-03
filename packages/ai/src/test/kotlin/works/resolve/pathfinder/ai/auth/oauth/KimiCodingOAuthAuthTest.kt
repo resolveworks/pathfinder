@@ -3,15 +3,13 @@ package works.resolve.pathfinder.ai.auth.oauth
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -200,11 +198,8 @@ class KimiCodingOAuthAuthTest {
     }
 
     @Test
-    fun `login cancelled during device polling fails with Login cancelled`() = runTest {
-        // pi's poller rejects an aborted sleep with a plain
-        // Error("Login cancelled") that surfaces as a login failure; a bare
-        // CancellationException would be swallowed as a silent user-cancel.
-        val (flow, _) = newFlow { request ->
+    fun `cancellation during the first poll wait preserves the caller cancellation`() = runTest {
+        val (flow, http) = newFlow { request ->
             if (request.url.endsWith("device_authorization")) {
                 json(200, deviceAuthorizationBody())
             } else {
@@ -212,8 +207,7 @@ class KimiCodingOAuthAuthTest {
             }
         }
         val outcome = CompletableDeferred<Throwable?>()
-        lateinit var job: Job
-        job = launch {
+        val job = launch {
             try {
                 flow.login(RecordingInteraction())
                 outcome.complete(null)
@@ -222,14 +216,10 @@ class KimiCodingOAuthAuthTest {
             }
         }
         testScheduler.runCurrent() // device authorization, then the pre-poll sleep
-        job.cancel()
-        val error = assertNotNull(outcome.await())
-        // On Android CancellationException IS an IllegalStateException, so
-        // the discriminating check is that it is NOT a cancellation: pi's
-        // plain-Error abort must not collapse into the silent user-cancel
-        // channel.
-        assertFalse(error is CancellationException)
-        assertEquals("Login cancelled", error.message)
+        val abort = CancellationException("User cancelled sign-in")
+        job.cancel(abort)
+        assertEquals(abort.message, assertIs<CancellationException>(outcome.await()).message)
+        assertEquals(1, http.requests.size)
     }
 
     @Test
@@ -568,11 +558,8 @@ class KimiCodingOAuthAuthTest {
     }
 
     @Test
-    fun `cancelled caller at the refresh checkpoint fails with pi's abort message`() = runTest {
-        // pi checks `signal.aborted` before every refresh attempt and throws a
-        // plain Error("Kimi Code token refresh aborted"); the ATOMIC start
-        // runs the body with an already-cancelled job so the attempt-0
-        // checkpoint fires before any exchange.
+    fun `cancellation at the refresh checkpoint preserves the caller cancellation`() = runTest {
+        // Start with an already-cancelled job to exercise the pre-request checkpoint.
         val (flow, http) = newFlow {
             json(200, "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_in\":60}")
         }
@@ -585,10 +572,9 @@ class KimiCodingOAuthAuthTest {
                 outcome.complete(e)
             }
         }
-        job.cancel()
-        val error = assertNotNull(outcome.await())
-        assertFalse(error is CancellationException)
-        assertEquals("Kimi Code token refresh aborted", error.message)
+        val abort = CancellationException("Caller cancelled refresh")
+        job.cancel(abort)
+        assertEquals(abort.message, assertIs<CancellationException>(outcome.await()).message)
         assertEquals(0, http.requests.size)
     }
 
@@ -716,14 +702,17 @@ class KimiCodingOAuthAuthTest {
     }
 
     @Test
-    fun `array device authorization body fails as a malformed response`() = runTest {
-        // JS typeof [] === "object", so readJson keeps the array; field lookups fail
-        val (flow, _) = newFlow { json(200, "[\"device_code\"]") }
-
-        val error = assertFailsWith<IllegalStateException> { flow.login(RecordingInteraction()) }
-        assertEquals(
-            "Invalid Kimi Code device authorization response: <redacted response body>",
-            error.message
+    fun `array device authorization bodies use the redacted diagnostics`() = runTest {
+        val cases = mapOf(
+            200 to "Invalid Kimi Code device authorization response: <redacted response body>",
+            500 to "Kimi Code device authorization failed with status 500: <redacted response body>"
         )
+        for ((status, message) in cases) {
+            val (flow, _) = newFlow { json(status, "[{\"error\":\"secret\"}]") }
+
+            val error =
+                assertFailsWith<IllegalStateException> { flow.login(RecordingInteraction()) }
+            assertEquals(message, error.message)
+        }
     }
 }
