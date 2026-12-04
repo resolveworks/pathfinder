@@ -12,6 +12,8 @@ import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.utils.normalizedHttpUrlOrNull
 import works.resolve.pathfinder.ai.utils.str
 
+internal const val MAX_CONTENT_CHARS = 50_000
+
 /** Failure of a page fetch; thrown through [AgentTool.execute] so the loop turns it into an error tool result. */
 class WebFetchException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
@@ -20,13 +22,12 @@ data class PageContent(
     val url: String,
     val title: String?,
     val content: String,
-    /** WebView reports only error statuses, so successful WebView loads use 200. */
     val httpStatus: Int,
-    /** Selects literal rendering in chat. PDF extraction keeps the default presentation. */
+    /** Selects literal rendering in chat for text and PDF documents. */
     val isPlainText: Boolean = false
 )
 
-/** Loads a URL and returns its rendered, readable content. */
+/** Loads a URL and returns its readable content. */
 fun interface PageFetcher {
     suspend fun fetch(url: String): PageContent
 }
@@ -75,8 +76,8 @@ class WebFetchTool(private val fetcher: PageFetcher) : AgentTool {
         val target = normalizedHttpUrlOrNull(url)
             ?: throw IllegalArgumentException("web_fetch: 'url' must be an absolute http(s) URL")
         val page = fetcher.fetch(target)
-        val text = if (page.content.isBlank()) {
-            "No readable content found at $url."
+        val text = if (page.content.isEmpty() || (!page.isPlainText && page.content.isBlank())) {
+            "No readable content found at ${page.url}."
         } else {
             formatContent(page)
         }
@@ -102,9 +103,6 @@ class WebFetchTool(private val fetcher: PageFetcher) : AgentTool {
     companion object {
         const val NAME = "web_fetch"
         internal const val PLAIN_TEXT_DETAIL = "plainText"
-
-        /** Caps the returned content roughly at pi's 50 KiB tool-output budget. */
-        private const val MAX_CONTENT_CHARS = 50_000
 
         private fun truncate(text: String): String = if (text.length <= MAX_CONTENT_CHARS) {
             text

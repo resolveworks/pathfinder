@@ -1,0 +1,281 @@
+package works.resolve.pathfinder.tools.webfetch
+
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.MILLISECONDS
+import java.util.concurrent.TimeUnit.SECONDS
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.test.runTest
+import okhttp3.Call
+import okhttp3.Dispatcher
+import okhttp3.EventListener
+import okhttp3.OkHttpClient
+import okhttp3.Response
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
+import okio.GzipSink
+import okio.buffer
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+
+class DocumentBodyReaderTest {
+    @get:Rule
+    val temp = TemporaryFolder()
+
+    private val server = MockWebServer().apply { start() }
+
+    @AfterTest
+    fun tearDown() = server.shutdown()
+
+    @Test
+    fun `GET uses the redirected URL and status and preserves charset and whitespace`() = runTest {
+        val text = "  café\r\n\t# literal  \n\n"
+        server.enqueue(redirectTo("/final.txt"))
+        server.enqueue(
+            MockResponse().setResponseCode(203)
+                .setHeader("Content-Type", "text/plain; charset=ISO-8859-1")
+                .setBody(Buffer().write(text.toByteArray(Charsets.ISO_8859_1)))
+        )
+
+        val result = reader().read(url("/start"), DocumentKind.TEXT)
+
+        assertEquals(PageContent(url("/final.txt"), null, text, 203, isPlainText = true), result)
+        for (path in listOf("/start", "/final.txt")) {
+            val request = server.takeRequest(1, SECONDS)!!
+            assertEquals(path, request.path)
+            assertEquals("GET", request.method)
+            assertNull(request.getHeader("Cookie"))
+            assertNull(request.getHeader("Authorization"))
+        }
+    }
+
+    @Test
+    fun `HTTP error uses the final URL and status without extracting the error body`() = runTest {
+        server.enqueue(redirectTo("/gone"))
+        server.enqueue(document("application/pdf", "error").setResponseCode(410))
+
+        val error = assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.PDF) }
+
+        assertContains(error.message.orEmpty(), "${url("/gone")}: HTTP 410")
+        assertTempEmpty()
+    }
+
+    @Test
+    fun `an HTML login redirect fails the PDF GET`() = runTest {
+        server.enqueue(redirectTo("/login"))
+        server.enqueue(document("text/html", "<html>Login</html>"))
+
+        val error = assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.PDF) }
+
+        assertContains(error.message.orEmpty(), "${url("/login")} (HTTP 200)")
+        assertContains(error.message.orEmpty(), "text/html")
+        assertTempEmpty()
+    }
+
+    @Test
+    fun `the GET must explicitly identify the expected kind`() = runTest {
+        for (type in listOf(null, "application/octet-stream", "application/pdf")) {
+            val response = MockResponse().setBody("ordinary text")
+            if (type != null) response.setHeader("Content-Type", type)
+            server.enqueue(response)
+
+            val error =
+                assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.TEXT) }
+
+            assertContains(error.message.orEmpty(), type ?: "missing Content-Type")
+        }
+    }
+
+    @Test
+    fun `a non HTTP redirect does not produce document content`() = runTest {
+        server.enqueue(redirectTo("file:///somewhere/document.txt"))
+
+        val error = assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.TEXT) }
+
+        assertContains(error.message.orEmpty(), "${url()}: HTTP 302")
+    }
+
+    @Test
+    fun `JSON is returned literally with at most one code unit beyond the output budget`() =
+        runTest {
+            val prefix = "  [\"" + "€".repeat(MAX_CONTENT_CHARS)
+            server.enqueue(document("application/json", "$prefix\"]  \n"))
+
+            val result = reader().read(url(), DocumentKind.TEXT)
+
+            assertEquals(prefix.take(MAX_CONTENT_CHARS + 1), result.content)
+            assertTrue(result.isPlainText)
+        }
+
+    @Test
+    fun `a stateful decoder that produces no characters still has a byte cap`() = runTest {
+        val shiftToAscii = "\u001b(B"
+        server.enqueue(document("text/plain; charset=ISO-2022-JP", shiftToAscii.repeat(400_000)))
+
+        val error = assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.TEXT) }
+
+        assertContains(error.message.orEmpty(), "byte fetch cap")
+    }
+
+    @Test
+    fun `PDF extraction reads the private spool and returns literal bounded text`() = runTest {
+        val body = "%PDF-1.7\n..."
+        val text = "  # literal\n" + "x".repeat(MAX_CONTENT_CHARS)
+        server.enqueue(redirectTo("/final.pdf"))
+        server.enqueue(document("application/pdf", body))
+        val reader = reader(extract = { finalUrl, file ->
+            assertEquals(url("/final.pdf"), finalUrl)
+            assertEquals(temp.root, file.parentFile)
+            assertEquals(body, file.readText())
+            text
+        })
+
+        val result = reader.read(url(), DocumentKind.PDF)
+
+        assertEquals(
+            PageContent(url("/final.pdf"), null, text.take(MAX_CONTENT_CHARS + 1), 200, true),
+            result
+        )
+        assertTempEmpty()
+    }
+
+    @Test
+    fun `PDF cap applies to declared length and to a streamed decoded body`() = runTest {
+        server.enqueue(
+            document("application/pdf", "").setHeader("Content-Length", 26 * 1024 * 1024)
+        )
+        val gzip = Buffer()
+        GzipSink(gzip).buffer().use { sink ->
+            val mib = ByteArray(1024 * 1024)
+            repeat(25) { sink.write(mib) }
+            sink.writeByte(0)
+        }
+        server.enqueue(
+            MockResponse().setHeader("Content-Type", "application/pdf")
+                .setHeader("Content-Encoding", "gzip")
+                .setChunkedBody(gzip, 8192)
+        )
+
+        repeat(2) {
+            val error =
+                assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.PDF) }
+            assertContains(error.message.orEmpty(), "25 MiB fetch cap")
+            assertTempEmpty()
+        }
+    }
+
+    @Test
+    fun `whole call deadline still applies after headers`() = runTest {
+        var configuredTimeoutNanos = 0L
+        val receivedHeaders = CompletableDeferred<Unit>()
+        val client = OkHttpClient.Builder()
+            .readTimeout(0, MILLISECONDS)
+            .eventListener(object : EventListener() {
+                override fun callStart(call: Call) {
+                    configuredTimeoutNanos = call.timeout().timeoutNanos()
+                    call.timeout().timeout(750, MILLISECONDS)
+                }
+
+                override fun responseHeadersEnd(call: Call, response: Response) {
+                    receivedHeaders.complete(Unit)
+                }
+            }).build()
+        server.enqueue(document("text/plain", "delayed").setBodyDelay(2, SECONDS))
+
+        val error =
+            assertFailsWith<WebFetchException> { reader(client).read(url(), DocumentKind.TEXT) }
+
+        assertTrue(receivedHeaders.isCompleted)
+        assertContains(error.message.orEmpty(), "Timed out fetching ${url()} (HTTP 200)")
+        assertEquals(SECONDS.toNanos(30), configuredTimeoutNanos)
+        assertEquals(0, client.callTimeoutMillis)
+    }
+
+    @Test
+    fun `cancellation aborts PDF body IO and removes the partial file`() = runTest {
+        val bodyStarted = CompletableDeferred<Call>()
+        val idle = CompletableDeferred<Unit>()
+        val client = OkHttpClient.Builder()
+            .dispatcher(Dispatcher().apply { idleCallback = Runnable { idle.complete(Unit) } })
+            .eventListener(object : EventListener() {
+                override fun responseBodyStart(call: Call) {
+                    bodyStarted.complete(call)
+                }
+            }).build()
+        server.enqueue(document("application/pdf", "x".repeat(8193)).throttleBody(8192, 2, SECONDS))
+        val fetch = async { reader(client).read(url(), DocumentKind.PDF) }
+        val call = bodyStarted.await()
+        assertEquals(1, temp.root.listFiles()!!.size)
+
+        fetch.cancelAndJoin()
+
+        assertTrue(call.isCanceled())
+        idle.await()
+        assertTempEmpty()
+    }
+
+    @Test
+    fun `cancellation before resumption removes an already downloaded PDF`() = runTest {
+        val idle = CountDownLatch(1)
+        val client = OkHttpClient.Builder()
+            .dispatcher(Dispatcher().apply { idleCallback = Runnable { idle.countDown() } })
+            .build()
+        val fetch =
+            async(start = CoroutineStart.UNDISPATCHED) {
+                reader(client).read(url(), DocumentKind.PDF)
+            }
+        // Hold the response until fetch has suspended, then keep the test dispatcher
+        // from delivering the resume until the callback has relinquished the file.
+        server.enqueue(document("application/pdf", "ready"))
+        assertTrue(idle.await(5, SECONDS))
+        assertEquals(1, temp.root.listFiles()!!.size)
+
+        fetch.cancelAndJoin()
+
+        assertTempEmpty()
+    }
+
+    @Test
+    fun `cancellation during extraction removes the PDF`() = runTest {
+        val extracting = CompletableDeferred<Unit>()
+        server.enqueue(document("application/pdf", "ready"))
+        val reader = reader(extract = { _, file ->
+            assertTrue(file.exists())
+            extracting.complete(Unit)
+            awaitCancellation()
+        })
+        val fetch = async { reader.read(url(), DocumentKind.PDF) }
+        extracting.await()
+
+        fetch.cancelAndJoin()
+
+        assertTempEmpty()
+    }
+
+    private fun reader(
+        client: OkHttpClient = OkHttpClient(),
+        extract: suspend (String, File) -> String = { _, _ -> error("Unexpected PDF extraction") }
+    ) = DocumentBodyReader(temp.root, client, extract)
+
+    private fun url(path: String = "/doc"): String = server.url(path).toString()
+
+    private fun redirectTo(path: String): MockResponse =
+        MockResponse().setResponseCode(302).setHeader("Location", path)
+
+    private fun document(type: String, body: String): MockResponse =
+        MockResponse().setHeader("Content-Type", type).setBody(body)
+
+    private fun assertTempEmpty() = assertEquals(emptyList(), temp.root.listFiles()!!.toList())
+}

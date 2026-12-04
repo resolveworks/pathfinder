@@ -8,7 +8,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -107,18 +106,13 @@ class WebFetchToolTest {
         val requestedUrl = "https://example.com/"
         val finalUrl = "https://example.com/missing"
         val body = "\n  # Heading\n\t{ \"body\": \"*literal* `<tag>&`\" }  \n\n"
-        page = WebViewPageFetcher.parseTextExtraction(
-            requestedUrl,
-            finalUrl,
-            JsonPrimitive(body).toString(),
-            404
-        )
+        page = PageContent(finalUrl, null, body, 203, isPlainText = true)
 
         val result = tool.execute("call-1", args(requestedUrl)) {}
         assertEquals("Source: $finalUrl\n\n$body", resultText(result))
         assertEquals(
             buildJsonObject {
-                put("status", 404)
+                put("status", 203)
                 put("plainText", true)
             },
             result.details
@@ -128,17 +122,27 @@ class WebFetchToolTest {
     @Test
     fun `execute reports no readable content for a blank body`() = runBlocking {
         for (isPlainText in listOf(false, true)) {
-            page = PageContent("https://example.com/final", "Empty", " \t\n", 404, isPlainText)
+            page = PageContent("https://example.com/final", "Empty", "", 200, isPlainText)
             val result = tool.execute("call-1", args("https://example.com/")) {}
-            assertEquals("No readable content found at https://example.com/.", resultText(result))
+            assertEquals(
+                "No readable content found at https://example.com/final.",
+                resultText(result)
+            )
             assertEquals(
                 buildJsonObject {
-                    put("status", 404)
+                    put("status", 200)
                     if (isPlainText) put("plainText", true)
                 },
                 result.details
             )
         }
+    }
+
+    @Test
+    fun `execute preserves whitespace-only literal content`() = runBlocking {
+        page = PageContent("https://example.com/final", null, " \t\r\n", 200, isPlainText = true)
+        val result = tool.execute("call-1", args("https://example.com/")) {}
+        assertEquals("Source: https://example.com/final\n\n \t\r\n", resultText(result))
     }
 
     @Test
@@ -156,13 +160,12 @@ class WebFetchToolTest {
         val encoded = "{\"title\":\"Título — “quoted”\\nline\"," +
             "\"markdown\":\"# Heading\\n\\nSome *markdown* with \\u00e9 and \\\"quotes\\\"\"}"
         val page = WebViewPageFetcher.parseExtraction(
-            "https://example.com/",
             "https://example.com/final",
             encoded,
-            404
+            203
         )
         assertEquals("https://example.com/final", page.url)
-        assertEquals(404, page.httpStatus)
+        assertEquals(203, page.httpStatus)
         assertEquals("Título — “quoted”\nline", page.title)
         assertEquals("# Heading\n\nSome *markdown* with é and \"quotes\"", page.content)
         assertFalse(page.isPlainText)
@@ -171,7 +174,6 @@ class WebFetchToolTest {
     @Test
     fun `parseExtraction maps absent title to null`() {
         val page = WebViewPageFetcher.parseExtraction(
-            "https://example.com/",
             "https://example.com/",
             "{\"markdown\":\"Body\"}",
             200
@@ -184,7 +186,6 @@ class WebFetchToolTest {
     fun `parseExtraction surfaces wrapper errors with the requested url`() {
         val e = assertFailsWith<WebFetchException> {
             WebViewPageFetcher.parseExtraction(
-                "https://example.com/",
                 "https://example.com/",
                 "{\"error\":\"boom\"}",
                 200
@@ -199,7 +200,6 @@ class WebFetchToolTest {
             assertFailsWith<WebFetchException> {
                 WebViewPageFetcher.parseExtraction(
                     "https://example.com/",
-                    "https://example.com/",
                     encoded,
                     200
                 )
@@ -211,7 +211,6 @@ class WebFetchToolTest {
     fun `parseExtraction rejects non-object payloads`() {
         assertFailsWith<WebFetchException> {
             WebViewPageFetcher.parseExtraction(
-                "https://example.com/",
                 "https://example.com/",
                 "\"just a string\"",
                 200
@@ -229,7 +228,6 @@ class WebFetchToolTest {
         )) {
             assertFailsWith<WebFetchException>("expected rejection of $encoded") {
                 WebViewPageFetcher.parseExtraction(
-                    "https://example.com/",
                     "https://example.com/",
                     encoded,
                     200

@@ -1,0 +1,68 @@
+package works.resolve.pathfinder.tools.webfetch
+
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+
+internal enum class DocumentKind { HTML, TEXT, PDF, UNKNOWN, UNSUPPORTED }
+
+internal fun classifyContentType(contentType: String?): DocumentKind {
+    if (contentType.isNullOrBlank()) return DocumentKind.UNKNOWN
+    val mime = contentType.trim().toMediaTypeOrNull() ?: return DocumentKind.UNSUPPORTED
+    val type = mime.type
+    val subtype = mime.subtype
+    return when {
+        type == "text" && subtype == "html" -> DocumentKind.HTML
+
+        type == "application" && subtype == "xhtml+xml" -> DocumentKind.HTML
+
+        type == "application" && subtype == "pdf" -> DocumentKind.PDF
+
+        subtype == "octet-stream" || subtype == "unknown" || subtype == "*" -> DocumentKind.UNKNOWN
+
+        subtype.endsWith("+xml") || subtype == "xml" || subtype == "xsl" ||
+            subtype == "xml-external-parsed-entity" -> DocumentKind.UNSUPPORTED
+
+        type == "text" || (type == "application" && subtype == "json") ||
+            subtype.endsWith("+json") -> DocumentKind.TEXT
+
+        else -> DocumentKind.UNSUPPORTED
+    }
+}
+
+internal fun classifyNavigationResponse(
+    url: String,
+    status: Int,
+    isErrorPage: Boolean,
+    didCommit: Boolean,
+    contentType: String?
+): DocumentKind {
+    if (status >= 100 && status !in 200..299) {
+        throw WebFetchException("Failed to load $url: HTTP $status")
+    }
+    if (isErrorPage || status !in 200..299) {
+        throw WebFetchException("Navigation failed for $url")
+    }
+    if (status == 204 || status == 205) {
+        throw WebFetchException("No content at $url: HTTP $status")
+    }
+    return when (val kind = classifyContentType(contentType)) {
+        DocumentKind.TEXT, DocumentKind.PDF -> kind
+
+        DocumentKind.HTML, DocumentKind.UNKNOWN -> {
+            if (!didCommit) {
+                throw WebFetchException(
+                    "Unsupported content at $url: navigation did not produce a readable document"
+                )
+            }
+            kind
+        }
+
+        DocumentKind.UNSUPPORTED ->
+            throw WebFetchException("Unsupported content type at $url: $contentType")
+    }
+}
+
+internal fun inferDocumentKind(contentType: String, isViewer: Boolean): DocumentKind =
+    when (val kind = classifyContentType(contentType)) {
+        DocumentKind.HTML, DocumentKind.TEXT -> if (isViewer) DocumentKind.UNKNOWN else kind
+        else -> DocumentKind.UNKNOWN
+    }
