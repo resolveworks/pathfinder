@@ -1,6 +1,7 @@
 package works.resolve.pathfinder.tools.webfetch
 
 import java.io.File
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import java.util.concurrent.TimeUnit.SECONDS
@@ -9,6 +10,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
@@ -29,6 +31,7 @@ import okio.GzipSink
 import okio.buffer
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
+import works.resolve.pathfinder.ai.ImageContent
 
 class DocumentBodyReaderTest {
     @get:Rule
@@ -51,7 +54,10 @@ class DocumentBodyReaderTest {
 
         val result = reader().read(url("/start"), DocumentKind.TEXT)
 
-        assertEquals(PageContent(url("/final.txt"), null, text, 203, isPlainText = true), result)
+        assertEquals(
+            PageContent.Text(url("/final.txt"), null, text, 203, isPlainText = true),
+            result
+        )
         for (path in listOf("/start", "/final.txt")) {
             val request = server.takeRequest(1, SECONDS)!!
             assertEquals(path, request.path)
@@ -113,11 +119,77 @@ class DocumentBodyReaderTest {
             val prefix = "  [\"" + "€".repeat(MAX_CONTENT_CHARS)
             server.enqueue(document("application/json", "$prefix\"]  \n"))
 
-            val result = reader().read(url(), DocumentKind.TEXT)
+            val result = assertIs<PageContent.Text>(reader().read(url(), DocumentKind.TEXT))
 
             assertEquals(prefix.take(MAX_CONTENT_CHARS + 1), result.content)
             assertTrue(result.isPlainText)
         }
+
+    @Test
+    fun `XML is passed through as literal text without expanding entities`() = runTest {
+        val xml = "<?xml version=\"1.0\"?>\n<!DOCTYPE rss [<!ENTITY item 'example'>]>\n" +
+            "<rss><item>&item;</item></rss>\n"
+        server.enqueue(document("application/rss+xml", xml))
+
+        assertEquals(
+            PageContent.Text(url(), null, xml, 200, isPlainText = true),
+            reader().read(url(), DocumentKind.TEXT)
+        )
+    }
+
+    @Test
+    fun `image GET returns the original bytes with the final URL status and MIME type`() = runTest {
+        val png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLv" +
+            "AAAAAElFTkSuQmCC"
+        server.enqueue(redirectTo("/final.png"))
+        server.enqueue(
+            MockResponse().setResponseCode(203)
+                .setHeader("Content-Type", "Image/PNG; x=y")
+                .setBody(Buffer().write(Base64.getDecoder().decode(png)))
+        )
+
+        val result = assertIs<PageContent.Image>(reader().read(url(), DocumentKind.IMAGE))
+
+        assertEquals(url("/final.png"), result.url)
+        assertEquals(203, result.httpStatus)
+        assertEquals(ImageContent(data = png, mimeType = "image/png"), result.image)
+        assertTempEmpty()
+    }
+
+    @Test
+    fun `image GET rejects unsupported media types and mismatched bodies`() = runTest {
+        server.enqueue(document("image/gif", "GIF89a"))
+        server.enqueue(document("image/png", "<html>Not an image</html>"))
+
+        val wrongType =
+            assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.IMAGE) }
+        val wrongBody =
+            assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.IMAGE) }
+        assertContains(wrongType.message.orEmpty(), "image/gif")
+        assertContains(wrongBody.message.orEmpty(), "Expected a still image/png image")
+    }
+
+    @Test
+    fun `image cap applies to declared length and to a streamed decoded body`() = runTest {
+        val gzip = Buffer()
+        GzipSink(gzip).buffer().use { sink ->
+            val mib = ByteArray(1024 * 1024)
+            repeat(5) { sink.write(mib) }
+            sink.writeByte(0)
+        }
+        server.enqueue(document("image/png", "").setHeader("Content-Length", 6 * 1024 * 1024))
+        server.enqueue(
+            MockResponse().setHeader("Content-Type", "image/png")
+                .setHeader("Content-Encoding", "gzip")
+                .setChunkedBody(gzip, 8192)
+        )
+
+        repeat(2) {
+            val error =
+                assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.IMAGE) }
+            assertContains(error.message.orEmpty(), "5 MiB fetch cap")
+        }
+    }
 
     @Test
     fun `a stateful decoder that produces no characters still has a byte cap`() = runTest {
@@ -145,7 +217,7 @@ class DocumentBodyReaderTest {
         val result = reader.read(url(), DocumentKind.PDF)
 
         assertEquals(
-            PageContent(url("/final.pdf"), null, text.take(MAX_CONTENT_CHARS + 1), 200, true),
+            PageContent.Text(url("/final.pdf"), null, text.take(MAX_CONTENT_CHARS + 1), 200, true),
             result
         )
         assertTempEmpty()

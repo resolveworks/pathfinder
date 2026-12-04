@@ -9,6 +9,7 @@ import androidx.pdf.SandboxedPdfLoader
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.util.Base64
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +29,7 @@ import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.Buffer
 import okio.ForwardingSource
 import okio.buffer
+import works.resolve.pathfinder.ai.ImageContent
 
 internal class DocumentBodyReader(
     private val tempDirectory: File,
@@ -58,11 +60,16 @@ internal class DocumentBodyReader(
             }
         }
 
-        else -> throw IllegalArgumentException("Only text and PDF bodies can be read")
+        DocumentKind.IMAGE -> {
+            val image = download(url, kind, readBody = ::readImage)
+            PageContent.Image(image.url, image.status, image.payload)
+        }
+
+        else -> throw IllegalArgumentException("Only text, PDF, and image bodies can be read")
     }
 
     private class Download<T>(val url: String, val status: Int, val payload: T) {
-        fun toPageContent(content: String) = PageContent(
+        fun toPageContent(content: String) = PageContent.Text(
             url = url,
             title = null,
             content = content,
@@ -153,6 +160,25 @@ internal class DocumentBodyReader(
         }
     }
 
+    private fun readImage(body: ResponseBody, url: String): ImageContent {
+        fun tooLarge() = WebFetchException("Image at $url exceeds the 5 MiB fetch cap")
+
+        val type = body.contentType()
+        val format = type?.let { StillImageFormat.fromMimeType("${it.type}/${it.subtype}") }
+            ?: throw WebFetchException("Unsupported image type at $url")
+        if (body.contentLength() > MAX_IMAGE_BYTES) throw tooLarge()
+        val source = body.source()
+        if (source.request(MAX_IMAGE_BYTES + 1)) throw tooLarge()
+        val bytes = source.readByteArray()
+        if (!format.matches(bytes)) {
+            throw WebFetchException("Expected a still ${format.mimeType} image at $url")
+        }
+        return ImageContent(
+            data = Base64.getEncoder().encodeToString(bytes),
+            mimeType = format.mimeType
+        )
+    }
+
     private fun spoolPdf(body: ResponseBody, url: String): File {
         fun tooLarge() = WebFetchException("PDF at $url exceeds the 25 MiB fetch cap")
 
@@ -186,6 +212,7 @@ internal class DocumentBodyReader(
         const val CALL_TIMEOUT_MS = 30_000L
         const val EXTRACT_TIMEOUT_MS = 30_000L
         const val MAX_PDF_BYTES = 25L * 1024 * 1024
+        const val MAX_IMAGE_BYTES = 5L * 1024 * 1024
         const val MAX_TEXT_BYTES = 1024L * 1024
 
         // The extra code unit tells WebFetchTool to add its truncation marker.

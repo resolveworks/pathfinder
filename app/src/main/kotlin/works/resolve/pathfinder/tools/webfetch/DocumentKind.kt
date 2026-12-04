@@ -2,7 +2,7 @@ package works.resolve.pathfinder.tools.webfetch
 
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 
-internal enum class DocumentKind { HTML, TEXT, PDF, UNKNOWN, UNSUPPORTED }
+internal enum class DocumentKind { HTML, TEXT, PDF, IMAGE, UNKNOWN, UNSUPPORTED }
 
 internal fun classifyContentType(contentType: String?): DocumentKind {
     if (contentType.isNullOrBlank()) return DocumentKind.UNKNOWN
@@ -18,8 +18,12 @@ internal fun classifyContentType(contentType: String?): DocumentKind {
 
         subtype == "octet-stream" || subtype == "unknown" || subtype == "*" -> DocumentKind.UNKNOWN
 
-        subtype.endsWith("+xml") || subtype == "xml" || subtype == "xsl" ||
-            subtype == "xml-external-parsed-entity" -> DocumentKind.UNSUPPORTED
+        StillImageFormat.fromMimeType("$type/$subtype") != null -> DocumentKind.IMAGE
+
+        (type == "application" || type == "text") &&
+            (subtype == "xml" || subtype.endsWith("+xml")) -> DocumentKind.TEXT
+
+        subtype == "xsl" || subtype == "xml-external-parsed-entity" -> DocumentKind.UNSUPPORTED
 
         type == "text" || (type == "application" && subtype == "json") ||
             subtype.endsWith("+json") -> DocumentKind.TEXT
@@ -45,7 +49,7 @@ internal fun classifyNavigationResponse(
         throw WebFetchException("No content at $url: HTTP $status")
     }
     return when (val kind = classifyContentType(contentType)) {
-        DocumentKind.TEXT, DocumentKind.PDF -> kind
+        DocumentKind.TEXT, DocumentKind.PDF, DocumentKind.IMAGE -> kind
 
         DocumentKind.HTML, DocumentKind.UNKNOWN -> {
             if (!didCommit) {

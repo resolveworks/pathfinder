@@ -154,7 +154,7 @@ class WebViewPageFetcher(private val context: Context, client: OkHttpClient) : P
             state.didCommit(),
             type
         )
-        if (kind == DocumentKind.TEXT || kind == DocumentKind.PDF) {
+        if (kind == DocumentKind.TEXT || kind == DocumentKind.PDF || kind == DocumentKind.IMAGE) {
             return BrowserRead.File(url, kind)
         }
 
@@ -288,7 +288,11 @@ class WebViewPageFetcher(private val context: Context, client: OkHttpClient) : P
     }
 
     companion object {
-        internal fun parseExtraction(url: String, encoded: String?, httpStatus: Int): PageContent {
+        internal fun parseExtraction(
+            url: String,
+            encoded: String?,
+            httpStatus: Int
+        ): PageContent.Text {
             if (encoded == null || encoded == "null") {
                 throw WebFetchException("No content extracted from $url")
             }
@@ -304,7 +308,7 @@ class WebViewPageFetcher(private val context: Context, client: OkHttpClient) : P
                 ?.takeIf { it.isString }
                 ?: throw WebFetchException("Unexpected extraction result from $url")
             val title = (page["title"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-            return PageContent(
+            return PageContent.Text(
                 url = url,
                 title = title,
                 content = markdown.content,

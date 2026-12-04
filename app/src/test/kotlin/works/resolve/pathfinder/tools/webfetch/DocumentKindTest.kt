@@ -41,17 +41,31 @@ class DocumentKindTest {
     }
 
     @Test
-    fun `XML and non-text types are unsupported`() {
+    fun `XML documents and feeds are read as text`() {
+        assertKind(
+            DocumentKind.TEXT,
+            "text/xml",
+            "text/example+xml",
+            "Application/XML; charset=utf-8",
+            "application/rss+xml",
+            "application/atom+xml"
+        )
+    }
+
+    @Test
+    fun `JPEG PNG and WebP can be read as images`() {
+        assertKind(DocumentKind.IMAGE, "image/jpeg", "image/png", "Image/WebP; x=y")
+    }
+
+    @Test
+    fun `other image and non-document types are unsupported`() {
         assertKind(
             DocumentKind.UNSUPPORTED,
-            "text/xml",
             "text/xsl",
             "text/xml-external-parsed-entity",
-            "text/example+xml",
-            "application/xml",
-            "application/rss+xml",
             "image/svg+xml",
-            "image/png",
+            "image/gif",
+            "image/avif",
             "video/mp4",
             "application/javascript",
             "text/"
@@ -59,10 +73,12 @@ class DocumentKindTest {
     }
 
     @Test
-    fun `a PDF or text response does not need to commit and an HTML response does`() {
+    fun `a PDF text or image response does not need to commit and an HTML response does`() {
         for (committed in listOf(false, true)) {
             assertEquals(DocumentKind.PDF, classify("application/pdf", committed = committed))
             assertEquals(DocumentKind.TEXT, classify("application/json", committed = committed))
+            assertEquals(DocumentKind.TEXT, classify("application/xml", committed = committed))
+            assertEquals(DocumentKind.IMAGE, classify("image/png", committed = committed))
         }
         assertEquals(DocumentKind.HTML, classify("text/html", committed = true))
         assertFailsWith<WebFetchException> { classify("text/html", committed = false) }

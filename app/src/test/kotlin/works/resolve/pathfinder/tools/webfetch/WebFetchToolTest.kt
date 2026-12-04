@@ -12,6 +12,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import works.resolve.pathfinder.agent.AgentToolResult
+import works.resolve.pathfinder.ai.Content
+import works.resolve.pathfinder.ai.ImageContent
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.utils.validateToolArguments
@@ -19,7 +21,7 @@ import works.resolve.pathfinder.ai.utils.validateToolArguments
 class WebFetchToolTest {
 
     private var page: PageContent =
-        PageContent("https://example.com/", "Example", "Hello world", 200)
+        PageContent.Text("https://example.com/", "Example", "Hello world", 200)
     private var error: Exception? = null
 
     private val tool = WebFetchTool { _ ->
@@ -44,7 +46,7 @@ class WebFetchToolTest {
         assertEquals("web_fetch", WebFetchTool.NAME)
         assertEquals("web_fetch", tool.definition.name)
         assertEquals(
-            "Fetch a webpage, PDF, or text document and return its readable content.",
+            "Fetch webpages, PDFs, XML, plain text, or still JPEG, PNG, or WebP images.",
             tool.definition.description
         )
         val params = tool.definition.parameters as JsonObject
@@ -106,7 +108,7 @@ class WebFetchToolTest {
         val requestedUrl = "https://example.com/"
         val finalUrl = "https://example.com/missing"
         val body = "\n  # Heading\n\t{ \"body\": \"*literal* `<tag>&`\" }  \n\n"
-        page = PageContent(finalUrl, null, body, 203, isPlainText = true)
+        page = PageContent.Text(finalUrl, null, body, 203, isPlainText = true)
 
         val result = tool.execute("call-1", args(requestedUrl)) {}
         assertEquals("Source: $finalUrl\n\n$body", resultText(result))
@@ -120,9 +122,21 @@ class WebFetchToolTest {
     }
 
     @Test
+    fun `execute returns a source and an image content block`() = runBlocking {
+        val finalUrl = "https://example.com/image.jpeg"
+        val image = ImageContent(data = "aW1n", mimeType = "image/jpeg")
+        page = PageContent.Image(finalUrl, 203, image)
+
+        val result = tool.execute("call-1", args("https://example.com/")) {}
+
+        assertEquals(listOf<Content>(TextContent("Source: $finalUrl"), image), result.content)
+        assertEquals(buildJsonObject { put("status", 203) }, result.details)
+    }
+
+    @Test
     fun `execute reports no readable content for a blank body`() = runBlocking {
         for (isPlainText in listOf(false, true)) {
-            page = PageContent("https://example.com/final", "Empty", "", 200, isPlainText)
+            page = PageContent.Text("https://example.com/final", "Empty", "", 200, isPlainText)
             val result = tool.execute("call-1", args("https://example.com/")) {}
             assertEquals(
                 "No readable content found at https://example.com/final.",
@@ -140,7 +154,8 @@ class WebFetchToolTest {
 
     @Test
     fun `execute preserves whitespace-only literal content`() = runBlocking {
-        page = PageContent("https://example.com/final", null, " \t\r\n", 200, isPlainText = true)
+        page =
+            PageContent.Text("https://example.com/final", null, " \t\r\n", 200, isPlainText = true)
         val result = tool.execute("call-1", args("https://example.com/")) {}
         assertEquals("Source: https://example.com/final\n\n \t\r\n", resultText(result))
     }
@@ -149,7 +164,8 @@ class WebFetchToolTest {
     fun `execute truncates both oversized markdown and plain text bodies`() = runBlocking {
         val prefix = "  " + "x".repeat(49_997) + "\t"
         for (isPlainText in listOf(false, true)) {
-            page = PageContent("https://example.com/", null, prefix + "omitted", 200, isPlainText)
+            page =
+                PageContent.Text("https://example.com/", null, prefix + "omitted", 200, isPlainText)
             val text = resultText(tool.execute("call-1", args("https://example.com/")) {})
             assertEquals("Source: https://example.com/\n\n$prefix\n\n[Content truncated]", text)
         }
