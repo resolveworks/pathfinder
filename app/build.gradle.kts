@@ -94,8 +94,8 @@ android {
         applicationId = "works.resolve.pathfinder"
         minSdk = 33
         targetSdk = 37
-        versionCode = 27
-        versionName = "0.17.4"
+        versionCode = 28
+        versionName = "0.17.5"
     }
 
     signingConfigs {
