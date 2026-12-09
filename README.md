@@ -6,7 +6,7 @@ providers you configure — there is no Pathfinder server in between.
 
 ## Install
 
-- Requires Android 14 or newer.
+- Requires Android 13 or newer.
 - Download the signed APK from the latest
   [release](https://github.com/resolveworks/pathfinder/releases).
 - [Obtainium](https://github.com/ImranR98/Obtainium) can track releases for

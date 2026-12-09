@@ -92,7 +92,7 @@ android {
 
     defaultConfig {
         applicationId = "works.resolve.pathfinder"
-        minSdk = 34
+        minSdk = 33
         targetSdk = 37
         versionCode = 27
         versionName = "0.17.4"
