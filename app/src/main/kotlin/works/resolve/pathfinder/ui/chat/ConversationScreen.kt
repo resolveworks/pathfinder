@@ -59,7 +59,8 @@ internal fun ChatSurface(
     onStop: () -> Unit,
     onSelectModel: (providerId: String, modelId: String) -> Unit,
     onSelectThinkingLevel: (ModelThinkingLevel) -> Unit,
-    scrollState: ScrollState
+    scrollState: ScrollState,
+    composerModifier: Modifier = Modifier
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         ConversationContent(
@@ -85,7 +86,8 @@ internal fun ChatSurface(
                 onSend = onSend,
                 onStop = onStop,
                 canSend = uiState.canSend,
-                isStreaming = uiState.isStreaming
+                isStreaming = uiState.isStreaming,
+                modifier = composerModifier
             )
             SelectionBar(
                 selectedModel = uiState.selectedModel,

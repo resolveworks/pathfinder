@@ -35,6 +35,7 @@ import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -594,8 +595,11 @@ internal class ChatViewModelTest : ChatHarnessTest() {
             it.sessionSummaries.firstOrNull { s -> s.id == firstId }?.messageCount == 3
         }
 
-        vm.newSession()
-        val fresh = vm.awaitState { it.activeSessionId != firstId }
+        val created = CompletableDeferred<String>()
+        vm.newSession { created.complete(it) }
+        val sessionId = created.await()
+        assertNotEquals(firstId, sessionId)
+        val fresh = vm.awaitState { it.activeSessionId == sessionId }
         assertTrue(fresh.messages.isEmpty())
         assertNull(vm.streamingState.value.streaming)
         // Only the flushed session is listed: the new one is absent until its
@@ -887,8 +891,11 @@ internal class ChatViewModelTest : ChatHarnessTest() {
         val sessionId = vm.uiState.value.activeSessionId
         val sessionsBefore = h.countSessions()
 
-        vm.newSession()
+        val created = CompletableDeferred<String>()
+        vm.newSession { created.complete(it) }
         vm.awaitState { it.error != null }
+        mainDispatcherRule.scheduler.runCurrent()
+        assertFalse(created.isCompleted)
         assertEquals(sessionId, vm.uiState.value.activeSessionId)
         assertEquals(sessionsBefore, h.countSessions())
         vm.dismissError()

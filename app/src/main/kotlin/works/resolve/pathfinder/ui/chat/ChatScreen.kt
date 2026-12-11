@@ -64,6 +64,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -210,7 +212,7 @@ fun ChatScreen(
     onSetActiveSearchProvider: (providerId: String) -> Unit,
     onRefreshSearchProviderStatus: () -> Unit,
     searchAuthPrompts: (providerId: String) -> List<CatalogAuthPrompt>,
-    onNewSession: () -> Unit,
+    onNewSession: (onCreated: (sessionId: String) -> Unit) -> Unit,
     onSwitchSession: (sessionId: String) -> Unit,
     onSessionSearchQueryChange: (query: String) -> Unit,
     onSessionSearchSortChange: (sort: SessionSearchSort) -> Unit,
@@ -225,6 +227,7 @@ fun ChatScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+    var pendingComposerFocus by remember { mutableStateOf<String?>(null) }
 
     // Panel scroll state lives above the Chat/Tree switch so each view keeps
     // its own position across view toggles. A different transcript starts
@@ -359,7 +362,7 @@ fun ChatScreen(
                 onSessionSearchSortChange = onSessionSearchSortChange,
                 onNewSession = {
                     scope.launch { drawerState.close() }
-                    onNewSession()
+                    onNewSession { sessionId -> pendingComposerFocus = sessionId }
                 },
                 onSwitchSession = { sessionId ->
                     scope.launch { drawerState.close() }
@@ -467,16 +470,33 @@ fun ChatScreen(
                             entry<ChatNavKey> {
                                 if (chatRoot) {
                                     when (conversationView) {
-                                        ConversationView.Chat -> ChatSurface(
-                                            uiState = uiState,
-                                            streamingState = streamingState,
-                                            onDraftChange = onDraftChange,
-                                            onSend = sendAndFollow,
-                                            onStop = onStop,
-                                            onSelectModel = onSelectModel,
-                                            onSelectThinkingLevel = onSelectThinkingLevel,
-                                            scrollState = chatScrollState
-                                        )
+                                        ConversationView.Chat -> {
+                                            val composerFocus = remember { FocusRequester() }
+                                            val focusRequest = pendingComposerFocus?.takeIf {
+                                                it == uiState.activeSessionId &&
+                                                    drawerState.isClosed &&
+                                                    !drawerState.isAnimationRunning
+                                            }
+                                            LaunchedEffect(focusRequest) {
+                                                if (focusRequest != null) {
+                                                    pendingComposerFocus = null
+                                                    composerFocus.requestFocus()
+                                                }
+                                            }
+                                            ChatSurface(
+                                                uiState = uiState,
+                                                streamingState = streamingState,
+                                                onDraftChange = onDraftChange,
+                                                onSend = sendAndFollow,
+                                                onStop = onStop,
+                                                onSelectModel = onSelectModel,
+                                                onSelectThinkingLevel = onSelectThinkingLevel,
+                                                scrollState = chatScrollState,
+                                                composerModifier = Modifier.focusRequester(
+                                                    composerFocus
+                                                )
+                                            )
+                                        }
 
                                         ConversationView.Tree -> TreePanel(
                                             rows = uiState.treeRows,

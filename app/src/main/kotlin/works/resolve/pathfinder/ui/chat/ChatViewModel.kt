@@ -565,10 +565,10 @@ class ChatViewModel(
     /** Switches the drawer search sort and re-filters when a query is active. */
     fun setSessionSearchSort(sort: SessionSearchSort) = sessionSearch.setSort(sort)
 
-    fun newSession() {
+    fun newSession(onCreated: (String) -> Unit = {}) {
         viewModelScope.launch {
             if (rejectWhileBusy()) return@launch
-            try {
+            val sessionId = try {
                 // Memory-only: nothing touches disk, and the new session is
                 // absent from the drawer until its first user message commits.
                 val manager = SessionManager.create(
@@ -578,11 +578,14 @@ class ChatViewModel(
                 )
                 val result = tryCreateAgent(manager) ?: return@launch
                 if (!activateSession(manager, result)) return@launch
+                manager.getSessionId()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 setError(UiString(R.string.error_session_create), e)
+                return@launch
             }
+            onCreated(sessionId)
         }
     }
 
