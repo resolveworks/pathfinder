@@ -162,13 +162,17 @@ Obtainium installs fail.
 Once the GitHub release is published, report it as published without waiting
 for the workflow to finish. The signed APK may not be available yet.
 
-Test builds ship the same way, tagged `vX.Y.Z-beta.N` with `versionName`
+Create and publish test pre-releases only when explicitly requested. Test
+builds ship the same way, tagged `vX.Y.Z-beta.N` with `versionName`
 `X.Y.Z-beta.N` and marked as a pre-release on GitHub; tag and versionName
 match exactly, since Obtainium compares the tag against the APK's
 `versionName`. Promotion is a fresh `X.Y.Z` bump and `vX.Y.Z` release, never
 un-flagging the beta tag.
 
 ## Check
+
+Do not start Android emulators. Interactive testing normally uses a
+pre-release installed on a physical device.
 
 ```bash
 ./gradlew spotlessCheck test assembleDebug
