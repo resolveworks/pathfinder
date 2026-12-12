@@ -23,6 +23,7 @@ import works.resolve.pathfinder.ai.ThinkingFormat
 import works.resolve.pathfinder.ai.ThinkingLevelMap
 import works.resolve.pathfinder.ai.api.ChatApiRegistry
 import works.resolve.pathfinder.ai.auth.CatalogProviderAuth
+import works.resolve.pathfinder.ai.getSupportedThinkingLevels
 import works.resolve.pathfinder.ai.testing.FakeTransport
 import works.resolve.pathfinder.ai.testing.TestCatalogs
 
@@ -639,7 +640,7 @@ class ProviderCatalogTest {
 
     @Test
     fun `real asset zai routes GLM with ZAI compat`() {
-        val model = realAsset().getModel("zai", "glm-4.7")!!
+        val model = realAsset().getModel("zai", "glm-5.3")!!
         assertEquals("openai-completions", model.api)
         assertEquals(ThinkingFormat.ZAI, model.compat.thinkingFormat)
         assertTrue(model.compat.zaiToolStream)
@@ -736,6 +737,19 @@ class ProviderCatalogTest {
     }
 
     @Test
+    fun `Astra requires reasoning on OpenAI and Codex`() {
+        val catalog = realAsset()
+        for (provider in listOf("openai", "openai-codex")) {
+            val model = checkNotNull(catalog.getModel(provider, "gpt-6.3-astra"))
+            val levels = getSupportedThinkingLevels(model)
+            assertFalse(ModelThinkingLevel.OFF in levels)
+            assertEquals(provider == "openai-codex", ModelThinkingLevel.MINIMAL in levels)
+            assertContains(levels, ModelThinkingLevel.XHIGH)
+            assertEquals(true, model.responsesCompat?.supportsMidConvoEffort)
+        }
+    }
+
+    @Test
     fun `responses compat parses from the catalog asset`() {
         val catalog = realAsset()
         val openai = catalog.getModel("openai", "gpt-4.1")!!
@@ -820,6 +834,7 @@ class ProviderCatalogTest {
         assertNull(catalog.getProvider("not-a-provider"))
         assertNull(catalog.getProvider("amazon-bedrock"))
         assertNull(catalog.getProvider("google-vertex"))
+        assertNull(catalog.getProvider("google-ai-ultra"))
         assertNull(catalog.getModel("zai", "not-a-model"))
         assertEquals(
             "cf-aig-authorization",

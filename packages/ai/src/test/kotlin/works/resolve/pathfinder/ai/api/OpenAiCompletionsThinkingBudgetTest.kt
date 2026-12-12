@@ -1,5 +1,6 @@
 package works.resolve.pathfinder.ai.api
 
+import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -29,29 +30,14 @@ import works.resolve.pathfinder.ai.testing.sse
 import works.resolve.pathfinder.ai.utils.normalizeContext
 
 class OpenAiCompletionsThinkingBudgetTest {
-    private val catalog = ProviderCatalog.parse(
-        """
-        {"providers":[{
-          "id":"qwen-test", "name":"Qwen Test", "baseUrl":"https://qwen.test/v1",
-          "models":[
-            {
-              "id":"toggle", "name":"Toggle", "api":"openai-completions", "reasoning":true,
-              "contextWindow":131072, "maxTokens":16384,
-              "compat":{"thinkingFormat":"qwen", "supportsReasoningEffort":false,
-                        "thinkingTokenBudgetField":"thinking_budget"}
-            },
-            {
-              "id":"effort", "name":"Effort", "api":"openai-completions", "reasoning":true,
-              "contextWindow":131072, "maxTokens":16384,
-              "thinkingLevelMap":{"minimal":null, "low":"low", "medium":"medium", "high":null, "xhigh":"xhigh"},
-              "compat":{"thinkingFormat":"qwen", "supportsReasoningEffort":true}
-            }
-          ]
-        }]}
-        """.trimIndent()
-    )
-    private val budgetModel = checkNotNull(catalog.getModel("qwen-test", "toggle"))
-    private val effortModel = checkNotNull(catalog.getModel("qwen-test", "effort"))
+    private companion object {
+        val catalog = ProviderCatalog.parse(File("src/main/assets/models-catalog.json").readText())
+    }
+
+    private val budgetModel =
+        checkNotNull(catalog.getModel("qwen-token-plan-individual", "qwen3.7-max"))
+    private val effortModel =
+        checkNotNull(catalog.getModel("qwen-token-plan-individual", "qwen3.8-max"))
     private val context = normalizeContext(Context(messages = listOf(UserMessage.ofText("hi"))))
 
     private suspend fun streamSimple(model: Model, options: SimpleStreamOptions): JsonObject {
@@ -114,7 +100,10 @@ class OpenAiCompletionsThinkingBudgetTest {
 
     @Test
     fun `without a caller limit the model max tokens caps the budget`() {
-        val payload = body(OpenAiCompletionsOptions(reasoningEffort = ModelThinkingLevel.HIGH))
+        val payload = body(
+            OpenAiCompletionsOptions(reasoningEffort = ModelThinkingLevel.HIGH),
+            budgetModel.copy(maxTokens = 16384)
+        )
         assertEquals(JsonPrimitive(15360), payload["thinking_budget"])
         assertNull(payload["max_completion_tokens"])
     }

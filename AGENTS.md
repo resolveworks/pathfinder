@@ -58,7 +58,7 @@ code outside the port.
 
 ## Working with upstream
 
-Last completed pi sync: `f6b8d974f` (before we started tracking release tags).
+Last completed pi sync: `v1.10.0`.
 
 Track stable pi release tags rather than `main`. For each sync, review the
 changes from the recorded revision to the target tag within the supported
