@@ -14,7 +14,9 @@ import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.UserMessage
+import works.resolve.pathfinder.codingagent.core.CompactionEntry
 import works.resolve.pathfinder.codingagent.core.MessageEntry
+import works.resolve.pathfinder.codingagent.core.buildSessionContext
 
 internal class ChatProjectionTest {
     private val call = ToolCall("reused", "web_search", JsonObject(emptyMap()))
@@ -53,6 +55,24 @@ internal class ChatProjectionTest {
         assertEquals(before.map { it.id }, settled.map { it.id })
         assertSame(firstResult, settled[0].result)
         assertSame(secondResult, settled[1].result)
+    }
+
+    @Test
+    fun compactedSession_pairsTheActiveBatchWithItsResultBeforeAppend() {
+        val entries = listOf(
+            MessageEntry("u1", null, 0, UserMessage.ofText("Check")),
+            CompactionEntry("c", "u1", 1, "summary", "u1", 100),
+            MessageEntry("a1", "c", 2, assistant)
+        )
+        val live = buildSessionContext(entries).messages
+        val running = projectCommitted(live, entries, ::parseTranscriptMarkdown, setOf(call.id))
+            .filterIsInstance<TranscriptRow.Tool>().single()
+        assertTrue(running.running)
+
+        val result = ToolResultMessage(call.id, call.name, listOf(TextContent("found")))
+        val settled = projectCommitted(live + result, entries, ::parseTranscriptMarkdown)
+            .filterIsInstance<TranscriptRow.Tool>().single()
+        assertEquals(running.copy(running = false, result = result), settled)
     }
 
     @Test

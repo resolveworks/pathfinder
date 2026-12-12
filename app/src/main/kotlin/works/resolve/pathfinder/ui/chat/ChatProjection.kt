@@ -25,42 +25,47 @@ internal fun projectCommitted(
     pendingToolCalls: Set<String> = emptySet()
 ): List<TranscriptRow> {
     val unappended = Collections.newSetFromMap(IdentityHashMap<Message, Boolean>())
-    unappended.addAll(liveMessages)
-    val projected = mutableListOf<TranscriptRow>()
-    // IDs can repeat in later turns. Only the current assistant's unmatched
-    // rows can receive results (or be marked running).
-    val batch = mutableMapOf<String, Int>()
-    fun projectMessage(message: Message, rowId: String) {
+    // Pair in transcript order, not display order: a compaction summary is a
+    // user message in context but has no corresponding MessageEntry. Provider
+    // call IDs can repeat, even across otherwise identical assistant messages.
+    val results = IdentityHashMap<AssistantMessage, MutableMap<String, ToolResultMessage>>()
+    var current: AssistantMessage? = null
+    for (message in liveMessages) {
+        unappended.add(message)
         when (message) {
-            is AssistantMessage -> {
-                batch.clear()
-                projected.add(
-                    TranscriptRow.Chat(rowId, message, buildMarkdownBlocks(message.content, parse))
-                )
-                val failure = message.stopReason.takeIf {
-                    it == StopReason.ABORTED || it == StopReason.ERROR
-                }
-                message.content.forEachIndexed { index, part ->
-                    if (part is ToolCall) {
-                        if (failure == null) batch[part.id] = projected.size
-                        projected.add(
-                            TranscriptRow.Tool("$rowId:$index", part, assistantFailure = failure)
-                        )
-                    }
-                }
-            }
+            is AssistantMessage -> current = message
 
-            is ToolResultMessage -> batch.remove(message.toolCallId)?.let { index ->
-                val row = projected[index] as TranscriptRow.Tool
-                projected[index] = row.copy(result = message)
-            }
+            is UserMessage -> current = null
 
-            is UserMessage -> {
-                batch.clear()
-                projected.add(TranscriptRow.Chat(rowId, message))
-            }
+            is SystemMessage -> Unit
 
-            is SystemMessage -> projected.add(TranscriptRow.Chat(rowId, message))
+            is ToolResultMessage -> current?.let { owner ->
+                results.getOrPut(owner) { mutableMapOf() }.putIfAbsent(message.toolCallId, message)
+            }
+        }
+    }
+
+    val projected = mutableListOf<TranscriptRow>()
+    fun projectMessage(message: Message, rowId: String) {
+        if (message is ToolResultMessage) return
+        if (message !is AssistantMessage) {
+            projected.add(TranscriptRow.Chat(rowId, message))
+            return
+        }
+        projected.add(
+            TranscriptRow.Chat(rowId, message, buildMarkdownBlocks(message.content, parse))
+        )
+        val failure = message.stopReason.takeIf {
+            it == StopReason.ABORTED || it == StopReason.ERROR
+        }
+        val batch = results[message]
+        message.content.forEachIndexed { index, part ->
+            if (part is ToolCall) {
+                val result = if (failure == null) batch?.remove(part.id) else null
+                val running = failure == null && result == null &&
+                    message === current && part.id in pendingToolCalls
+                projected.add(TranscriptRow.Tool("$rowId:$index", part, result, running, failure))
+            }
         }
     }
 
@@ -72,17 +77,11 @@ internal fun projectCommitted(
                 projectMessage(entry.message, entry.id)
         }
     }
-    // The session emits message_end before appending. Include the live tail
-    // in the same pass so a result can update its call before it has an entry.
+    // The session emits message_end before appending, so a just-ended
+    // message may not have an entry ID yet.
     for (message in liveMessages) {
         if (message !is SystemMessage && unappended.contains(message)) {
             projectMessage(message, "live:${System.identityHashCode(message)}")
-        }
-    }
-    for (callId in pendingToolCalls) {
-        batch[callId]?.let { index ->
-            val row = projected[index] as TranscriptRow.Tool
-            projected[index] = row.copy(running = true)
         }
     }
     return projected
