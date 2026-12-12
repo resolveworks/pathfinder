@@ -55,6 +55,7 @@ import works.resolve.pathfinder.ai.hasHeader
 import works.resolve.pathfinder.ai.headersToRecord
 import works.resolve.pathfinder.ai.mergeHeaders
 import works.resolve.pathfinder.ai.toModelThinkingLevel
+import works.resolve.pathfinder.ai.toThinkingLevelOrNull
 import works.resolve.pathfinder.ai.transport.ProviderHttpException
 import works.resolve.pathfinder.ai.transport.SseEvent
 import works.resolve.pathfinder.ai.transport.TransportRequest
@@ -114,7 +115,7 @@ data class OpenAiCompletionsOptions(
     val headers: Map<String, String?> = emptyMap(),
     /** How the request identifies the calling app. */
     val identity: ClientIdentity? = null,
-    /** Per-level thinking token budgets; consumed by budget-based adapters. */
+    /** Per-level thinking token budgets for models with [OpenAiCompletionsCompat.thinkingTokenBudgetField]. */
     val thinkingBudgets: Map<ThinkingLevel, Int> = emptyMap(),
     /**
      * Replaces the request params object before serialization when it
@@ -971,6 +972,11 @@ object OpenAiCompletionsPayload {
         model.compat.vllmPriority?.let { body["priority"] = JsonPrimitive(it) }
 
         applyThinking(model, options, compat)?.let { body.putAll(it) }
+        compat.thinkingTokenBudgetField?.let { field ->
+            resolveClampedThinkingBudget(model, options)?.let { budget ->
+                body[field.wire] = JsonPrimitive(budget)
+            }
+        }
 
         resolveSamplingParams(
             model,
@@ -994,6 +1000,17 @@ object OpenAiCompletionsPayload {
             put("type", "function")
             put("function", buildJsonObject { put("name", choice.name) })
         }
+    }
+
+    private fun resolveClampedThinkingBudget(
+        model: Model,
+        options: OpenAiCompletionsOptions
+    ): Int? {
+        if (!model.reasoning) return null
+        val level = options.reasoningEffort?.toThinkingLevelOrNull() ?: return null
+        val budget = thinkingBudgetForLevel(level, options.thinkingBudgets)
+        return clampThinkingBudgetToAnswerRoom(budget, options.maxTokens ?: model.maxTokens)
+            .takeIf { it > 0 }
     }
 
     private fun applyThinking(

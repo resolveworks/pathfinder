@@ -722,6 +722,10 @@ enum class MaxTokensField { MAX_COMPLETION_TOKENS, MAX_TOKENS }
 
 enum class ThinkingFormat { OPENAI, ZAI, QWEN, DEEPSEEK, BASETEN, OPENROUTER, ANT_LING, TOGETHER }
 
+enum class ThinkingTokenBudgetField(val wire: String) {
+    THINKING_BUDGET("thinking_budget")
+}
+
 /** Only "anthropic" exists upstream; the single-member enum keeps pi's value domain. */
 enum class CacheControlFormat { ANTHROPIC }
 
@@ -741,6 +745,8 @@ data class OpenAiCompletionsCompat(
     val requiresToolsWithToolHistory: Boolean = false,
     val requiresThinkingAsText: Boolean = false,
     val thinkingFormat: ThinkingFormat = ThinkingFormat.OPENAI,
+    /** Top-level reasoning budget field when reasoning and answer tokens share the output limit. */
+    val thinkingTokenBudgetField: ThinkingTokenBudgetField? = null,
     /** ZAI tool-call streaming flag (`tool_stream: true`). */
     val zaiToolStream: Boolean = false,
     /** Baseten chat_template_args: template kwargs before $var resolution. */

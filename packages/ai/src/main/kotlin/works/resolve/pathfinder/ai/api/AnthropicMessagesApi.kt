@@ -774,7 +774,7 @@ class AnthropicMessagesApi(
             base.copy(
                 maxTokens = clamped,
                 thinkingEnabled = true,
-                thinkingBudgetTokens = minOf(thinkingBudget, maxOf(0, clamped - MIN_ANSWER_TOKENS))
+                thinkingBudgetTokens = clampThinkingBudgetToAnswerRoom(thinkingBudget, clamped)
             )
         }
         return stream(model, context, resolved)
@@ -906,6 +906,9 @@ internal fun thinkingBudgetForLevel(
     return budgets[clampReasoning(level)]!!
 }
 
+internal fun clampThinkingBudgetToAnswerRoom(thinkingBudget: Int, ceiling: Int): Int =
+    minOf(thinkingBudget, ceiling.coerceAtLeast(MIN_ANSWER_TOKENS) - MIN_ANSWER_TOKENS)
+
 internal fun adjustMaxTokensForThinking(
     baseMaxTokens: Int?,
     modelMaxTokens: Int,
@@ -919,7 +922,7 @@ internal fun adjustMaxTokensForThinking(
         minOf(baseMaxTokens + thinkingBudget, modelMaxTokens)
     }
     if (maxTokens <= thinkingBudget) {
-        thinkingBudget = minOf(thinkingBudget, maxOf(0, maxTokens - MIN_ANSWER_TOKENS))
+        thinkingBudget = clampThinkingBudgetToAnswerRoom(thinkingBudget, maxTokens)
     }
     return maxTokens to thinkingBudget
 }

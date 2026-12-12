@@ -27,6 +27,7 @@ import works.resolve.pathfinder.ai.ResolvedAuth
 import works.resolve.pathfinder.ai.SessionAffinityFormat
 import works.resolve.pathfinder.ai.ThinkingFormat
 import works.resolve.pathfinder.ai.ThinkingLevelMap
+import works.resolve.pathfinder.ai.ThinkingTokenBudgetField
 import works.resolve.pathfinder.ai.api.AzureOpenAiCompletionsChatApi
 import works.resolve.pathfinder.ai.api.ChatApiRegistry
 import works.resolve.pathfinder.ai.api.OpenAICodexWebSocketSessions
@@ -430,6 +431,7 @@ private data class CompatDto(
     val requiresToolsWithToolHistory: Boolean? = null,
     val requiresThinkingAsText: Boolean? = null,
     val thinkingFormat: String? = null,
+    val thinkingTokenBudgetField: String? = null,
     val zaiToolStream: Boolean? = null,
     val chatTemplateArgs: Map<String, kotlinx.serialization.json.JsonElement>? = null,
     // Consumed via [Model.anthropicCompat] (toAnthropicDomain), not the
@@ -476,6 +478,12 @@ private data class CompatDto(
             requiresThinkingAsText = requiresThinkingAsText ?: false,
             thinkingFormat =
                 thinkingFormat?.let { parseThinkingFormat(it, where) } ?: ThinkingFormat.OPENAI,
+            thinkingTokenBudgetField = thinkingTokenBudgetField?.let { value ->
+                ThinkingTokenBudgetField.entries.firstOrNull { it.wire == value }
+                    ?: throw IllegalArgumentException(
+                        "Unknown thinkingTokenBudgetField '$value' for $where"
+                    )
+            },
             zaiToolStream = zaiToolStream ?: false,
             chatTemplateArgs = chatTemplateArgs
                 ?.mapValues { (_, value) ->
