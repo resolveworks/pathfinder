@@ -1353,7 +1353,8 @@ internal class ChatViewModelTest : ChatHarnessTest() {
             assertTrue(rows[1].isCurrentLeaf || rows[2].isCurrentLeaf)
             // The re-edit forked as a sibling of the original user message,
             // the active branch sorting first.
-            assertEquals(rows[3].path.first(), rows[1].path.first())
+            assertEquals(rows[0].id, rows[1].parentId)
+            assertEquals(rows[0].id, rows[3].parentId)
 
             vm.closeForTest()
         }

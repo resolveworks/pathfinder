@@ -1274,7 +1274,7 @@ private fun ChatScreenAuthFlowPreview() {
 private val PREVIEW_TREE_ROWS = listOf(
     TreeRow(
         id = "u1",
-        path = listOf("u1"),
+        parentId = null,
         indent = 0,
         connector = TreeConnector.NONE,
         gutters = emptyList(),
@@ -1285,7 +1285,7 @@ private val PREVIEW_TREE_ROWS = listOf(
     ),
     TreeRow(
         id = "a1",
-        path = listOf("u1", "a1"),
+        parentId = "u1",
         indent = 0,
         connector = TreeConnector.NONE,
         gutters = emptyList(),

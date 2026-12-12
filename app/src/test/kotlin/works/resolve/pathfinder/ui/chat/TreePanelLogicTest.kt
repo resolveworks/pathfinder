@@ -8,10 +8,10 @@ import works.resolve.pathfinder.ai.ToolCall
 
 class TreePanelLogicTest {
 
-    private fun row(id: String, path: List<String>, preview: String): TreeRow = TreeRow(
+    private fun row(id: String, parentId: String?, preview: String): TreeRow = TreeRow(
         id = id,
-        path = path,
-        indent = path.size - 1,
+        parentId = parentId,
+        indent = 0,
         connector = TreeConnector.NONE,
         gutters = emptyList(),
         isOnActivePath = false,
@@ -21,10 +21,10 @@ class TreePanelLogicTest {
     )
 
     private val tree = listOf(
-        row("u1", listOf("u1"), "You: explain the MVVM pattern"),
-        row("a1", listOf("u1", "a1"), "Assistant: MVVM separates UI and state"),
-        row("u2", listOf("u1", "a1", "u2"), "You: show a Kotlin example"),
-        row("a2", listOf("u1", "a1", "u2", "a2"), "Assistant: here is a ViewModel")
+        row("u1", null, "You: explain the MVVM pattern"),
+        row("a1", "u1", "Assistant: MVVM separates UI and state"),
+        row("u2", "a1", "You: show a Kotlin example"),
+        row("a2", "u2", "Assistant: here is a ViewModel")
     )
 
     // ---- search and fold visibility ----
@@ -50,8 +50,8 @@ class TreePanelLogicTest {
     @Test
     fun `tool rows match on the tool name and the parsed input`() {
         val tree = listOf(
-            row("u1", listOf("u1"), "You: find compose docs"),
-            row("t1", listOf("u1", "t1"), "").copy(
+            row("u1", null, "You: find compose docs"),
+            row("t1", "u1", "").copy(
                 body = TreeRowBody.Tool(
                     "web_search",
                     ToolCall(
@@ -61,7 +61,7 @@ class TreePanelLogicTest {
                     )
                 )
             ),
-            row("a1", listOf("u1", "t1", "a1"), "Assistant: here is what I found")
+            row("a1", "t1", "Assistant: here is what I found")
         )
         assertEquals(
             listOf("t1"),
@@ -86,10 +86,10 @@ class TreePanelLogicTest {
     @Test
     fun `folding a row hides its descendants but not siblings`() {
         val forked = listOf(
-            row("root", listOf("root"), "root"),
-            row("left", listOf("root", "left"), "left child"),
-            row("leftChild", listOf("root", "left", "leftChild"), "left grandchild"),
-            row("right", listOf("root", "right"), "right child")
+            row("root", null, "root"),
+            row("left", "root", "left child"),
+            row("leftChild", "left", "left grandchild"),
+            row("right", "root", "right child")
         )
         val result = filterTreeRows(forked, "", setOf("left"))
         assertEquals(listOf("root", "left", "right"), result.map { it.id })
@@ -106,8 +106,8 @@ class TreePanelLogicTest {
 
     @Test
     fun `folded ancestor also hides search matches beneath it`() {
-        // u2 itself stays visible but does not match the query.
-        val result = filterTreeRows(tree, "ViewModel", setOf("u2"))
+        // Neither the folded row nor its child u2 matches the query.
+        val result = filterTreeRows(tree, "ViewModel", setOf("a1"))
         assertEquals(emptyList<TreeRow>(), result)
     }
 

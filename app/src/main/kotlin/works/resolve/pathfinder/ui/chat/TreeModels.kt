@@ -46,11 +46,8 @@ sealed class TreeRowBody {
 data class TreeRow(
     /** Entry id; stable key for the row and for fold state. */
     val id: String,
-    /**
-     * Ancestor entry ids of this row, root first, ending with this row's own
-     * id; the panel hides a row when any element but the last is folded.
-     */
-    val path: List<String>,
+    /** Nearest visible ancestor before panel-local search and folding. */
+    val parentId: String?,
     /** Display indent level; the panel renders one guide cell per level. */
     val indent: Int,
     val connector: TreeConnector,

@@ -67,7 +67,7 @@ internal fun buildTreeRows(
         val calls: Map<String, ToolCall>
     )
 
-    data class VisibleEntry(val id: String, val body: TreeRowBody)
+    data class VisibleEntry(val id: String, val parentId: String?, val body: TreeRowBody)
 
     val visibleChildren = HashMap<String?, MutableList<VisibleEntry>>()
     val flatten = ArrayDeque<Visit>()
@@ -78,7 +78,7 @@ internal fun buildTreeRows(
         val visible = isVisible(entry)
         if (visible) {
             visibleChildren.getOrPut(parentId) { mutableListOf() } +=
-                VisibleEntry(entry.id, entry.rowBody(calls))
+                VisibleEntry(entry.id, parentId, entry.rowBody(calls))
         }
         val batch = when (val message = (entry as? MessageEntry)?.message) {
             is UserMessage -> emptyMap()
@@ -109,11 +109,9 @@ internal fun buildTreeRows(
 
     data class Frame(
         val entry: VisibleEntry,
-        val path: List<String>,
         val internalIndent: Int,
         /** True when this frame's parent branched (roots: the virtual root branched). */
         val justBranched: Boolean,
-        val isRoot: Boolean,
         val connector: TreeConnector,
         val isLast: Boolean,
         val gutters: List<Int>
@@ -126,10 +124,8 @@ internal fun buildTreeRows(
         stack.addLast(
             Frame(
                 entry = root,
-                path = listOf(root.id),
                 internalIndent = if (multipleRoots) 1 else 0,
                 justBranched = multipleRoots,
-                isRoot = true,
                 connector = TreeConnector.NONE,
                 isLast = index == visibleRoots.lastIndex,
                 gutters = emptyList()
@@ -142,7 +138,7 @@ internal fun buildTreeRows(
         val multipleChildren = children.size > 1
         rows += TreeRow(
             id = frame.entry.id,
-            path = frame.path,
+            parentId = frame.entry.parentId,
             indent = displayIndent(frame.internalIndent),
             connector = frame.connector,
             gutters = frame.gutters,
@@ -150,7 +146,8 @@ internal fun buildTreeRows(
             isCurrentLeaf = frame.entry.id == leafId,
             // pi's isFoldable: segment starts (roots, branch children) with
             // visible children.
-            isFoldable = children.isNotEmpty() && (frame.isRoot || frame.justBranched),
+            isFoldable =
+                children.isNotEmpty() && (frame.entry.parentId == null || frame.justBranched),
             body = frame.entry.body
         )
         val childIndent = when {
@@ -169,10 +166,8 @@ internal fun buildTreeRows(
             stack.addLast(
                 Frame(
                     entry = child,
-                    path = frame.path + child.id,
                     internalIndent = childIndent,
                     justBranched = multipleChildren,
-                    isRoot = false,
                     connector = if (multipleChildren) {
                         if (isLast) TreeConnector.ELBOW else TreeConnector.TEE
                     } else {

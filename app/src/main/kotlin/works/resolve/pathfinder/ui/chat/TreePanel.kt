@@ -146,14 +146,23 @@ internal fun filterTreeRows(
     query: String,
     foldedIds: Set<String>
 ): List<TreeRow> {
-    val tokens = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
-    val matched = if (tokens.isEmpty()) {
+    // Rows are parent-first. Propagate folds before search can remove an
+    // intermediate parent from the list.
+    val unfolded = if (foldedIds.isEmpty()) {
         rows
     } else {
-        rows.filter { row -> tokens.all { row.searchText().contains(it) } }
+        val hidden = HashSet<String>()
+        rows.filterNot { row ->
+            val hide = row.parentId in foldedIds || row.parentId in hidden
+            if (hide) hidden.add(row.id)
+            hide
+        }
     }
-    return matched.filter { row ->
-        row.path.dropLast(1).none { it in foldedIds }
+    val tokens = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (tokens.isEmpty()) return unfolded
+    return unfolded.filter { row ->
+        val text = row.searchText()
+        tokens.all { text.contains(it) }
     }
 }
 
@@ -416,7 +425,7 @@ private val ActivePathDotRadius = 2.dp
 
 private fun row(
     id: String,
-    parentPath: List<String>,
+    parentId: String?,
     indent: Int,
     connector: TreeConnector = TreeConnector.NONE,
     gutters: List<Int> = emptyList(),
@@ -426,7 +435,7 @@ private fun row(
     preview: String
 ): TreeRow = TreeRow(
     id = id,
-    path = parentPath + id,
+    parentId = parentId,
     indent = indent,
     connector = connector,
     gutters = gutters,
@@ -442,7 +451,7 @@ private fun TreePanelLinearPreview() {
     val rows = listOf(
         row(
             "u1",
-            emptyList(),
+            null,
             0,
             onActivePath = true,
             foldable = true,
@@ -450,7 +459,7 @@ private fun TreePanelLinearPreview() {
         ),
         row(
             "a1",
-            listOf("u1"),
+            "u1",
             0,
             onActivePath = true,
             currentLeaf = true,
@@ -477,7 +486,7 @@ private fun TreePanelForkedPreview() {
     val rows = listOf(
         row(
             "u1",
-            emptyList(),
+            null,
             0,
             onActivePath = true,
             foldable = true,
@@ -485,7 +494,7 @@ private fun TreePanelForkedPreview() {
         ),
         row(
             "u2b",
-            listOf("u1"),
+            "u1",
             1,
             TreeConnector.TEE,
             foldable = true,
@@ -494,7 +503,7 @@ private fun TreePanelForkedPreview() {
         ),
         row(
             "a2b",
-            listOf("u1", "u2b"),
+            "u2b",
             2,
             gutters = listOf(0),
             onActivePath = true,
@@ -503,22 +512,22 @@ private fun TreePanelForkedPreview() {
         ),
         row(
             "u2a",
-            listOf("u1"),
+            "u1",
             1,
             TreeConnector.TEE,
             foldable = true,
             preview = "You: make it shorter"
         ),
-        row("a2a", listOf("u1", "u2a"), 2, gutters = listOf(0), preview = "Assistant: snow falls"),
+        row("a2a", "u2a", 2, gutters = listOf(0), preview = "Assistant: snow falls"),
         row(
             "a1",
-            listOf("u1"),
+            "u1",
             1,
             TreeConnector.ELBOW,
             foldable = true,
             preview = "Assistant: silent snow…"
         ),
-        row("a1x", listOf("u1", "a1"), 2, preview = "Assistant: snow drifts")
+        row("a1x", "a1", 2, preview = "Assistant: snow drifts")
     )
     // The first answer (a1) starts folded, hiding its child.
     val folded = remember { mutableStateOf(setOf("a1")) }

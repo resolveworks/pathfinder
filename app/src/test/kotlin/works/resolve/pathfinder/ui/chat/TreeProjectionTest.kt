@@ -5,6 +5,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import works.resolve.pathfinder.ai.AssistantMessage
@@ -103,8 +104,7 @@ class TreeProjectionTest {
         assertEquals("a2", result.last().id)
         assertTrue(result.last().isCurrentLeaf)
         assertFalse(result.first().isCurrentLeaf)
-        assertEquals(listOf("u1"), result[0].path)
-        assertEquals(listOf("u1", "a1", "u2", "a2"), result[3].path)
+        assertEquals(listOf(null, "u1", "a1", "u2"), result.map { it.parentId })
         assertEquals(
             listOf("You", "Assistant", "You", "Assistant"),
             result.map {
@@ -127,7 +127,7 @@ class TreeProjectionTest {
         assertTrue(result[1].isCurrentLeaf)
         assertFalse(result[1].isFoldable)
         assertEquals(setOf("u1", "a2"), result.filter { it.isOnActivePath }.map { it.id }.toSet())
-        assertEquals(listOf("u1", "a1", "u2"), result[3].path)
+        assertEquals("a1", result[3].parentId)
     }
 
     @Test
@@ -169,8 +169,7 @@ class TreeProjectionTest {
         )
         assertTrue(filtered[0].isFoldable)
         assertTrue(filtered[1].isCurrentLeaf)
-        // Paths skip hidden ancestors.
-        assertEquals(listOf("u1", "u2"), filtered[2].path)
+        assertEquals("u1", filtered[2].parentId)
     }
 
     @Test
@@ -255,7 +254,7 @@ class TreeProjectionTest {
             result.first { it.id == "t1" }.body
         )
         assertEquals(listOf("u1", "t1", "a2"), result.map { it.id })
-        assertEquals(listOf("u1", "t1"), result[1].path)
+        assertEquals("u1", result[1].parentId)
 
         val leaf = rows(conversation.first, "a1").single { it.isCurrentLeaf }
         assertEquals(TreeRowBody.Muted("Assistant: (no content)"), leaf.body)
@@ -377,6 +376,6 @@ class TreeProjectionTest {
 
         val result = rows(conversation.first, conversation.second)
         assertEquals(setOf("r", "orphan"), result.map { it.id }.toSet())
-        assertTrue(result.first { it.id == "orphan" }.path == listOf("orphan"))
+        assertNull(result.first { it.id == "orphan" }.parentId)
     }
 }
