@@ -211,6 +211,22 @@ class RetryTest {
     }
 
     @Test
+    fun `plan limits take precedence over transient rate limit errors`() {
+        fun retryable(error: String) = Retry().isRetryableAssistantError(
+            fauxAssistantMessage(stopReason = StopReason.ERROR, errorMessage = error)
+        )
+        for (error in listOf(
+            "429 You've reached your monthly Google AI Ultra allowance in third-party apps.",
+            "429 Reached today's usage limit",
+            "429 Too many requests. Monthly Google AI Ultra allowance reached.",
+            "429 Rate limit exceeded. This model is not available on the Google AI Ultra plan."
+        )) {
+            assertFalse(retryable(error), error)
+        }
+        assertTrue(retryable("429 Rate limit exceeded. Retry in a minute."))
+    }
+
+    @Test
     fun `keeps the Zhipu usage limit non-retryable`() {
         // Regression for #11537: HTTP 429 with plan usage limit code 1308.
         val errorMessage =

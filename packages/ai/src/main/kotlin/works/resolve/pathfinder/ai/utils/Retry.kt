@@ -38,7 +38,12 @@ private val NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPatte
 
         // Zhipu/Z.ai (open.bigmodel.cn) error code 1308: the plan's usage limit is
         // reached, sent as HTTP 429. It resets after hours, not seconds (#11537).
-        "\"code\"\\s*:\\s*\"?1308(?![0-9])"
+        "\"code\"\\s*:\\s*\"?1308(?![0-9])",
+
+        // Plan allowances and unavailable models can also arrive as HTTP 429.
+        "reached (?:your monthly|today's) .*?(?:allowance|limit)",
+        "Monthly Google AI Ultra allowance reached",
+        "is not available on the Google AI Ultra plan"
     )
 )
 
