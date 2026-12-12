@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -202,7 +203,7 @@ class NativeAgentFactoryTest {
                 (it as TextContent).text
             }
         )
-        assertEquals(buildSystemPrompt(emptyList(), promptConfig), agent.systemPrompt)
+        assertEquals(buildSystemPrompt(emptyList(), promptConfig, agent.model), agent.systemPrompt)
         assertTrue("You are a custom research assistant." in agent.systemPrompt)
         assertTrue("Prefer primary sources." in agent.systemPrompt)
     }
@@ -604,9 +605,14 @@ class NativeAgentFactoryTest {
             val body = Json.parseToJsonElement(String(switched.body)).jsonObject
             assertEquals("gpt-4.1", body["model"]!!.jsonPrimitive.content)
 
+            val prompt = body.getValue("messages").jsonArray.first().jsonObject
+                .getValue("content").jsonPrimitive.content
+            assertTrue("GPT-4.1 (id: gpt-4.1, provider: github-copilot)" in prompt)
+            assertFalse("glm-4.7" in prompt)
+
             val state = agent.state.value
-            // prompt baseline, ping, Hi, pong, reply
-            assertEquals(5, state.messages.size)
+            // prompt baseline, ping, Hi, model patch, pong, reply
+            assertEquals(6, state.messages.size)
             val entries = agent.sessionManager.getEntries()
             // The factory seeds model_change/thinking entries for the new
             // session, so the switch's entry is the sixth (the prompt's

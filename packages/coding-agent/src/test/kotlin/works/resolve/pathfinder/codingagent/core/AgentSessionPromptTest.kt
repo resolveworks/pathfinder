@@ -17,6 +17,7 @@ import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import works.resolve.pathfinder.agent.Agent
@@ -30,10 +31,12 @@ import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.Provider
 import works.resolve.pathfinder.ai.StopReason
+import works.resolve.pathfinder.ai.SystemMessage
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ThinkingLevel
 import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.ToolCall
+import works.resolve.pathfinder.ai.TranscriptContext
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.auth.ApiKeyCredential
 import works.resolve.pathfinder.ai.auth.AuthResult
@@ -43,6 +46,7 @@ import works.resolve.pathfinder.ai.testing.FauxProvider
 import works.resolve.pathfinder.ai.testing.testApiKeyAuth
 import works.resolve.pathfinder.ai.testing.testProviderAuth
 import works.resolve.pathfinder.ai.utils.contentText
+import works.resolve.pathfinder.ai.utils.getCurrentSystemPrompt
 import works.resolve.pathfinder.ai.utils.getCurrentTools
 
 class AgentSessionPromptTest {
@@ -100,6 +104,62 @@ class AgentSessionPromptTest {
         session.prompt("new prompt")
 
         assertEquals(1, requests)
+    }
+
+    @Test
+    fun `switching models updates the getter and patches only the model section`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val faux = FauxProvider()
+        val next = faux.model.copy(id = "next", name = "Next Model")
+        val requests = mutableListOf<TranscriptContext>()
+        val agent = Agent(
+            faux.model,
+            streamFn = StreamFn { _, context, _ ->
+                requests.add(context)
+                flowOf(AssistantMessageEvent.Done(StopReason.STOP, fauxAssistant()))
+            }
+        )
+        val manager = SessionManager.create(
+            createTempDirectory("prompt-test").toFile(),
+            ioDispatcher = dispatcher
+        )
+        val session = AgentSession(
+            agent = agent,
+            manager = manager,
+            settingsManager = SettingsManager.inMemory(),
+            models = faux.models,
+            loopDispatcher = dispatcher
+        )
+
+        session.prompt("first")
+        val head = requests.single().messages.filterIsInstance<SystemMessage>().single()
+        assertEquals(listOf("preamble", "tools", "rules", "model"), head.sections!!.keys.toList())
+        assertEquals(session.systemPrompt, getCurrentSystemPrompt(requests.single().messages))
+
+        session.setModel(next)
+        val section = "<model>\nYou are powered by the model Next Model " +
+            "(id: next, provider: ${next.provider}).\n</model>"
+        assertTrue(session.systemPrompt.endsWith(section))
+        assertEquals(
+            listOf(head),
+            manager.buildSessionContext().messages.filterIsInstance<SystemMessage>()
+        )
+
+        session.prompt("second")
+        session.prompt("third")
+        val systemMessages = requests[1].messages.filterIsInstance<SystemMessage>()
+        assertEquals(2, systemMessages.size)
+        assertEquals(head, systemMessages.first())
+        val patch = systemMessages.last()
+        assertEquals(mapOf("model" to section), patch.sections)
+        assertTrue(patch.content.isEmpty())
+        assertNull(patch.toolsAdded)
+        assertNull(patch.toolsRemoved)
+        assertEquals(systemMessages, requests[2].messages.filterIsInstance<SystemMessage>())
+        assertEquals(
+            session.systemPrompt,
+            getCurrentSystemPrompt(manager.buildSessionContext().messages)
+        )
     }
 
     @Test

@@ -114,7 +114,7 @@ class AgentSessionToolsTest {
                 s.getActiveToolNames()
             )
             assertEquals(
-                buildSystemPrompt(listOf(webSearch, webFetch)),
+                buildSystemPrompt(listOf(webSearch, webFetch), model = model),
                 s.systemPrompt
             )
 
@@ -130,7 +130,7 @@ class AgentSessionToolsTest {
                 s.agent.state.value.tools
             )
             assertEquals(
-                buildSystemPrompt(listOf(webFetch)),
+                buildSystemPrompt(listOf(webFetch), model = model),
                 s.systemPrompt
             )
             assertEquals("no session entry is appended", 0, s.sessionManager.getEntries().size)
@@ -141,7 +141,7 @@ class AgentSessionToolsTest {
                 getCurrentTools(contexts.single().messages).map { it.name }
             )
             assertEquals(
-                buildSystemPrompt(listOf(webFetch)),
+                buildSystemPrompt(listOf(webFetch), model = model),
                 getCurrentSystemPrompt(contexts.single().messages)
             )
         }
@@ -191,7 +191,7 @@ class AgentSessionToolsTest {
         s.setActiveToolsByName(emptyList())
 
         assertEquals(emptyList<String>(), s.getActiveToolNames())
-        assertEquals(buildSystemPrompt(emptyList()), s.systemPrompt)
+        assertEquals(buildSystemPrompt(emptyList(), model = model), s.systemPrompt)
     }
 
     @Test
@@ -203,7 +203,7 @@ class AgentSessionToolsTest {
 
         assertEquals(listOf("web_search", "web_fetch"), s.getActiveToolNames())
         assertEquals(
-            buildSystemPrompt(listOf(webSearch, webFetch)),
+            buildSystemPrompt(listOf(webSearch, webFetch), model = model),
             s.systemPrompt
         )
     }
@@ -237,7 +237,7 @@ class AgentSessionToolsTest {
         )
 
         assertEquals(listOf("web_fetch"), s.getActiveToolNames())
-        assertEquals(buildSystemPrompt(listOf(webFetch)), s.systemPrompt)
+        assertEquals(buildSystemPrompt(listOf(webFetch), model = model), s.systemPrompt)
     }
 
     @Test
@@ -333,7 +333,7 @@ class AgentSessionToolsTest {
         val s = session()
 
         assertEquals(emptyList<String>(), s.getActiveToolNames())
-        assertEquals(buildSystemPrompt(emptyList()), s.systemPrompt)
+        assertEquals(buildSystemPrompt(emptyList(), model = model), s.systemPrompt)
 
         s.setActiveToolsByName(listOf("web_search"))
         assertEquals(
@@ -341,6 +341,6 @@ class AgentSessionToolsTest {
             emptyList<String>(),
             s.getActiveToolNames()
         )
-        assertEquals(buildSystemPrompt(emptyList()), s.systemPrompt)
+        assertEquals(buildSystemPrompt(emptyList(), model = model), s.systemPrompt)
     }
 }

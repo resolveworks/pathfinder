@@ -332,7 +332,7 @@ class AgentSession(
         agent.prepareNextTurnWithContext = { turn ->
             val context = compactBeforeNextAssistantResponse(turn.context)
             val state = agent.state.value
-            val updateMessage = prepareSystemPromptUpdate(state.tools, context.messages)
+            val updateMessage = prepareSystemPromptUpdate(state, context.messages)
             AgentLoopTurnUpdate(
                 context = context.copy(tools = state.tools),
                 messages = updateMessage?.let(::listOf),
@@ -395,16 +395,11 @@ class AgentSession(
         manager.appendThinkingLevelChange(thinkingLevel.wire)
     }
 
-    /**
-     * Current effective system prompt, including changes not yet sent to
-     * the model (pi's getter; its run/base prompt-options distinction has
-     * no pathfinder producer — extension mutations and forced prompts — so
-     * this renders the live loadout).
-     */
-    val systemPrompt: String get() = buildSystemPrompt(
-        agent.state.value.tools.toList(),
-        promptConfig
-    )
+    /** Current effective system prompt, including changes not yet sent to the model. */
+    val systemPrompt: String get() {
+        val state = agent.state.value
+        return buildSystemPrompt(state.tools, promptConfig, state.model)
+    }
 
     fun getActiveToolNames(): List<String> = agent.state.value.tools.map { it.definition.name }
 
@@ -449,20 +444,17 @@ class AgentSession(
 
     /** The loop adds the tool declaration delta to the prompt section patch. */
     private fun prepareSystemPromptUpdate(
-        tools: List<AgentTool>,
-        messages: List<Message>
-    ): SystemMessage? {
-        val sections = diffSystemPromptSections(
-            getCurrentSystemMessage(messages)?.sections ?: emptyMap(),
-            buildSystemPromptSections(tools, promptConfig)
+        state: AgentState,
+        messages: List<Message> = state.messages
+    ): SystemMessage? = diffSystemPromptSections(
+        getCurrentSystemMessage(messages)?.sections ?: emptyMap(),
+        buildSystemPromptSections(state.tools, promptConfig, state.model)
+    )?.let { sections ->
+        SystemMessage(
+            content = emptyList(),
+            sections = sections,
+            timestamp = clock.now().toEpochMilliseconds()
         )
-        return sections?.let {
-            SystemMessage(
-                content = emptyList(),
-                sections = it,
-                timestamp = clock.now().toEpochMilliseconds()
-            )
-        }
     }
 
     /**
@@ -575,8 +567,7 @@ class AgentSession(
             recordThinkingLevel()
 
             val promptMessage = UserMessage.ofText(text, clock.now().toEpochMilliseconds())
-            val state = agent.state.value
-            val updateMessage = prepareSystemPromptUpdate(state.tools, state.messages)
+            val updateMessage = prepareSystemPromptUpdate(agent.state.value)
             listOfNotNull(updateMessage, promptMessage)
         } catch (e: Throwable) {
             releaseRunSlot()

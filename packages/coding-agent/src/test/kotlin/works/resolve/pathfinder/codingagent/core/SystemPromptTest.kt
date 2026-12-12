@@ -8,6 +8,7 @@ import kotlinx.serialization.json.put
 import works.resolve.pathfinder.agent.AgentTool
 import works.resolve.pathfinder.agent.AgentToolResult
 import works.resolve.pathfinder.agent.AgentToolUpdateCallback
+import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.Tool
 
@@ -73,9 +74,8 @@ class SystemPromptTest {
     fun `mixed tools list only snippet-bearing tools`() {
         val prompt = buildSystemPrompt(
             listOf(
-                FakeTool("bash", promptSnippet = "Run shell commands"),
-                FakeTool("hidden"),
-                FakeTool("read", promptSnippet = "Read file contents")
+                FakeTool("web_search", promptSnippet = "Search the web"),
+                FakeTool("web_fetch")
             )
         )
         assertEquals(
@@ -84,12 +84,10 @@ class SystemPromptTest {
                 "You help users by searching the web, fetching pages, " +
                 "and synthesizing information.\n\n" +
                 "<tools>\n" +
-                "- bash: Run shell commands\n" +
-                "- read: Read file contents\n" +
+                "- web_search: Search the web\n" +
                 "</tools>\n" +
                 "\n" +
                 "<rules>\n" +
-                "- Use bash for file operations like ls, rg, find\n" +
                 "- Be concise in your responses\n" +
                 "- Show file paths clearly when working with files\n" +
                 "</rules>",
@@ -136,7 +134,9 @@ class SystemPromptTest {
     @Test
     fun `always-on guidelines dedupe against tool guidelines`() {
         val prompt = buildSystemPrompt(
-            listOf(FakeTool("echo", promptGuidelines = listOf("Be concise in your responses")))
+            listOf(
+                FakeTool("web_search", promptGuidelines = listOf("Be concise in your responses"))
+            )
         )
         assertEquals(
             "You are an expert research assistant operating inside pathfinder, " +
@@ -159,8 +159,8 @@ class SystemPromptTest {
     fun `whitespace-only snippet is kept verbatim like pi truthiness`() {
         val prompt = buildSystemPrompt(
             listOf(
-                FakeTool("bash", promptSnippet = "   "),
-                FakeTool("read", promptSnippet = "Read file contents")
+                FakeTool("web_search", promptSnippet = "   "),
+                FakeTool("web_fetch", promptSnippet = "Fetch a URL")
             )
         )
         assertEquals(
@@ -169,12 +169,11 @@ class SystemPromptTest {
                 "You help users by searching the web, fetching pages, " +
                 "and synthesizing information.\n\n" +
                 "<tools>\n" +
-                "- bash:    \n" +
-                "- read: Read file contents\n" +
+                "- web_search:    \n" +
+                "- web_fetch: Fetch a URL\n" +
                 "</tools>\n" +
                 "\n" +
                 "<rules>\n" +
-                "- Use bash for file operations like ls, rg, find\n" +
                 "- Be concise in your responses\n" +
                 "- Show file paths clearly when working with files\n" +
                 "</rules>",
@@ -248,6 +247,37 @@ class SystemPromptTest {
                 "Prefer primary sources.\n" +
                 "</addendum>",
             prompt
+        )
+    }
+
+    @Test
+    fun `names the model after the addendum and omits a duplicate id`() {
+        val model = Model(
+            id = "qwen/qwen4-35b-a3b",
+            name = "Qwen4 35B A3B",
+            provider = "openrouter",
+            api = "openai-completions",
+            baseUrl = "https://example.invalid"
+        )
+        val config = PromptConfig(
+            customPrompt = "You are a custom research assistant.",
+            appendSystemPrompt = "Prefer primary sources."
+        )
+        val sections = buildSystemPromptSections(emptyList(), config, model)
+
+        assertEquals(
+            listOf("preamble", "tools", "rules", "addendum", "model"),
+            sections.keys.toList()
+        )
+        assertEquals(config.customPrompt, sections["preamble"])
+        assertEquals(
+            "<model>\nYou are powered by the model Qwen4 35B A3B " +
+                "(id: qwen/qwen4-35b-a3b, provider: openrouter).\n</model>",
+            sections["model"]
+        )
+        assertEquals(
+            "<model>\nYou are powered by the model qwen/qwen4-35b-a3b (provider: openrouter).\n</model>",
+            buildSystemPromptSections(emptyList(), model = model.copy(name = model.id))["model"]
         )
     }
 }
