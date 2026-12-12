@@ -8,6 +8,7 @@ import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.UserMessage
+import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 import works.resolve.pathfinder.codingagent.core.MessageEntry
 import works.resolve.pathfinder.codingagent.core.SessionEntry
 import works.resolve.pathfinder.codingagent.core.SessionTreeNode
@@ -67,12 +68,18 @@ internal fun buildTreeRows(
         pathCursor = byId[pathCursor]?.parentId
     }
 
-    fun isVisible(entry: SessionEntry): Boolean = when (filter) {
-        // Bookkeeping entries (compaction cuts, model_change, ...) elide in
-        // both filters, as in pi's default view.
-        TreeFilter.DEFAULT -> entry is MessageEntry
+    fun isVisible(entry: SessionEntry): Boolean {
+        if (entry !is MessageEntry) return false
+        val message = entry.message
+        if (filter == TreeFilter.USER_ONLY) return message is UserMessage
+        if (message !is AssistantMessage || entry.id == leafId) return true
+        return when (message.stopReason) {
+            StopReason.STOP, StopReason.TOOL_USE -> message.content.any {
+                it is TextContent && trimJsWhitespace(it.text).isNotEmpty()
+            }
 
-        TreeFilter.USER_ONLY -> entry is MessageEntry && entry.message is UserMessage
+            else -> true
+        }
     }
 
     // Containment over the full node tree, hidden nodes included.

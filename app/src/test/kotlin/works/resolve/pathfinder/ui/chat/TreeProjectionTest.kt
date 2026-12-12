@@ -200,8 +200,9 @@ class TreeProjectionTest {
         val system = entry("sys", "eu", systemMessage())
         val empty = entry("e", "sys", assistant(""))
         val aborted = entry("ab", "e", assistant("", stopReason = StopReason.ABORTED))
-        val failed = entry("f", "ab", assistant("", error = "boom happened"))
-        val erroredWithText = entry("t", "f", assistant("ignored", error = "boom happened"))
+        val failed = entry("f", "ab", assistant("", "boom happened", StopReason.ERROR))
+        val erroredWithText =
+            entry("t", "f", assistant("ignored", "boom happened", StopReason.ERROR))
         val conversation =
             buildTree(
                 listOf(
@@ -228,11 +229,11 @@ class TreeProjectionTest {
         // pi keeps the bare prefix for an empty user message.
         assertEquals("You: ", previewAt(3))
         assertEquals(TreeRowBody.Muted("[system]"), result[4].body)
-        assertEquals(TreeRowBody.Muted("Assistant: (no content)"), result[5].body)
-        assertEquals(TreeRowBody.Muted("Assistant: (aborted)"), result[6].body)
-        assertEquals(TreeRowBody.Error("Assistant: boom happened"), result[7].body)
+        assertFalse(result.any { it.id == "e" })
+        assertEquals(TreeRowBody.Muted("Assistant: (aborted)"), result[5].body)
+        assertEquals(TreeRowBody.Error("Assistant: boom happened"), result[6].body)
         // pi's order: text content wins over the error message.
-        assertEquals("Assistant: ignored", previewAt(8))
+        assertEquals("Assistant: ignored", previewAt(7))
     }
 
     @Test
@@ -253,17 +254,27 @@ class TreeProjectionTest {
             TreeRowBody.Tool("web_search", call),
             result.first { it.id == "t1" }.body
         )
-        // a1 carries only a tool call: no text preview exists, so its body
-        // is pi's prefixed no-content fallback.
-        assertEquals(
-            TreeRowBody.Muted("Assistant: (no content)"),
-            result.first {
-                it.id == "a1"
-            }.body
+        assertEquals(listOf("u1", "t1", "a2"), result.map { it.id })
+        assertEquals(listOf("u1", "t1"), result[1].path)
+
+        val leaf = rows(conversation.first, "a1").single { it.isCurrentLeaf }
+        assertEquals(TreeRowBody.Muted("Assistant: (no content)"), leaf.body)
+    }
+
+    @Test
+    fun `visibility checks all text blocks and preserves exceptional stops`() {
+        val blank = entry("blank", null, assistant(" \n\uFEFF"))
+        val mixed = entry(
+            "mixed",
+            "blank",
+            assistant("", stopReason = StopReason.TOOL_USE).copy(
+                content = listOf(TextContent(" ".repeat(201)), TextContent("visible"))
+            )
         )
-        result
-            .filter { it.id != "t1" && it.id != "a1" }
-            .forEach { assertTrue(it.body is TreeRowBody.Text) }
+        val limited = entry("limited", "mixed", assistant("", stopReason = StopReason.LENGTH))
+        val end = entry("end", "limited", user("continue"))
+        val result = rows(buildTree(listOf(blank, mixed, limited, end)), "end")
+        assertEquals(listOf("mixed", "limited", "end"), result.map { it.id })
     }
 
     @Test
