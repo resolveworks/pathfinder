@@ -8,6 +8,7 @@ import org.intellij.markdown.parser.MarkdownParser
 import works.resolve.pathfinder.ai.Content
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ThinkingContent
+import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 
 /**
  * One renderable markdown block of a finalized (no longer growing) part
@@ -27,18 +28,17 @@ sealed interface MarkdownBlock {
     data class Thinking(override val state: State) : MarkdownBlock
 }
 
-/**
- * Index of the growing streaming tail — the final text/thinking part,
- * which streaming updates append to in place; -1 when the list is empty
- * or ends with another part kind.
- */
-internal fun growingTailIndex(content: List<Content>): Int {
-    if (content.isEmpty()) return -1
-    return when (content.last()) {
-        is TextContent, is ThinkingContent -> content.lastIndex
-        else -> -1
+internal const val THINKING_PART_SEPARATOR = "\n\n"
+
+internal fun joinThinkingParts(content: List<Content>, start: Int, endExclusive: Int): String =
+    buildString {
+        for (index in start until endExclusive) {
+            val text = trimJsWhitespace((content[index] as ThinkingContent).thinking)
+            if (text.isEmpty()) continue
+            if (isNotEmpty()) append(THINKING_PART_SEPARATOR)
+            append(text)
+        }
     }
-}
 
 /**
  * Renderable markdown blocks of [content], in order: consecutive thinking
@@ -66,10 +66,7 @@ internal fun buildMarkdownBlocks(
                 while (index < content.size && content[index] is ThinkingContent) {
                     index++
                 }
-                val merged = content.subList(runStart, index)
-                    .filterIsInstance<ThinkingContent>()
-                    .joinToString("\n\n") { it.thinking }
-                    .trim()
+                val merged = joinThinkingParts(content, runStart, index)
                 if (merged.isNotEmpty()) {
                     blocks.add(MarkdownBlock.Thinking(parse(merged)))
                 }

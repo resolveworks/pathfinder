@@ -464,13 +464,10 @@ private fun CopyableMessage(
 }
 
 /**
- * The streaming assistant row: finalized parts render pre-parsed like a
- * committed message, while the growing tail part renders through the
- * renderer's append-only streaming state (re-parsing just the unstable
- * tail, keyed by its part index so a new tail starts a fresh state). With
- * nothing visible yet — pi renders tool-call-only assistant messages as
- * zero lines (the executions show as their own rows) — the placeholder
- * bridges until the call commits and its tool row appears.
+ * The streaming assistant row: finalized blocks render pre-parsed like a
+ * committed message, while the growing tail uses the append-only parser.
+ * The placeholder bridges an empty body until the call commits and its
+ * tool row appears.
  */
 @Composable
 private fun StreamingAssistantMessageItem(streaming: StreamingMessageUi, showThinking: Boolean) {
@@ -482,7 +479,7 @@ private fun StreamingAssistantMessageItem(streaming: StreamingMessageUi, showThi
             MarkdownBlocks(streaming.blocks, showThinking)
             if (streaming.hasBody || streaming.errorMessage != null) {
                 streaming.tail?.let { tail ->
-                    key(tail.index) {
+                    key(tail.index, tail.revision) {
                         if (tail.thinking) {
                             if (showThinking) {
                                 StreamingMarkdownBlock(text = tail.text, thinking = true)
@@ -516,8 +513,7 @@ private fun StreamingAssistantMessageItem(streaming: StreamingMessageUi, showThi
 @Composable
 private fun StreamingMarkdownBlock(text: String, thinking: Boolean) {
     val streamingState = rememberStreamingMarkdownState()
-    // Message updates grow the part's text in place, so only the new
-    // suffix is appended; a shorter or equal text means nothing new.
+    // The caller replaces this state if a boundary rewrites the prefix.
     LaunchedEffect(text) {
         val appended = streamingState.content.length
         if (text.length > appended) {

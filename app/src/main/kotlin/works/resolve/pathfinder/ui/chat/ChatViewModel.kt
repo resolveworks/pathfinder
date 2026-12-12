@@ -44,6 +44,7 @@ import works.resolve.pathfinder.ai.auth.oauth.AppForegroundGate
 import works.resolve.pathfinder.ai.getSupportedThinkingLevels
 import works.resolve.pathfinder.ai.providers.AuthPrompt
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
+import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 import works.resolve.pathfinder.ai.utils.uuidv7
 import works.resolve.pathfinder.codingagent.core.AgentSession
 import works.resolve.pathfinder.codingagent.core.CreateAgentSessionResult
@@ -990,12 +991,12 @@ class ChatViewModel(
                 }
 
                 is AssistantMessageEvent.TextDelta -> {
-                    streamingFold?.appendText(streamEvent.contentIndex, streamEvent.delta)
+                    streamingFold?.appendDelta(streamEvent.contentIndex, streamEvent.delta)
                     tailGrew.update { it + 1L }
                 }
 
                 is AssistantMessageEvent.ThinkingDelta -> {
-                    streamingFold?.appendThinking(streamEvent.contentIndex, streamEvent.delta)
+                    streamingFold?.appendDelta(streamEvent.contentIndex, streamEvent.delta)
                     tailGrew.update { it + 1L }
                 }
 
@@ -1330,65 +1331,85 @@ class ChatViewModel(
 }
 
 /**
- * UI fold of one streaming assistant message, driven by the agent's
- * message lifecycle: boundary events (message and part start/end) publish
- * from their accurate snapshots — finalized parts commit into
- * [StreamingMessageUi.blocks] and an opening tail re-seeds from its
- * scaffold — while deltas append O(delta) into the tail buffer and publish
- * per main-loop pass via the [ChatViewModel] tail pump. Deltas for a block
- * that is not the renderable tail are dropped, matching the renderer's
- * last-part-only tail (a text block resumed after a tool call started
- * becomes visible at its end boundary).
+ * Boundaries re-seed from authoritative snapshots. Only the last part
+ * receives deltas; if it's thinking, the whole contiguous run stays in
+ * the tail so opening the next thinking part doesn't add another row.
+ * Earlier parts pick up any interleaved updates at the next boundary.
  */
 private class StreamingMessageFold(private val parse: (String) -> State) {
     private var blocks: List<MarkdownBlock> = emptyList()
     private var tailIndex = -1
+    private var tailStart = -1
     private var tailThinking = false
+    private var thinkingPrefix = ""
     private val tailText = StringBuilder()
-    private var hasBody = false
+    private var tailRevision = Any()
     private var errorMessage: String? = null
 
     fun onBoundary(partial: AssistantMessage) {
         val content = partial.content
-        val tail = growingTailIndex(content)
-        blocks = buildMarkdownBlocks(
-            (if (tail >= 0) content.subList(0, tail) else content).toList(),
-            parse
-        )
-        tailIndex = tail
-        tailThinking = tail >= 0 && content[tail] is ThinkingContent
-        tailText.clear()
-        when (val open = content.getOrNull(tail)) {
-            is TextContent -> tailText.append(open.text)
-            is ThinkingContent -> tailText.append(open.thinking)
-            else -> {}
+        val last = content.lastOrNull()
+        val nextIndex = when (last) {
+            is TextContent, is ThinkingContent -> content.lastIndex
+            else -> -1
         }
-        hasBody = content.any {
-            it is ThinkingContent || (it is TextContent && it.text.isNotBlank())
+        var nextStart = nextIndex
+        if (last is ThinkingContent) {
+            while (nextStart > 0 && content[nextStart - 1] is ThinkingContent) nextStart--
         }
-        errorMessage = partial.errorMessage
-    }
-
-    fun appendText(contentIndex: Int, delta: String) {
-        if (contentIndex != tailIndex) return
-        tailText.append(delta)
-        if (delta.any { !it.isWhitespace() }) hasBody = true
-    }
-
-    fun appendThinking(contentIndex: Int, delta: String) {
-        if (contentIndex != tailIndex) return
-        tailText.append(delta)
-        hasBody = true
-    }
-
-    fun snapshot(): StreamingMessageUi = StreamingMessageUi(
-        blocks = blocks,
-        tail = if (tailIndex >= 0) {
-            StreamingTailUi(tailIndex, tailThinking, tailText.toString())
+        val previous = if (nextStart == tailStart && (last is ThinkingContent) == tailThinking) {
+            projectedTailText()
         } else {
             null
-        },
-        hasBody = hasBody,
-        errorMessage = errorMessage
-    )
+        }
+
+        blocks = buildMarkdownBlocks(
+            if (nextStart >= 0) content.subList(0, nextStart) else content,
+            parse
+        )
+        tailIndex = nextIndex
+        tailStart = nextStart
+        tailThinking = last is ThinkingContent
+        thinkingPrefix = if (tailThinking) joinThinkingParts(content, tailStart, tailIndex) else ""
+        tailText.clear()
+        when (last) {
+            is TextContent -> tailText.append(last.text)
+            is ThinkingContent -> tailText.append(last.thinking)
+            else -> Unit
+        }
+        errorMessage = partial.errorMessage
+
+        // An authoritative snapshot can replace rather than extend a tail.
+        if (previous == null || !projectedTailText().startsWith(previous)) tailRevision = Any()
+    }
+
+    fun appendDelta(contentIndex: Int, delta: String) {
+        if (contentIndex == tailIndex) tailText.append(delta)
+    }
+
+    private fun projectedTailText(): String {
+        val text = tailText.toString()
+        if (!tailThinking) return text
+        val trimmed = trimJsWhitespace(text)
+        return when {
+            trimmed.isEmpty() -> thinkingPrefix
+            thinkingPrefix.isEmpty() -> trimmed
+            else -> thinkingPrefix + THINKING_PART_SEPARATOR + trimmed
+        }
+    }
+
+    fun snapshot(): StreamingMessageUi {
+        val text = projectedTailText()
+        val visibleTail = if (tailThinking) text.isNotEmpty() else text.isNotBlank()
+        return StreamingMessageUi(
+            blocks = blocks,
+            tail = if (tailIndex >= 0 && (!tailThinking || visibleTail)) {
+                StreamingTailUi(tailStart, tailThinking, text, tailRevision)
+            } else {
+                null
+            },
+            hasBody = blocks.isNotEmpty() || visibleTail,
+            errorMessage = errorMessage
+        )
+    }
 }

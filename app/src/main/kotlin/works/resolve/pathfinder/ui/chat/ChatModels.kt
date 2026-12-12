@@ -271,7 +271,7 @@ data class StreamingUiState(
 /**
  * One in-flight assistant message as folded from provider boundary events
  * and deltas: [blocks] are the pre-parsed finalized parts (everything before
- * the growing tail), [tail] the growing text/thinking part fed by deltas,
+ * the growing tail), [tail] the growing text block or thinking run,
  * [hasBody] whether anything renders before the placeholder bridge kicks in,
  * and [errorMessage] a provider stop error surfaced at a boundary.
  */
@@ -284,9 +284,13 @@ data class StreamingMessageUi(
 )
 
 /**
- * The growing tail part of a streaming message; [text] is materialized per
- * frame, not per token. [index] is the part's content index — a stable
- * identity for the renderer's per-part streaming state.
+ * [index] starts the text block or thinking run. [revision] resets the
+ * append-only parser when a boundary changes already streamed content.
  */
 @Immutable
-data class StreamingTailUi(val index: Int, val thinking: Boolean, val text: String)
+data class StreamingTailUi(
+    val index: Int,
+    val thinking: Boolean,
+    val text: String,
+    val revision: Any = Unit
+)

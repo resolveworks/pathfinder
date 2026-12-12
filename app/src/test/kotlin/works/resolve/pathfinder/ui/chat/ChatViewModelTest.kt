@@ -2,6 +2,7 @@ package works.resolve.pathfinder.ui.chat
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.viewModelScope
+import com.mikepenz.markdown.model.State
 import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -12,11 +13,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestDispatcher
@@ -52,6 +55,7 @@ import works.resolve.pathfinder.agent.AgentToolResult
 import works.resolve.pathfinder.agent.StreamFn
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
+import works.resolve.pathfinder.ai.Content
 import works.resolve.pathfinder.ai.Message
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.ModelThinkingLevel
@@ -1514,7 +1518,7 @@ internal class ChatViewModelTest : ChatHarnessTest() {
     }
 
     @Test
-    fun projection_thinkingOnlyStreaming_yieldsThinkingBlock() =
+    fun streamingThinkingRunStaysTogetherAcrossBoundariesAndCommit() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             val vm = h.newViewModel()
@@ -1522,39 +1526,89 @@ internal class ChatViewModelTest : ChatHarnessTest() {
             vm.configure(apiKey = "k")
             vm.awaitState { it.status == ChatStatus.Ready }
 
-            val gate = CompletableDeferred<Unit>()
-            h.scriptedStreams.add(
-                flow {
-                    emit(AssistantMessageEvent.Start(h.assistant("")))
-                    emit(
-                        AssistantMessageEvent.ThinkingStart(
-                            0,
-                            h.assistant("").copy(content = listOf(ThinkingContent("")))
-                        )
-                    )
-                    emit(AssistantMessageEvent.ThinkingDelta(0, "reasoning"))
-                    gate.await()
-                    emit(
-                        AssistantMessageEvent.Done(
-                            StopReason.STOP,
-                            h.assistant("").copy(content = listOf(ThinkingContent("reasoning")))
-                        )
-                    )
-                }
-            )
+            val events = Channel<AssistantMessageEvent>()
+            h.scriptedStreams.add(events.receiveAsFlow())
             vm.onDraftChange("hi")
             vm.send()
 
-            vm.awaitStreaming { it.streaming?.tail?.thinking == true }
-            val streaming = vm.streamingState.value.streaming!!
-            assertEquals("reasoning", streaming.tail?.text)
-            assertTrue(streaming.hasBody)
-            assertNull(streaming.errorMessage)
+            fun partial(vararg parts: Content) = h.assistant("").copy(content = parts.toList())
+            suspend fun awaitTail(text: String): StreamingMessageUi =
+                vm.awaitStreaming { it.streaming?.tail?.text == text }.streaming!!
 
-            // Let the stream finish so teardown never abandons it.
-            gate.complete(Unit)
-            vm.awaitState { !it.isStreaming }
+            val empty = ThinkingContent("")
+            val blank = ThinkingContent(" \n\t\uFEFF")
+            val first = ThinkingContent(blank.thinking + "  Initial \n")
+            val final = ThinkingContent(" Final\n next ")
+            events.send(AssistantMessageEvent.Start(partial()))
+            events.send(AssistantMessageEvent.ThinkingStart(0, partial(empty)))
+            events.send(AssistantMessageEvent.ThinkingDelta(0, blank.thinking))
+            mainDispatcherRule.scheduler.runCurrent()
+            val invisible = vm.streamingState.value.streaming!!
+            assertFalse(invisible.hasBody)
+            assertNull(invisible.tail)
+            assertTrue(invisible.blocks.isEmpty())
 
+            events.send(AssistantMessageEvent.ThinkingDelta(0, "  Initial \n"))
+            val initial = awaitTail("Initial")
+            val initialTail = initial.tail!!
+            assertTrue(initial.hasBody)
+            assertTrue(initialTail.thinking)
+            assertTrue(initial.blocks.isEmpty())
+
+            events.send(AssistantMessageEvent.ThinkingEnd(0, first.thinking, partial(first)))
+            events.send(AssistantMessageEvent.ThinkingStart(1, partial(first, empty)))
+            events.send(AssistantMessageEvent.ThinkingDelta(1, blank.thinking))
+            events.send(AssistantMessageEvent.ThinkingEnd(1, blank.thinking, partial(first, blank)))
+            events.send(AssistantMessageEvent.ThinkingStart(2, partial(first, blank, empty)))
+            mainDispatcherRule.scheduler.runCurrent()
+            val opened = vm.streamingState.value.streaming!!
+            assertTrue(opened.blocks.isEmpty())
+            assertEquals(initialTail, opened.tail)
+
+            events.send(AssistantMessageEvent.ThinkingDelta(2, "  Draft\n"))
+            val draft = awaitTail("Initial\n\nDraft")
+            assertTrue(draft.blocks.isEmpty())
+            assertEquals(initialTail.index, draft.tail?.index)
+            assertSame(initialTail.revision, draft.tail?.revision)
+
+            events.send(AssistantMessageEvent.ThinkingDelta(2, " next  "))
+            val expanded = awaitTail("Initial\n\nDraft\n next")
+            assertSame(draft.blocks, expanded.blocks)
+            assertSame(initialTail.revision, expanded.tail?.revision)
+
+            events.send(
+                AssistantMessageEvent.ThinkingEnd(2, final.thinking, partial(first, blank, final))
+            )
+            val corrected = awaitTail("Initial\n\nFinal\n next")
+            assertTrue(corrected.blocks.isEmpty())
+            assertEquals(initialTail.index, corrected.tail?.index)
+            assertNotEquals(initialTail.revision, corrected.tail?.revision)
+
+            events.send(
+                AssistantMessageEvent.TextStart(3, partial(first, blank, final, TextContent("")))
+            )
+            events.send(AssistantMessageEvent.TextDelta(3, "Answer"))
+            val withAnswer = awaitTail("Answer")
+            assertFalse(withAnswer.tail!!.thinking)
+            val thought = withAnswer.blocks.single() as MarkdownBlock.Thinking
+            assertEquals("Initial\n\nFinal\n next", (thought.state as State.Success).content)
+
+            events.send(
+                AssistantMessageEvent.Done(
+                    StopReason.STOP,
+                    partial(first, blank, final, TextContent("Answer"))
+                )
+            )
+            events.close()
+            val done = vm.awaitState { !it.isStreaming }
+            assertNull(vm.streamingState.value.streaming)
+            val blocks = (done.messages.last() as TranscriptRow.Chat).blocks
+            assertEquals(2, blocks.size)
+            assertEquals(thought, blocks[0])
+            assertEquals(
+                "Answer",
+                ((blocks[1] as MarkdownBlock.Text).state as State.Success).content
+            )
             vm.closeForTest()
         }
 
