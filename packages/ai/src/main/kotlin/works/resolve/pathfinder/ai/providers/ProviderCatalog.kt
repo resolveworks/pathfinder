@@ -18,6 +18,7 @@ import works.resolve.pathfinder.ai.MistralConversationsCompat
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.ModelCost
 import works.resolve.pathfinder.ai.ModelCostTier
+import works.resolve.pathfinder.ai.ModelInputLimits
 import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.OpenAiCompletionsCompat
 import works.resolve.pathfinder.ai.OpenAiResponsesCompat
@@ -315,6 +316,7 @@ private data class ModelDto(
     /** Nullable map values keep the absent-vs-explicit-null distinction. */
     val thinkingLevelMap: Map<String, String?>? = null,
     val input: List<String> = listOf("text"),
+    val inputLimits: ModelInputLimits? = null,
     val cost: CostDto = CostDto(),
     val contextWindow: Int,
     val maxTokens: Int,
@@ -343,6 +345,7 @@ private data class ModelDto(
                 parseThinkingLevelMap(it, "${owner.id}/$id")
             },
             input = input.map { parseInputModality(it, "${owner.id}/$id") },
+            inputLimits = inputLimits,
             cost = cost.toDomain(),
             contextWindow = contextWindow,
             maxTokens = maxTokens,

@@ -27,6 +27,7 @@ import works.resolve.pathfinder.codingagent.core.SettingsManager
 import works.resolve.pathfinder.data.credentials.EncryptedCredentialStore
 import works.resolve.pathfinder.data.credentials.KeystoreAeadCipher
 import works.resolve.pathfinder.data.settings.SettingsRepository
+import works.resolve.pathfinder.runtime.AndroidToolImageDecoder
 import works.resolve.pathfinder.runtime.NativeAgentFactory
 import works.resolve.pathfinder.tools.webfetch.WebFetchTool
 import works.resolve.pathfinder.tools.webfetch.WebViewPageFetcher
@@ -179,6 +180,7 @@ class PathfinderApplication : Application() {
             settingsManager = settingsManager,
             authRegistry = authRegistry,
             tools = listOf(webFetchTool),
+            toolImageDecoder = AndroidToolImageDecoder,
             promptConfig = {
                 val settings = settingsRepository.currentSettings()
                 PromptConfig(customPrompt = settings.customPrompt)

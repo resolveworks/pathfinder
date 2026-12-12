@@ -17,6 +17,7 @@ import works.resolve.pathfinder.ai.Context
 import works.resolve.pathfinder.ai.InputModality
 import works.resolve.pathfinder.ai.MaxTokensField
 import works.resolve.pathfinder.ai.Model
+import works.resolve.pathfinder.ai.ModelImageResizeOptions
 import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.ThinkingFormat
@@ -845,6 +846,21 @@ class ProviderCatalogTest {
         assertIs<ChatTemplateKwargValue.Ref>(glm.compat.chatTemplateArgs["enable_thinking"])
         val copilot = catalog.getModel("github-copilot", "claude-haiku-4.5")!!
         assertTrue("User-Agent" in copilot.headers)
+    }
+
+    @Test
+    fun `reads the tool image resize profile from the shipped model catalog`() {
+        val catalog = realAsset()
+        val model = catalog.getModel("anthropic", "claude-sonnet-4-6")!!
+        assertEquals(
+            ModelImageResizeOptions(
+                maxWidth = 2000,
+                maxHeight = 2000,
+                maxBytes = 4_718_592,
+                jpegQuality = 80
+            ),
+            model.inputLimits?.images?.resize
+        )
     }
 
     @Test

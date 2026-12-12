@@ -177,6 +177,8 @@ class Agent(
 
     var prepareRequest: PrepareRequest? = null
 
+    var toolResultImageProcessor: ToolResultImageProcessor? = null
+
     /** Runs after `turn_end` when the loop will continue, before the next turn's input events. */
     var prepareNextTurnWithContext: (suspend (PrepareNextTurnContext) -> AgentLoopTurnUpdate?)? =
         null
@@ -328,7 +330,8 @@ class Agent(
                         synchronized(lock) { steeringQueue.drain() }
                     }
                 },
-                getFollowUpMessages = { synchronized(lock) { followUpQueue.drain() } }
+                getFollowUpMessages = { synchronized(lock) { followUpQueue.drain() } },
+                toolResultImageProcessor = toolResultImageProcessor
             )
 
             coroutineScope {

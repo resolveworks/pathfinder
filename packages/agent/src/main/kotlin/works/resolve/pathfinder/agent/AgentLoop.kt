@@ -754,8 +754,8 @@ private suspend fun executeToolCallsSequential(
             is ImmediateToolCallOutcome ->
                 AgentToolCallOutcome(toolCall, preparation.result, preparation.isError)
 
-            is PreparedToolCall ->
-                executePreparedToolCall(preparation, emit)
+            is PreparedToolCall -> executePreparedToolCall(preparation, emit)
+                .normalizeResultImages(config.toolResultImageProcessor)
         }
 
         emitToolExecutionEnd(finalized, emit, progress)
@@ -805,6 +805,7 @@ private suspend fun executeToolCallsParallel(
         progress.recordPrepared(toolCall.id)
         finalizedEntries.add {
             val finalized = executePreparedToolCall(preparation, emit)
+                .normalizeResultImages(config.toolResultImageProcessor)
             emitToolExecutionEnd(finalized, emit, progress)
             finalized
         }
@@ -915,6 +916,13 @@ private suspend fun executePreparedToolCall(
     } finally {
         updates.close()
     }
+}
+
+private suspend fun AgentToolCallOutcome.normalizeResultImages(
+    processor: ToolResultImageProcessor?
+): AgentToolCallOutcome {
+    val content = processor?.normalize(result.content) ?: return this
+    return if (content === result.content) this else copy(result = result.copy(content = content))
 }
 
 private fun createErrorToolResult(message: String): AgentToolResult = AgentToolResult(

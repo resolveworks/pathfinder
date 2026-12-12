@@ -14,6 +14,7 @@ import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.clampThinkingLevel
 import works.resolve.pathfinder.ai.modelThinkingLevelFromWire
+import works.resolve.pathfinder.codingagent.utils.ToolImageDecoder
 
 /**
  * Warning when the session's saved model could not be restored: the failed
@@ -79,7 +80,8 @@ suspend fun createAgentSession(
     /** Dispatcher for the session's prompt loop; see [AgentSession]. */
     loopDispatcher: CoroutineDispatcher = Dispatchers.Default,
     /** A host may resolve its effective scope separately from the persisted preferences. */
-    modelScope: ResolveModelScopeResult? = null
+    modelScope: ResolveModelScopeResult? = null,
+    toolImageDecoder: ToolImageDecoder? = null
 ): CreateAgentSessionResult {
     val existingSession = manager.buildSessionContext()
     val hasExistingSession = existingSession.messages.isNotEmpty()
@@ -204,7 +206,8 @@ suspend fun createAgentSession(
         appendSystemPrompt = appendSystemPrompt,
         models = models,
         hasConfiguredAuth = hasConfiguredAuth,
-        loopDispatcher = loopDispatcher
+        loopDispatcher = loopDispatcher,
+        toolImageDecoder = toolImageDecoder
     )
     return CreateAgentSessionResult(
         session = session,

@@ -77,8 +77,14 @@ data class AgentLoopConfig(
     /** pi's getSteeringMessages: polled at loop start, after prepareNextTurn (conditionally), and after each turn. */
     val getSteeringMessages: (() -> List<Message>)? = null,
     /** pi's getFollowUpMessages: polled once the loop would otherwise stop. */
-    val getFollowUpMessages: (() -> List<Message>)? = null
+    val getFollowUpMessages: (() -> List<Message>)? = null,
+    val toolResultImageProcessor: ToolResultImageProcessor? = null
 )
+
+/** Normalizes tool result images once, before the final events and transcript commit. */
+fun interface ToolResultImageProcessor {
+    suspend fun normalize(content: List<Content>): List<Content>
+}
 
 /**
  * Immutable public state of an [Agent], exposed as a [StateFlow].

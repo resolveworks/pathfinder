@@ -1,6 +1,7 @@
 package works.resolve.pathfinder.ai
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -661,6 +662,21 @@ fun hasHeader(headers: Map<String, String?>, name: String): Boolean =
 
 enum class InputModality { TEXT, IMAGE }
 
+@Serializable
+data class ModelImageResizeOptions(
+    val maxWidth: Int? = null,
+    val maxHeight: Int? = null,
+    /** Exclusive limit on the base64-encoded payload, not the decoded file. */
+    val maxBytes: Int? = null,
+    val jpegQuality: Int? = null
+)
+
+@Serializable
+data class ModelImageInputLimits(val resize: ModelImageResizeOptions? = null)
+
+@Serializable
+data class ModelInputLimits(val images: ModelImageInputLimits? = null)
+
 data class Model(
     val id: String,
     val name: String,
@@ -686,7 +702,8 @@ data class Model(
     val samplingParams: SamplingParams? = null,
     /** Sampling parameter overrides selected by the effective pi thinking level. */
     val samplingParamsByThinkingLevel: SamplingParamsByThinkingLevel? = null,
-    val googleCompat: GoogleCompat = GoogleCompat()
+    val googleCompat: GoogleCompat = GoogleCompat(),
+    val inputLimits: ModelInputLimits? = null
 ) : ClientIdentityTarget
 
 /** Per-million-token reference rates. */

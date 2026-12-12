@@ -33,6 +33,7 @@ import works.resolve.pathfinder.agent.AgentState
 import works.resolve.pathfinder.agent.AgentTool
 import works.resolve.pathfinder.agent.PrepareNextTurnContext
 import works.resolve.pathfinder.agent.QueueMode
+import works.resolve.pathfinder.agent.ToolResultImageProcessor
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.Message
 import works.resolve.pathfinder.ai.MessageRole
@@ -67,6 +68,8 @@ import works.resolve.pathfinder.codingagent.core.compaction.estimateProjectedCon
 import works.resolve.pathfinder.codingagent.core.compaction.estimateTokens
 import works.resolve.pathfinder.codingagent.core.compaction.prepareCompaction
 import works.resolve.pathfinder.codingagent.core.compaction.shouldCompact
+import works.resolve.pathfinder.codingagent.utils.ToolImageDecoder
+import works.resolve.pathfinder.codingagent.utils.normalizeToolResultImages
 
 /** pi's scopedModels entry (the `--models` flag list): a model plus an optional explicit thinking level. */
 data class ScopedModel(val model: Model, val thinkingLevel: ModelThinkingLevel? = null)
@@ -125,7 +128,8 @@ class AgentSession(
     /** Wall clock for minting message timestamps. */
     private val clock: Clock = Clock.System,
     /** Dispatcher for the prompt loop; Default keeps the loop off the caller (app: Main). */
-    private val loopDispatcher: CoroutineDispatcher = Dispatchers.Default
+    private val loopDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    toolImageDecoder: ToolImageDecoder? = null
 ) {
     /** Read-only session tree view (upstream's ReadonlySessionManager Pick type; unlike upstream, the mutable manager stays private). */
     val sessionManager: ReadonlySessionManager get() = manager
@@ -283,6 +287,15 @@ class AgentSession(
     init {
         // A synchronous sink avoids flow-subscription races with prompt().
         agent.attachEventSink { event -> processEvent(event) }
+        if (toolImageDecoder != null) {
+            agent.toolResultImageProcessor = ToolResultImageProcessor { content ->
+                normalizeToolResultImages(
+                    content,
+                    toolImageDecoder,
+                    model.inputLimits?.images?.resize
+                )
+            }
+        }
         // The agent arrives already restored: createAgentSession owns the
         // branch fold's transcript/thinking/model restoration and seeds the
         // new-session configuration entries. The default loadout is the full
@@ -893,6 +906,7 @@ class AgentSession(
             agent.attachEventSink {}
             agent.prepareRequest = null
             agent.prepareNextTurnWithContext = null
+            agent.toolResultImageProcessor = null
             cleanupSessionResources(manager.getSessionId())
         } finally {
             completion.complete(Unit)

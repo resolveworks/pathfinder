@@ -28,6 +28,7 @@ import works.resolve.pathfinder.codingagent.core.ResolveModelScopeResult
 import works.resolve.pathfinder.codingagent.core.SessionManager
 import works.resolve.pathfinder.codingagent.core.SettingsManager
 import works.resolve.pathfinder.codingagent.core.createAgentSession
+import works.resolve.pathfinder.codingagent.utils.ToolImageDecoder
 
 /**
  * Production [AgentFactory]: builds the native agent stack from the persisted
@@ -74,6 +75,7 @@ class NativeAgentFactory(
     private val authRegistry: CatalogAuthRegistry = CatalogAuthRegistry.EMPTY,
     /** Tools available to every created agent; copied per agent. */
     private val tools: List<AgentTool> = emptyList(),
+    private val toolImageDecoder: ToolImageDecoder? = null,
     /** User prompt inputs read per created session. */
     private val promptConfig: suspend () -> PromptConfig = { PromptConfig() }
 ) : AgentFactory {
@@ -127,7 +129,8 @@ class NativeAgentFactory(
                     timeoutMs = REQUEST_TIMEOUT_MS,
                     maxRetries = MAX_RETRIES
                 ),
-                modelScope = resolvePickerScope()
+                modelScope = resolvePickerScope(),
+                toolImageDecoder = toolImageDecoder
             )
         return result
     }
