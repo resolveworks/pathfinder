@@ -58,9 +58,18 @@ code outside the port.
 
 ## Working with upstream
 
+Last completed pi sync: `f6b8d974f` (before we started tracking release tags).
+
+Track stable pi release tags rather than `main`. For each sync, review the
+changes from the recorded revision to the target tag within the supported
+scope. Replace the recorded revision with that tag only after the sync is
+complete.
+
 Before changing ported behavior, read the corresponding implementation and
-package README under `~/Projects/pi/packages/`; do not work from remembered
-APIs. Keep upstream module and exported-symbol names where behavior is ported.
+package README in `~/Projects/pi/packages/` at the recorded revision, or at
+the target tag during a sync. Do not work from remembered APIs.
+
+Keep upstream module and exported-symbol names where behavior is ported.
 Use idiomatic Kotlin only where pi does not dictate the shape. Keep required
 Android or Kotlin adaptations narrow, documented, and tested.
 
