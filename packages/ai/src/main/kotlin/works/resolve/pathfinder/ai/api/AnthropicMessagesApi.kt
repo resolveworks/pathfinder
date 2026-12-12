@@ -877,56 +877,6 @@ internal fun mapThinkingLevelToEffort(
     }
 }
 
-internal const val MIN_ANSWER_TOKENS = 1024
-
-internal val DEFAULT_THINKING_BUDGETS = mapOf(
-    works.resolve.pathfinder.ai.ThinkingLevel.MINIMAL to 1024,
-    works.resolve.pathfinder.ai.ThinkingLevel.LOW to 2048,
-    works.resolve.pathfinder.ai.ThinkingLevel.MEDIUM to 8192,
-    works.resolve.pathfinder.ai.ThinkingLevel.HIGH to 16384
-)
-
-/** Xhigh/max have no budget entries, so they clamp to high before lookup. */
-internal fun clampReasoning(
-    level: works.resolve.pathfinder.ai.ThinkingLevel
-): works.resolve.pathfinder.ai.ThinkingLevel =
-    if (level == works.resolve.pathfinder.ai.ThinkingLevel.XHIGH ||
-        level == works.resolve.pathfinder.ai.ThinkingLevel.MAX
-    ) {
-        works.resolve.pathfinder.ai.ThinkingLevel.HIGH
-    } else {
-        level
-    }
-
-internal fun thinkingBudgetForLevel(
-    level: works.resolve.pathfinder.ai.ThinkingLevel,
-    customBudgets: Map<works.resolve.pathfinder.ai.ThinkingLevel, Int> = emptyMap()
-): Int {
-    val budgets = DEFAULT_THINKING_BUDGETS + customBudgets
-    return budgets[clampReasoning(level)]!!
-}
-
-internal fun clampThinkingBudgetToAnswerRoom(thinkingBudget: Int, ceiling: Int): Int =
-    minOf(thinkingBudget, ceiling.coerceAtLeast(MIN_ANSWER_TOKENS) - MIN_ANSWER_TOKENS)
-
-internal fun adjustMaxTokensForThinking(
-    baseMaxTokens: Int?,
-    modelMaxTokens: Int,
-    reasoningLevel: works.resolve.pathfinder.ai.ThinkingLevel,
-    customBudgets: Map<works.resolve.pathfinder.ai.ThinkingLevel, Int> = emptyMap()
-): Pair<Int, Int> {
-    var thinkingBudget = thinkingBudgetForLevel(reasoningLevel, customBudgets)
-    val maxTokens = if (baseMaxTokens == null) {
-        modelMaxTokens
-    } else {
-        minOf(baseMaxTokens + thinkingBudget, modelMaxTokens)
-    }
-    if (maxTokens <= thinkingBudget) {
-        thinkingBudget = clampThinkingBudgetToAnswerRoom(thinkingBudget, maxTokens)
-    }
-    return maxTokens to thinkingBudget
-}
-
 /**
  * Required maps to [AnthropicToolChoice.Any]: the Anthropic protocol has no
  * "required" (a tool must be called), matching the Any/Required collapse in
