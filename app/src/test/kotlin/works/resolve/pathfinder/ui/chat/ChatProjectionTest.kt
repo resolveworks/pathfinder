@@ -1,0 +1,74 @@
+package works.resolve.pathfinder.ui.chat
+
+import kotlinx.serialization.json.JsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import works.resolve.pathfinder.ai.AssistantMessage
+import works.resolve.pathfinder.ai.StopReason
+import works.resolve.pathfinder.ai.TextContent
+import works.resolve.pathfinder.ai.ToolCall
+import works.resolve.pathfinder.ai.ToolResultMessage
+import works.resolve.pathfinder.ai.UserMessage
+import works.resolve.pathfinder.codingagent.core.MessageEntry
+
+internal class ChatProjectionTest {
+    private val call = ToolCall("reused", "web_search", JsonObject(emptyMap()))
+    private val assistant = AssistantMessage(
+        content = listOf(call),
+        api = testModel.api,
+        provider = testModel.provider,
+        model = testModel.id,
+        stopReason = StopReason.TOOL_USE
+    )
+
+    @Test
+    fun reusedCallId_pairsWithItsOwnTurnsResult_evenBeforeAppend() {
+        val firstResult = ToolResultMessage(call.id, call.name, listOf(TextContent("first")))
+        val secondResult = firstResult.copy(content = listOf(TextContent("second")))
+        val entries = listOf(
+            MessageEntry("a1", null, 0, assistant),
+            MessageEntry("r1", "a1", 1, firstResult),
+            MessageEntry("a2", "r1", 2, assistant.copy())
+        )
+        val live = entries.map { it.message }
+        val before = projectCommitted(live, entries, ::parseTranscriptMarkdown)
+            .filterIsInstance<TranscriptRow.Tool>()
+        assertEquals(2, before.size)
+        assertNotEquals(before[0].id, before[1].id)
+        assertSame(firstResult, before[0].result)
+        assertNull(before[1].result)
+
+        val resultEntry = MessageEntry("r2", "a2", 3, secondResult)
+        val liveWithResult = live + secondResult
+        val beforeAppend = projectCommitted(liveWithResult, entries, ::parseTranscriptMarkdown)
+        val afterAppend =
+            projectCommitted(liveWithResult, entries + resultEntry, ::parseTranscriptMarkdown)
+        assertEquals(beforeAppend, afterAppend)
+        val settled = beforeAppend.filterIsInstance<TranscriptRow.Tool>()
+        assertEquals(before.map { it.id }, settled.map { it.id })
+        assertSame(firstResult, settled[0].result)
+        assertSame(secondResult, settled[1].result)
+    }
+
+    @Test
+    fun reusedPendingId_onlyAnimatesTheNewBatch_notAnUnansweredHistoricalCall() {
+        val entries = listOf(
+            MessageEntry("a1", null, 0, assistant),
+            MessageEntry("u2", "a1", 1, UserMessage.ofText("Try again"))
+        )
+        val current = assistant.copy()
+        val live = entries.map { it.message } + current
+        // The current assistant's message_end has fired but its append hasn't landed.
+        val rows = projectCommitted(live, entries, ::parseTranscriptMarkdown, setOf(call.id))
+            .filterIsInstance<TranscriptRow.Tool>()
+        assertEquals(2, rows.size)
+        assertFalse(rows[0].running)
+        assertTrue(rows[1].running)
+        assertTrue(rows.all { it.result == null })
+    }
+}

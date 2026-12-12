@@ -693,112 +693,155 @@ internal class ChatViewModelTest : ChatHarnessTest() {
     }
 
     @Test
-    fun toolRows_liveOnTheirCall_andSettleWhenTheResultCommits() =
+    fun parallelToolRows_stopSpinningIndividually_beforeResultsCommit() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             val vm = h.newViewModel()
             vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
             vm.configure(apiKey = "k")
             vm.awaitState { it.status == ChatStatus.Ready }
-
-            val gate = CompletableDeferred<Unit>().apply { complete(Unit) }
-            h.scriptedStreams.add(h.gatedStream("world", gate))
-            vm.onDraftChange("Hello")
-            vm.send()
-            vm.awaitState { !it.isStreaming && it.messages.size == 3 }
+            vm.exchange(h, "Hello", "world")
 
             val session = h.createdAgents.single()
-            val call = AssistantMessage(
+            val args = JsonObject(emptyMap())
+            val call = h.assistant("Checking the weather.", StopReason.TOOL_USE).copy(
                 content = listOf(
                     ThinkingContent("Weather is external; use the tool."),
                     TextContent("Checking the weather."),
-                    ToolCall(
-                        id = "call-1",
-                        name = "get_weather",
-                        arguments = JsonObject(emptyMap())
-                    )
-                ),
-                api = testModel.api,
-                provider = "zai",
-                model = "glm-4.7",
-                timestamp = System.nanoTime()
+                    ToolCall("call-1", "get_weather", args),
+                    ToolCall("call-2", "get_weather", args)
+                )
             )
             session.agent.processEvent(AgentEvent.MessageStart(call))
             session.agent.processEvent(AgentEvent.MessageEnd(call))
-            waitUntil { vm.uiState.value.messages.size == 5 }
 
-            // The row exists as soon as the call commits — resultless while
-            // the execution runs, never absent in between.
-            val runningRow = vm.uiState.value.messages[4] as TranscriptRow.Tool
-            assertEquals("call-1", runningRow.call.id)
-            assertEquals("get_weather", runningRow.call.name)
-            assertNull(runningRow.result)
+            val before = vm.awaitState { it.toolRows.size == 2 }.toolRows
+            assertEquals(listOf("call-1", "call-2"), before.map { it.call.id })
+            assertTrue(before.none { it.running || it.result != null })
 
-            // Execution lifecycle events never touch the projection: the row
-            // stays as-is across the execution's end.
+            for (row in before) {
+                session.agent.processEvent(
+                    AgentEvent.ToolExecutionStart(row.call.id, "get_weather", args)
+                )
+            }
+            val running = vm.awaitState { it.toolRows.count { row -> row.running } == 2 }.toolRows
+            assertTrue(running.all { it.result == null })
+
+            // The second call finishes first. Its result won't be committed
+            // until the first call finishes too, but its spinner stops now.
+            val errorContent = listOf(TextContent("boom"), TextContent("exit 1"))
             session.agent.processEvent(
-                AgentEvent.ToolExecutionStart("call-1", "get_weather", JsonObject(emptyMap()))
+                AgentEvent.ToolExecutionEnd(
+                    "call-2",
+                    "get_weather",
+                    AgentToolResult(errorContent),
+                    isError = true
+                )
             )
+            val partial = vm.awaitState {
+                it.toolRows.map { row -> row.running } ==
+                    listOf(true, false)
+            }.toolRows
+            assertTrue(partial.all { it.result == null })
+            assertEquals(running.map { it.id }, partial.map { it.id })
+
+            val okContent = listOf(TextContent("  21°C, sunny\n  wind 3 m/s"))
             session.agent.processEvent(
                 AgentEvent.ToolExecutionEnd(
                     "call-1",
                     "get_weather",
-                    AgentToolResult(content = listOf(TextContent("sunny"))),
+                    AgentToolResult(okContent),
                     isError = false
                 )
             )
-            val settledRow = vm.uiState.value.messages[4] as TranscriptRow.Tool
-            assertEquals(runningRow.id, settledRow.id)
-            assertNull(settledRow.result)
+            val ended = vm.awaitState { it.toolRows.none { row -> row.running } }.toolRows
+            assertTrue(ended.all { it.result == null })
+            assertEquals(running.map { it.id }, ended.map { it.id })
 
-            val ok = ToolResultMessage(
-                toolCallId = "call-1",
-                toolName = "get_weather",
-                content = listOf(TextContent("  21°C, sunny\n  wind 3 m/s")),
-                timestamp = System.nanoTime()
-            )
-            session.agent.processEvent(AgentEvent.MessageStart(ok))
-            session.agent.processEvent(AgentEvent.MessageEnd(ok))
-            waitUntil {
-                vm.uiState.value.messages.size == 5 &&
-                    vm.streamingState.value.streaming == null
+            val ok = ToolResultMessage("call-1", "get_weather", okContent)
+            val failed = ToolResultMessage("call-2", "get_weather", errorContent, isError = true)
+            for (result in listOf(ok, failed)) {
+                session.agent.processEvent(AgentEvent.MessageStart(result))
+                session.agent.processEvent(AgentEvent.MessageEnd(result))
             }
-
-            // The result joins the settled row in place. Under pi's
-            // emit-before-append order the row re-keyed once — from its
-            // live-keyed pending id to the entry id — when the append
-            // landed at this projection; result joins and the later error
-            // update keep that settled id (no remove-and-re-add).
-            val okRow = vm.uiState.value.messages[4] as TranscriptRow.Tool
-            assertEquals("call-1", okRow.call.id)
-            val okResult = okRow.result!!
-            assertEquals("call-1", okResult.toolCallId)
-            assertEquals("get_weather", okResult.toolName)
-            assertFalse(okResult.isError)
-            assertEquals("  21°C, sunny\n  wind 3 m/s", okResult.content.textContent())
-
-            // Error result for the same call: the row updates in place, the
-            // error flag and output projected verbatim (renderers, not the
-            // projection, bound the preview).
-            val failed = ToolResultMessage(
-                toolCallId = "call-1",
-                toolName = "get_weather",
-                content = listOf(TextContent("boom"), TextContent("exit 1")),
-                isError = true,
-                timestamp = System.nanoTime()
-            )
-            session.agent.processEvent(AgentEvent.MessageStart(failed))
-            session.agent.processEvent(AgentEvent.MessageEnd(failed))
-            waitUntil {
-                (vm.uiState.value.messages[4] as TranscriptRow.Tool).result?.isError == true
-            }
-
-            val errorRow = vm.uiState.value.messages[4] as TranscriptRow.Tool
-            assertEquals(okRow.id, errorRow.id)
-            assertEquals("boom\nexit 1", errorRow.result!!.content.textContent())
+            val settled = vm.awaitState { it.toolRows.all { row -> row.result != null } }.toolRows
+            assertEquals(running.map { it.id }, settled.map { it.id })
+            assertEquals(listOf(ok, failed), settled.map { it.result })
+            assertTrue(settled.none { it.running })
+            assertEquals(6, vm.uiState.value.messages.size)
 
             vm.closeForTest()
         }
+
+    @Test
+    fun incompleteAssistantCalls_stayTerminal_duringLaterRunAndAfterResume() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val vm = h.newViewModel()
+            vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
+            vm.configure(apiKey = "k")
+            val sessionId = vm.awaitState { it.status == ChatStatus.Ready }.activeSessionId
+            val call = ToolCall("reused", "get_weather", JsonObject(emptyMap()))
+            val started = CompletableDeferred<Unit>()
+            h.scriptedStreams.add(
+                flow {
+                    val assistant = h.assistant("")
+                    emit(AssistantMessageEvent.Start(assistant))
+                    emit(
+                        AssistantMessageEvent.ToolCallStart(
+                            0,
+                            assistant.copy(content = listOf(call))
+                        )
+                    )
+                    started.complete(Unit)
+                    kotlinx.coroutines.awaitCancellation()
+                }
+            )
+            vm.onDraftChange("Try a tool")
+            vm.send()
+            started.await()
+            vm.stop()
+            val interrupted = vm.awaitState {
+                !it.isStreaming && it.toolRows.size == 1
+            }.toolRows.single()
+            assertEquals(StopReason.ABORTED, interrupted.assistantFailure)
+            assertFalse(interrupted.running)
+            assertNull(interrupted.result)
+
+            h.scriptedStreams.add(
+                h.errorStream(
+                    h.assistant("", StopReason.ERROR, "boom").copy(content = listOf(call))
+                )
+            )
+            vm.onDraftChange("Try again")
+            vm.send()
+            val terminal = vm.awaitState { !it.isStreaming && it.toolRows.size == 2 }.toolRows
+            assertEquals(
+                listOf(StopReason.ABORTED, StopReason.ERROR),
+                terminal.map {
+                    it.assistantFailure
+                }
+            )
+            assertTrue(terminal.none { it.running || it.result != null })
+
+            val gate = CompletableDeferred<Unit>()
+            h.scriptedStreams.add(h.gatedStream("done", gate))
+            vm.onDraftChange("Later run")
+            vm.send()
+            assertEquals(terminal, vm.awaitState { it.isStreaming }.toolRows)
+            gate.complete(Unit)
+            vm.awaitState { !it.isStreaming }
+            vm.closeForTest()
+
+            val resumed = h.newViewModel()
+            val restored = resumed.awaitState { it.status == ChatStatus.Ready }
+            assertEquals(sessionId, restored.activeSessionId)
+            assertEquals(terminal, restored.toolRows)
+            resumed.closeForTest()
+        }
+
+    private val ChatUiState.toolRows: List<TranscriptRow.Tool>
+        get() = messages.filterIsInstance<TranscriptRow.Tool>()
 
     @Test
     fun titledToolRows_carryParsedInput() = runTest(mainDispatcherRule.scheduler) {

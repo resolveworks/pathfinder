@@ -5,6 +5,7 @@ import androidx.navigation3.runtime.NavKey
 import kotlinx.serialization.Serializable
 import works.resolve.pathfinder.ai.Message
 import works.resolve.pathfinder.ai.ModelThinkingLevel
+import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.auth.AuthEvent
@@ -41,16 +42,13 @@ sealed interface TranscriptRow {
         val blocks: List<MarkdownBlock> = emptyList()
     ) : TranscriptRow
 
-    /**
-     * One tool execution, like pi's per-call execution component: the row
-     * lives on the call and [result] joins by call id once it commits —
-     * null while the call runs, so the row never leaves the transcript in
-     * between.
-     */
     data class Tool(
         override val id: String,
         val call: ToolCall,
-        val result: ToolResultMessage? = null
+        val result: ToolResultMessage? = null,
+        val running: Boolean = false,
+        /** A call from an aborted or failed assistant response was never executed. */
+        val assistantFailure: StopReason? = null
     ) : TranscriptRow
 }
 

@@ -72,6 +72,7 @@ import kotlinx.serialization.json.put
 import works.resolve.pathfinder.R
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.Content
+import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.SystemMessage
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ThinkingContent
@@ -125,16 +126,13 @@ internal fun ConversationContent(
         uiState.messages.filter(TranscriptRow::hasRenderableContent)
     }
 
-    // Expansion is per tool call — pi's Ctrl+O exposed as a tap on the row.
-    // Ephemeral state resolved against the live rows, so a stale id (session
-    // switch, branch navigation) simply matches nothing.
-    var expandedToolIds by rememberSaveable(
+    // Provider call IDs can repeat, so expansion belongs to the transcript row.
+    var expandedToolRows by rememberSaveable(
         stateSaver = listSaver(save = { it.toList() }, restore = { it.toSet() })
     ) { mutableStateOf(setOf<String>()) }
 
     // Narrowed reads so the item lambdas capture only stable primitives;
     // capturing uiState would re-invalidate every visible row per token.
-    val isStreaming = uiState.isStreaming
     val showThinking = uiState.showThinking
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -165,20 +163,15 @@ internal fun ConversationContent(
                         when (row) {
                             is TranscriptRow.Compacted -> CompactedDivider()
 
-                            is TranscriptRow.Tool -> {
-                                val callId = row.call.id
-                                ToolCallItem(
-                                    call = row.call,
-                                    result = row.result,
-                                    running = row.result == null && isStreaming,
-                                    expanded = callId in expandedToolIds,
-                                    onToggleExpanded = {
-                                        expandedToolIds = expandedToolIds.let {
-                                            if (callId in it) it - callId else it + callId
-                                        }
+                            is TranscriptRow.Tool -> ToolCallItem(
+                                row = row,
+                                expanded = row.id in expandedToolRows,
+                                onToggleExpanded = {
+                                    expandedToolRows = expandedToolRows.let {
+                                        if (row.id in it) it - row.id else it + row.id
                                     }
-                                )
-                            }
+                                }
+                            )
 
                             is TranscriptRow.Chat -> when (val message = row.message) {
                                 is UserMessage -> UserMessageItem(message)
@@ -582,13 +575,8 @@ internal fun toolCallTitle(call: ToolCall): String {
 internal fun toolCallTitle(call: ToolCall?, fallbackName: String?): String =
     if (call == null) fallbackName ?: "tool" else toolCallTitle(call)
 
-/**
- * Shared tool-call header: the row title with the trailing "Failed" label
- * on errors. The title stays on one line; the output below the header
- * carries the content.
- */
 @Composable
-private fun ToolHeader(call: ToolCall, isError: Boolean) {
+private fun ToolHeader(call: ToolCall, statusLabel: Int?) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -597,14 +585,14 @@ private fun ToolHeader(call: ToolCall, isError: Boolean) {
         Text(
             text = toolCallTitle(call),
             style = MaterialTheme.typography.labelLarge,
-            color = if (isError) MaterialTheme.colorScheme.error else Color.Unspecified,
+            color = if (statusLabel != null) MaterialTheme.colorScheme.error else Color.Unspecified,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
-        if (isError) {
+        if (statusLabel != null) {
             Text(
-                text = stringResource(R.string.tool_status_failed),
+                text = stringResource(statusLabel),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.error
             )
@@ -631,27 +619,23 @@ private fun toolResultSummary(result: ToolResultMessage): String? = when (result
     else -> null
 }
 
-/**
- * One tool execution as a tonal container, distinct from conversation
- * text: the row title (the call's key argument, else the tool name) and a
- * spinner while running (the call committed but its result has not, and
- * the run is still live — pi's component spins between its start and end
- * events). A committed call renders its output below the title
- * ([ToolOutputBody]); the row's tap toggles expansion (pi's Ctrl+O).
- * Error coloring is a native adaptation (pi signals errors through the
- * shell, not text color).
- */
 @Composable
 private fun ToolCallItem(
-    call: ToolCall,
-    result: ToolResultMessage?,
-    running: Boolean,
+    row: TranscriptRow.Tool,
     expanded: Boolean,
     onToggleExpanded: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val result = row.result
     val output = result?.content?.textContent()?.takeIf { it.isNotEmpty() }
-    val isError = result?.isError == true
+    val statusLabel = when {
+        row.assistantFailure == StopReason.ABORTED -> R.string.tool_status_interrupted
+
+        row.assistantFailure == StopReason.ERROR || result?.isError == true ->
+            R.string.tool_status_failed
+
+        else -> null
+    }
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -678,7 +662,7 @@ private fun ToolCallItem(
             }.padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                ToolHeader(call = call, isError = isError)
+                ToolHeader(call = row.call, statusLabel = statusLabel)
                 if (result != null) {
                     toolResultSummary(result)?.let { summary ->
                         Text(
@@ -689,15 +673,15 @@ private fun ToolCallItem(
                     }
                     output?.let {
                         ToolOutputBody(
-                            format = ToolResultRenderers.formatFor(call.name, result.details),
+                            format = ToolResultRenderers.formatFor(row.call.name, result.details),
                             output = it,
                             expanded = expanded,
-                            isError = isError
+                            isError = result.isError
                         )
                     }
                 }
             }
-            if (running) {
+            if (row.running) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(18.dp),
                     strokeWidth = 2.dp

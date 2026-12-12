@@ -224,8 +224,9 @@ class ChatViewModel(
     private val activeSession: ReadonlySessionManager?
         get() = agent?.sessionManager
 
-    /** Agent transcript instance used for the latest committed-message projection. */
+    /** Agent transcript and pending executions used for the latest transcript projection. */
     private var observedAgentMessages: List<Message>? = null
+    private var observedPendingToolCalls: Set<String> = emptySet()
 
     /** Agent model instance behind the latest [ChatUiState.selectedModel] projection. */
     private var observedAgentModel: Model? = null
@@ -902,6 +903,7 @@ class ChatViewModel(
         agentRunStateJob?.cancel()
         agent = newAgent
         observedAgentMessages = null
+        observedPendingToolCalls = emptySet()
         observedAgentModel = null
         streamingFold = null
         agentStateJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -1033,9 +1035,8 @@ class ChatViewModel(
 
             // The session emits message_end before appending to the tree
             // (pi's order), so a message_end projection may still see the
-            // branch without its newest message (rendered live-keyed in the
-            // meantime); turn_end follows with the append settled, which
-            // re-keys the row onto its entry id.
+            // branch without its newest message. By turn_end the append
+            // has settled, so rows can use their entry ids.
             is AgentEvent.TurnEnd -> _uiState.update {
                 it.copy(
                     messages = projectCommittedFromLiveState(),
@@ -1063,31 +1064,30 @@ class ChatViewModel(
      * Ordering: the agent reduces `message_end` into state before the
      * session re-emits the session event, but the session appends to the
      * conversation only after that re-emission (pi's order), so a
-     * message_end projection can see a tree without the newest message —
-     * projected live-keyed — and the follow-up turn_end projection re-keys
-     * it once the append has settled.
+     * message_end projection can see a tree without the newest message,
+     * which uses a temporary key until the append settles.
      */
-    private fun projectCommittedFromLiveState(): List<TranscriptRow> = projectCommitted(
-        agent?.state?.value?.messages.orEmpty(),
+    private fun projectCommittedFromLiveState(
+        state: AgentState? = agent?.state?.value
+    ): List<TranscriptRow> = projectCommitted(
+        state?.messages.orEmpty(),
         activeSession?.getBranch().orEmpty(),
-        transcriptMarkdown::parse
+        transcriptMarkdown::parse,
+        state?.pendingToolCalls.orEmpty()
     )
 
     private fun onAgentState(state: AgentState) {
-        // AgentState uses copy-on-write transcript lists. Streaming chunks
-        // never touch this projection (they flow through the MessageUpdate
-        // fold in [onAgentEvent]), so it rebuilds only when the committed
-        // transcript or model actually changes.
-        val committedProjection = if (state.messages === observedAgentMessages) {
-            null
+        // Streaming chunks leave both inputs alone, but tool start/end can
+        // change pending executions without changing the transcript list.
+        val committedProjection = if (state.messages !== observedAgentMessages ||
+            state.pendingToolCalls != observedPendingToolCalls
+        ) {
+            projectCommittedFromLiveState(state)
         } else {
-            projectCommitted(
-                state.messages,
-                activeSession?.getBranch().orEmpty(),
-                transcriptMarkdown::parse
-            )
+            null
         }
         observedAgentMessages = state.messages
+        observedPendingToolCalls = state.pendingToolCalls
         // Same reference-stability trick for the model chip: the model
         // instance changes only on setModel, so neither the catalog
         // projection nor the thinking-level lookup runs per token.
