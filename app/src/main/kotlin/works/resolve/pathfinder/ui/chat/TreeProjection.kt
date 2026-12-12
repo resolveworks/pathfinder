@@ -14,20 +14,10 @@ import works.resolve.pathfinder.codingagent.core.SessionEntry
 import works.resolve.pathfinder.codingagent.core.SessionTreeNode
 
 /**
- * Projects a session tree (pi's getTree() roots with its current
- * [leafId]) into flat, renderable [TreeRow]s, mirroring pi's tree
- * selector (reduced to two filters): a hidden
- * entry's visible descendants
- * re-parent to their nearest visible ancestor and indent, connectors, and
- * gutters are recomputed over the visible tree, like pi's
- * recalculateVisualStructure. Containment runs over the full tree, so a
- * hidden leaf (user-only filter) still prioritizes its ancestors.
- *
- * Display rules ported from pi's flattenTree: the active subtree sorts
- * first among siblings; branch points indent their children one level, as
- * does the first generation below a branch (visual grouping), while
- * single-child chains stay flat; multiple roots act as children of a
- * virtual branching root, rendering unshifted without connectors.
+ * Order branches by the full active path, even when the filter hides the leaf.
+ * Layout uses only visible ancestors: a hidden entry's children attach to its
+ * nearest visible parent. Branches indent twice (at the fork and again below
+ * its children); linear chains stay flat.
  */
 internal fun buildTreeRows(
     roots: List<SessionTreeNode>,
@@ -36,36 +26,19 @@ internal fun buildTreeRows(
 ): List<TreeRow> {
     if (roots.isEmpty()) return emptyList()
 
-    // Flatten pre-order once: containment, lookups, and the active-path
-    // walk all run over the same nodes (pi's selector flattens first).
-    val allNodes = ArrayList<SessionTreeNode>(roots.size)
-    val preOrder = ArrayDeque<SessionTreeNode>()
-    for (root in roots.asReversed()) preOrder.addLast(root)
-    while (preOrder.isNotEmpty()) {
-        val node = preOrder.removeLast()
-        allNodes += node
-        for (child in node.children.asReversed()) preOrder.addLast(child)
+    // Follow the full tree, including entries hidden by the current filter.
+    val parents = HashMap<String, String?>()
+    val pending = ArrayDeque(roots)
+    while (pending.isNotEmpty()) {
+        val node = pending.removeLast()
+        parents[node.entry.id] = node.entry.parentId
+        pending.addAll(node.children)
     }
-
-    // pi's toolCallMap: a tool-result row titles itself from its originating
-    // call, which may survive only in history.
-    val toolCalls = HashMap<String, ToolCall>()
-    for (node in allNodes) {
-        val message = (node.entry as? MessageEntry)?.message as? AssistantMessage ?: continue
-        for (part in message.content) {
-            if (part is ToolCall) toolCalls[part.id] = part
-        }
-    }
-
-    val byId = HashMap<String, SessionEntry>(allNodes.size)
-    for (node in allNodes) byId[node.entry.id] = node.entry
-
-    // pi's buildActivePath: walk parent links from the leaf.
     val activePathIds = HashSet<String>()
     var pathCursor = leafId
     while (pathCursor != null) {
         activePathIds += pathCursor
-        pathCursor = byId[pathCursor]?.parentId
+        pathCursor = parents[pathCursor]
     }
 
     fun isVisible(entry: SessionEntry): Boolean {
@@ -82,41 +55,48 @@ internal fun buildTreeRows(
         }
     }
 
-    // Containment over the full node tree, hidden nodes included.
-    val containsActive = HashMap<String, Boolean>()
-    for (node in allNodes.asReversed()) {
-        var has = leafId != null && node.entry.id == leafId
-        for (child in node.children) {
-            if (containsActive[child.entry.id] == true) has = true
-        }
-        containsActive[node.entry.id] = has
-    }
-
     // Stable sort: tree()'s timestamp order breaks ties.
     fun activeFirst(nodes: List<SessionTreeNode>): List<SessionTreeNode> =
-        nodes.sortedBy { containsActive[it.entry.id] != true }
+        nodes.sortedBy { it.entry.id !in activePathIds }
 
-    // pi's recalculateVisualStructure: visible nodes re-parent in flatten
-    // order, so the visible-children lists inherit the active-first order.
-    val visibleChildren = HashMap<String?, MutableList<SessionEntry>>()
-    val flatten = ArrayDeque<SessionTreeNode>()
-    for (root in activeFirst(roots).asReversed()) flatten.addLast(root)
+    // Provider call IDs can repeat across turns and branches. Inherit the batch
+    // along the actual branch, even when its assistant row is hidden.
+    data class Visit(
+        val node: SessionTreeNode,
+        val visibleParentId: String?,
+        val calls: Map<String, ToolCall>
+    )
+
+    data class VisibleEntry(val id: String, val body: TreeRowBody)
+
+    val visibleChildren = HashMap<String?, MutableList<VisibleEntry>>()
+    val flatten = ArrayDeque<Visit>()
+    for (root in activeFirst(roots).asReversed()) flatten.addLast(Visit(root, null, emptyMap()))
     while (flatten.isNotEmpty()) {
-        val node = flatten.removeLast()
-        if (isVisible(node.entry)) {
-            var ancestorId = node.entry.parentId
-            var attachedTo: String? = null
-            while (ancestorId != null) {
-                val ancestor = byId[ancestorId] ?: break // orphan: promoted to a root
-                if (isVisible(ancestor)) {
-                    attachedTo = ancestor.id
-                    break
-                }
-                ancestorId = ancestor.parentId
-            }
-            visibleChildren.getOrPut(attachedTo) { mutableListOf() } += node.entry
+        val (node, parentId, calls) = flatten.removeLast()
+        val entry = node.entry
+        val visible = isVisible(entry)
+        if (visible) {
+            visibleChildren.getOrPut(parentId) { mutableListOf() } +=
+                VisibleEntry(entry.id, entry.rowBody(calls))
         }
-        for (child in activeFirst(node.children).asReversed()) flatten.addLast(child)
+        val batch = when (val message = (entry as? MessageEntry)?.message) {
+            is UserMessage -> emptyMap()
+
+            is AssistantMessage -> if (filter == TreeFilter.USER_ONLY ||
+                message.stopReason == StopReason.ABORTED || message.stopReason == StopReason.ERROR
+            ) {
+                emptyMap()
+            } else {
+                message.content.filterIsInstance<ToolCall>().associateBy { it.id }
+            }
+
+            else -> calls
+        }
+        val visibleParentId = if (visible) entry.id else parentId
+        for (child in activeFirst(node.children).asReversed()) {
+            flatten.addLast(Visit(child, visibleParentId, batch))
+        }
     }
 
     val visibleRoots = visibleChildren[null].orEmpty()
@@ -128,7 +108,7 @@ internal fun buildTreeRows(
         if (multipleRoots) internalIndent - 1 else internalIndent
 
     data class Frame(
-        val entry: SessionEntry,
+        val entry: VisibleEntry,
         val path: List<String>,
         val internalIndent: Int,
         /** True when this frame's parent branched (roots: the virtual root branched). */
@@ -139,7 +119,7 @@ internal fun buildTreeRows(
         val gutters: List<Int>
     )
 
-    val rows = ArrayList<TreeRow>(allNodes.size)
+    val rows = ArrayList<TreeRow>(parents.size)
     val stack = ArrayDeque<Frame>()
     for (index in visibleRoots.indices.reversed()) {
         val root = visibleRoots[index]
@@ -171,7 +151,7 @@ internal fun buildTreeRows(
             // pi's isFoldable: segment starts (roots, branch children) with
             // visible children.
             isFoldable = children.isNotEmpty() && (frame.isRoot || frame.justBranched),
-            body = frame.entry.rowBody(toolCalls)
+            body = frame.entry.body
         )
         val childIndent = when {
             multipleChildren -> frame.internalIndent + 1

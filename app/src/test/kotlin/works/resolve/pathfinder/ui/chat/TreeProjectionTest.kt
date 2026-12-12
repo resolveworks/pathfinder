@@ -278,6 +278,57 @@ class TreeProjectionTest {
     }
 
     @Test
+    fun `reused call ids keep titles and search matches local to each turn and branch`() {
+        fun search(query: String) = ToolCall(
+            "shared",
+            "web_search",
+            buildJsonObject { put("query", query) }
+        )
+        val first = search("alpha")
+        val next = search("beta")
+        val sibling = search("gamma")
+        val tree = buildTree(
+            listOf(
+                entry("u", null, user("look it up")),
+                entry("a1", "u", assistantCalling(first)),
+                entry("t1", "a1", toolResult("shared", "web_search")),
+                entry("a2", "t1", assistantCalling(next)),
+                entry("t2", "a2", toolResult("shared", "web_search")),
+                entry("a3", "u", assistantCalling(sibling)),
+                entry("t3", "a3", toolResult("shared", "web_search"))
+            )
+        )
+        for (leaf in listOf("t2", "t3")) {
+            val result = rows(tree, leaf)
+            val tools = result.associate { it.id to it.body }
+            assertEquals(TreeRowBody.Tool("web_search", first), tools["t1"])
+            assertEquals(TreeRowBody.Tool("web_search", next), tools["t2"])
+            assertEquals(TreeRowBody.Tool("web_search", sibling), tools["t3"])
+            assertEquals("t2", filterTreeRows(result, "beta", emptySet()).single().id)
+        }
+    }
+
+    @Test
+    fun `system messages preserve a tool batch but a user or assistant starts a new one`() {
+        val call = ToolCall("c", "web_fetch", JsonObject(emptyMap()))
+        val tree = buildTree(
+            listOf(
+                entry("a", null, assistantCalling(call)),
+                entry("sys", "a", systemMessage()),
+                entry("t", "sys", toolResult("c", "web_fetch")),
+                entry("u", "a", user("new prompt")),
+                entry("tu", "u", toolResult("c", "web_fetch")),
+                entry("other", "a", assistant("done")),
+                entry("ta", "other", toolResult("c", "web_fetch"))
+            )
+        )
+        val tools = rows(tree, "t").associate { it.id to it.body }
+        assertEquals(TreeRowBody.Tool("web_fetch", call), tools["t"])
+        assertEquals(TreeRowBody.Tool("web_fetch"), tools["tu"])
+        assertEquals(TreeRowBody.Tool("web_fetch"), tools["ta"])
+    }
+
+    @Test
     fun `tool rows without a usable call keep the bare tool name`() {
         // Known tool, but no key argument: no parsed input.
         val badJson = entry(
@@ -307,9 +358,6 @@ class TreeProjectionTest {
         ) to "t3"
 
         val result = rows(conversation.first, conversation.second)
-        // Rows carry the originating call as-is (pi's toolCallMap); titles
-        // read the key argument from the call at render, falling back to
-        // the bare name.
         val t1Body = result.first { it.id == "t1" }.body as TreeRowBody.Tool
         assertEquals("web_search", t1Body.name)
         assertEquals("t1", t1Body.call?.id)
