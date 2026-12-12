@@ -220,18 +220,18 @@ private fun CompactedDivider() {
     }
 }
 
-/**
- * Whether the row renders at all: pi renders tool-call-only assistant
- * messages as zero lines (the executions show as their own tool rows), so
- * they are filtered out here; an error keeps its row.
- */
+internal fun AssistantMessage.showsTruncationNotice(): Boolean = stopReason == StopReason.LENGTH
+
+/** Tool executions have their own rows; a notice can keep an otherwise empty assistant row. */
 internal fun TranscriptRow.hasRenderableContent(): Boolean = when (this) {
     is TranscriptRow.Compacted -> true
 
     is TranscriptRow.Tool -> true
 
     is TranscriptRow.Chat -> when (val message = this.message) {
-        is AssistantMessage -> message.errorMessage != null || blocks.isNotEmpty()
+        is AssistantMessage -> message.showsTruncationNotice() ||
+            message.errorMessage != null || blocks.isNotEmpty()
+
         else -> true
     }
 }
@@ -398,8 +398,8 @@ private fun MarkdownBlocks(blocks: List<MarkdownBlock>, showThinking: Boolean) {
  * from the projection (see [TranscriptMarkdownCache]) and render in order (pi's
  * AssistantMessageComponent does the same single pass). With showThinking
  * on, thinking blocks render inline (pi's shown state); with it off they
- * collapse to [ThinkingLabel] (pi's hidden state). An error renders below
- * the body in error color.
+ * collapse to [ThinkingLabel] (pi's hidden state). Stop notices render
+ * below the body in error color.
  */
 @Composable
 private fun AssistantMessageItem(
@@ -415,9 +415,14 @@ private fun AssistantMessageItem(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             MarkdownBlocks(blocks, showThinking)
-            message.errorMessage?.let { error ->
+            val notice = if (message.showsTruncationNotice()) {
+                stringResource(R.string.chat_response_truncated)
+            } else {
+                message.errorMessage
+            }
+            if (notice != null) {
                 Text(
-                    text = error,
+                    text = notice,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error
                 )
