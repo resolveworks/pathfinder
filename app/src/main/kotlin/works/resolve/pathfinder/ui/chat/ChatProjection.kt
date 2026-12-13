@@ -10,6 +10,7 @@ import works.resolve.pathfinder.ai.SystemMessage
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.UserMessage
+import works.resolve.pathfinder.codingagent.core.AgentSession.LiveMessage
 import works.resolve.pathfinder.codingagent.core.CompactionEntry
 import works.resolve.pathfinder.codingagent.core.MessageEntry
 import works.resolve.pathfinder.codingagent.core.SessionEntry
@@ -19,19 +20,19 @@ import works.resolve.pathfinder.codingagent.core.SessionEntry
  * auto-retry or recovery even though the append-only tree still holds them.
  */
 internal fun projectCommitted(
-    liveMessages: List<Message>,
+    liveMessages: List<LiveMessage>,
     pathEntries: List<SessionEntry>,
     parse: (String) -> State,
     pendingToolCalls: Set<String> = emptySet()
 ): List<TranscriptRow> {
+    val byEntryId = HashMap<String, Message>()
     val unappended = Collections.newSetFromMap(IdentityHashMap<Message, Boolean>())
-    // Pair in transcript order, not display order: a compaction summary is a
-    // user message in context but has no corresponding MessageEntry. Provider
-    // call IDs can repeat, even across otherwise identical assistant messages.
+    // Pair in transcript order, not display order. Provider call IDs can
+    // repeat, even across otherwise identical assistant messages.
     val results = IdentityHashMap<AssistantMessage, MutableMap<String, ToolResultMessage>>()
     var current: AssistantMessage? = null
-    for (message in liveMessages) {
-        unappended.add(message)
+    for ((message, sourceEntryId) in liveMessages) {
+        if (sourceEntryId == null) unappended.add(message) else byEntryId[sourceEntryId] = message
         when (message) {
             is AssistantMessage -> current = message
 
@@ -70,16 +71,21 @@ internal fun projectCommitted(
     }
 
     for (entry in pathEntries) {
-        when {
-            entry is CompactionEntry -> projected.add(TranscriptRow.Compacted(entry.id))
+        when (entry) {
+            is CompactionEntry -> projected.add(TranscriptRow.Compacted(entry.id))
 
-            entry is MessageEntry && unappended.remove(entry.message) ->
-                projectMessage(entry.message, entry.id)
+            is MessageEntry -> {
+                // The tree append can become visible before its source ID is indexed.
+                val message = byEntryId[entry.id] ?: entry.message.takeIf { unappended.remove(it) }
+                if (message != null) projectMessage(message, entry.id)
+            }
+
+            else -> Unit
         }
     }
-    // The session emits message_end before appending, so a just-ended
-    // message may not have an entry ID yet.
-    for (message in liveMessages) {
+    // A just-ended message may not have an entry ID yet. Summaries do have
+    // source IDs, but come from non-message entries and aren't chat bubbles.
+    for ((message) in liveMessages) {
         if (message !is SystemMessage && unappended.contains(message)) {
             projectMessage(message, "live:${System.identityHashCode(message)}")
         }

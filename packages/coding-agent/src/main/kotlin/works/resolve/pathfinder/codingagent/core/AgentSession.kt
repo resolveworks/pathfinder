@@ -150,6 +150,19 @@ class AgentSession(
 
     val state: StateFlow<AgentState> get() = agent.state
 
+    data class LiveMessage(val message: Message, val sourceEntryId: String? = null)
+
+    data class LiveTranscript(val messages: List<LiveMessage>, val pendingToolCalls: Set<String>)
+
+    /** The live transcript, with source IDs for messages coming from the session tree. */
+    fun getLiveTranscript(): LiveTranscript = synchronized(lock) {
+        val live = state.value
+        LiveTranscript(
+            live.messages.map { LiveMessage(it, entryIdsByMessage[it]) },
+            live.pendingToolCalls
+        )
+    }
+
     /** Guards the busy flags and controller slots; all critical sections are brief and non-suspending. */
     private val lock = Any()
 
@@ -296,13 +309,8 @@ class AgentSession(
                 )
             }
         }
-        // The agent arrives already restored: createAgentSession owns the
-        // branch fold's transcript/thinking/model restoration and seeds the
-        // new-session configuration entries. The default loadout is the full
-        // registry (pi's _buildRuntime activates its built-in subset; the
-        // app layer narrows via setActiveToolsByName), and a transcript that
-        // declares a loadout overrides it (pi's constructor-time
-        // _restoreToolsFromTranscript).
+        // A transcript loadout overrides the full registry default; the
+        // app can then narrow it via setActiveToolsByName.
         if (tools.isNotEmpty()) {
             agent.setTools(resolveTools(tools.map { it.definition.name }))
         }
@@ -1104,7 +1112,7 @@ class AgentSession(
             manager.branch(newLeafId)
         }
 
-        refreshFinalizedContext(agent::replaceTranscript)
+        restoreTranscript(manager.buildSessionProjection())
         // pi's _restoreToolsFromTranscript: the target's transcript
         // declares the loadout at that point in the tree.
         restoreToolsFromTranscript()
@@ -1335,23 +1343,29 @@ class AgentSession(
         refreshFinalizedContext()
     }
 
-    /** Rebuild agent state from the canonical session projection. */
-    private fun refreshFinalizedContext(
-        replaceMessages: (List<Message>) -> Unit = agent::setMessages
-    ): SessionProjection {
-        val projection = manager.buildSessionProjection()
-        replaceMessages(projection.messages)
-        // StateFlow can retain the previous instances when the transcript compares equal.
-        val messages = agent.state.value.messages.iterator()
-        synchronized(lock) {
-            entryIdsByMessage.clear()
-            for (entry in projection.entries) {
-                repeat(entry.messages.size) {
-                    entryIdsByMessage[messages.next()] = entry.sourceEntry.id
-                }
+    internal fun restoreTranscript(projection: SessionProjection) {
+        installTranscript(projection, agent::replaceTranscript)
+    }
+
+    private fun refreshFinalizedContext(): SessionProjection =
+        manager.buildSessionProjection().also { installTranscript(it, agent::setMessages) }
+
+    private fun installTranscript(
+        projection: SessionProjection,
+        replaceMessages: (List<Message>) -> Unit
+    ) = synchronized(lock) {
+        // Publish provenance before notifying state observers. StateFlow retains
+        // the old instances if the entire transcript compares equal.
+        val previous = agent.state.value.messages
+        val messages = (if (previous == projection.messages) previous else projection.messages)
+            .iterator()
+        entryIdsByMessage.clear()
+        for (entry in projection.entries) {
+            repeat(entry.messages.size) {
+                entryIdsByMessage[messages.next()] = entry.sourceEntry.id
             }
         }
-        return projection
+        replaceMessages(projection.messages)
     }
 
     /**

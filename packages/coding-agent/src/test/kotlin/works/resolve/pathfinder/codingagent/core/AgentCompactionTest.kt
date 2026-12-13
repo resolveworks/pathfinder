@@ -263,6 +263,12 @@ class AgentCompactionTest {
         val replay = rebuilt.first() as SystemMessage
         assertEquals(compaction.systemMessage, replay)
         val summaryMessage = rebuilt[1] as UserMessage
+        val sourced = agent.getLiveTranscript().messages
+        assertEquals(rebuilt, sourced.map { it.message })
+        assertEquals(
+            listOf(compaction.id, compaction.id, compaction.firstKeptEntryId, compaction.parentId),
+            sourced.map { it.sourceEntryId }
+        )
         assertEquals(
             createCompactionSummaryMessage(
                 "SUMMARY",

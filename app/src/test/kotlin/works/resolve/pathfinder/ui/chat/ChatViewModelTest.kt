@@ -88,6 +88,8 @@ import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
 import works.resolve.pathfinder.ai.transport.TransportRequest
 import works.resolve.pathfinder.ai.transport.TransportResponse
 import works.resolve.pathfinder.codingagent.core.AgentSession
+import works.resolve.pathfinder.codingagent.core.COMPACTION_SUMMARY_PREFIX
+import works.resolve.pathfinder.codingagent.core.COMPACTION_SUMMARY_SUFFIX
 import works.resolve.pathfinder.codingagent.core.MessageEntry
 import works.resolve.pathfinder.codingagent.core.ModelChangeEntry
 import works.resolve.pathfinder.codingagent.core.SessionError
@@ -439,6 +441,70 @@ internal class ChatViewModelTest : ChatHarnessTest() {
 
         vm.closeForTest()
     }
+
+    @Test
+    fun reopenedRepeatedCompaction_keepsOnlyRealMessagesAndDividers_whenNavigatingBranches() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val manager = h.createSession()
+            val older = manager.appendMessage(UserMessage.ofText("Older prompt"))
+            val fork = manager.appendMessage(h.assistant("Older reply"))
+            val alternate = manager.appendMessage(UserMessage.ofText("Alternate question"))
+            val alternateReply = manager.appendMessage(h.assistant("Alternate reply"))
+            manager.branch(fork)
+            val lookalike = COMPACTION_SUMMARY_PREFIX + "second" + COMPACTION_SUMMARY_SUFFIX
+            val kept = manager.appendMessage(UserMessage.ofText(lookalike))
+            val keptReply = manager.appendMessage(h.assistant("Kept reply"))
+            manager.appendCompaction("first", kept, 100, usage = null)
+            val first = manager.getLeafId()!!
+            val newer = manager.appendMessage(UserMessage.ofText("Newer prompt"))
+            val newerReply = manager.appendMessage(h.assistant("Newer reply"))
+            manager.appendCompaction("second", kept, 150, usage = null)
+            val second = manager.getLeafId()!!
+            val latest = manager.appendMessage(UserMessage.ofText("Latest prompt"))
+            val latestReply = manager.appendMessage(h.assistant("Latest reply"))
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+            h.settings.setActiveSessionId(manager.getSessionId())
+
+            val vm = h.newViewModel()
+            fun ChatUiState.transcript() = messages.map { row ->
+                row.id to if (row is TranscriptRow.Compacted) null else row.singleText()
+            }
+            suspend fun navigate(id: String): ChatUiState {
+                vm.navigateToTreeEntry(id)
+                return vm.awaitState {
+                    it.treeRows.any { row -> row.id == id && row.isCurrentLeaf }
+                }
+            }
+
+            val firstRows = listOf(
+                kept to lookalike,
+                keptReply to "Kept reply",
+                first to null,
+                newer to "Newer prompt",
+                newerReply to "Newer reply"
+            )
+            val secondRows = firstRows + listOf(
+                second to null,
+                latest to "Latest prompt",
+                latestReply to "Latest reply"
+            )
+            val reopened = vm.awaitState { it.status == ChatStatus.Ready }
+            assertEquals(secondRows, reopened.transcript())
+
+            assertEquals(firstRows, navigate(newerReply).transcript())
+            assertEquals(
+                listOf(
+                    older to "Older prompt",
+                    fork to "Older reply",
+                    alternate to "Alternate question",
+                    alternateReply to "Alternate reply"
+                ),
+                navigate(alternateReply).transcript()
+            )
+            assertEquals(secondRows, navigate(latestReply).transcript())
+            vm.closeForTest()
+        }
 
     @Test
     fun autoRetry_removesErrorFromAgentTranscript_butKeepsItInSession() =

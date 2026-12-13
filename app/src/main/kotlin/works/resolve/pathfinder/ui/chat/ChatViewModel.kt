@@ -508,13 +508,7 @@ class ChatViewModel(
             // Navigation never changes the running model: pi's navigateTree
             // rebuilds only the transcript. A branch's folded model re-applies
             // at the next session load, not on navigation.
-            val rows = withContext(defaultDispatcher) {
-                projectCommitted(
-                    session.agent.state.value.messages,
-                    manager.getBranch(),
-                    transcriptMarkdown::parse
-                )
-            }
+            val rows = withContext(defaultDispatcher) { session.projectCommittedTranscript() }
             _uiState.update {
                 it.copy(
                     // A typed draft is never clobbered by navigation; the
@@ -787,13 +781,7 @@ class ChatViewModel(
         // the first Ready frame renders fully. This suspension stays ahead
         // of the binding, keeping the no-suspend window below intact.
         transcriptMarkdown.clear()
-        withContext(defaultDispatcher) {
-            projectCommitted(
-                agent.state.value.messages,
-                conversation.getBranch(),
-                transcriptMarkdown::parse
-            )
-        }
+        withContext(defaultDispatcher) { agent.projectCommittedTranscript() }
         this.agent?.dispose()
         // Do not suspend between binding and publishing the session id:
         // collection can start immediately, and a frame must never render
@@ -813,11 +801,7 @@ class ChatViewModel(
                 } else {
                     it.navigationEpoch
                 },
-                messages = projectCommitted(
-                    agent.state.value.messages,
-                    conversation.getBranch(),
-                    transcriptMarkdown::parse
-                ),
+                messages = agent.projectCommittedTranscript(),
                 treeRows = buildTreeRows(
                     conversation.getTree(),
                     conversation.getLeafId(),
@@ -950,6 +934,11 @@ class ChatViewModel(
                 _uiState.update {
                     it.copy(
                         isCompacting = false,
+                        messages = if (event.result != null) {
+                            projectCommittedFromLiveState()
+                        } else {
+                            it.messages
+                        },
                         treeRows = treeRows(it.treeFilter)
                     )
                 }
@@ -1064,14 +1053,18 @@ class ChatViewModel(
      * message_end projection can see a tree without the newest message,
      * which uses a temporary key until the append settles.
      */
-    private fun projectCommittedFromLiveState(
-        state: AgentState? = agent?.state?.value
-    ): List<TranscriptRow> = projectCommitted(
-        state?.messages.orEmpty(),
-        activeSession?.getBranch().orEmpty(),
-        transcriptMarkdown::parse,
-        state?.pendingToolCalls.orEmpty()
-    )
+    private fun projectCommittedFromLiveState(): List<TranscriptRow> =
+        agent?.projectCommittedTranscript().orEmpty()
+
+    private fun AgentSession.projectCommittedTranscript(): List<TranscriptRow> {
+        val live = getLiveTranscript()
+        return projectCommitted(
+            live.messages,
+            sessionManager.getBranch(),
+            transcriptMarkdown::parse,
+            live.pendingToolCalls
+        )
+    }
 
     private fun onAgentState(state: AgentState) {
         // Streaming chunks leave both inputs alone, but tool start/end can
@@ -1079,7 +1072,7 @@ class ChatViewModel(
         val committedProjection = if (state.messages !== observedAgentMessages ||
             state.pendingToolCalls != observedPendingToolCalls
         ) {
-            projectCommittedFromLiveState(state)
+            projectCommittedFromLiveState()
         } else {
             null
         }

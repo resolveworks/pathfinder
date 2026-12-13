@@ -83,7 +83,7 @@ suspend fun createAgentSession(
     modelScope: ResolveModelScopeResult? = null,
     toolImageDecoder: ToolImageDecoder? = null
 ): CreateAgentSessionResult {
-    val existingSession = manager.buildSessionContext()
+    val existingSession = manager.buildSessionProjection()
     val hasExistingSession = existingSession.messages.isNotEmpty()
     val hasThinkingEntry = manager.getBranch().any { it is ThinkingLevelEntry }
 
@@ -187,7 +187,6 @@ suspend fun createAgentSession(
     agent.setThinkingLevel(thinkingLevel)
 
     if (hasExistingSession) {
-        agent.replaceTranscript(existingSession.messages)
         if (!hasThinkingEntry) {
             manager.appendThinkingLevelChange(thinkingLevel.wire)
         }
@@ -209,6 +208,7 @@ suspend fun createAgentSession(
         loopDispatcher = loopDispatcher,
         toolImageDecoder = toolImageDecoder
     )
+    if (hasExistingSession) session.restoreTranscript(existingSession)
     return CreateAgentSessionResult(
         session = session,
         modelFallback = modelFallback,
