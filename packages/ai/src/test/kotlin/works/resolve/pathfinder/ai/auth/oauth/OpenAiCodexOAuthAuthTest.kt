@@ -901,16 +901,15 @@ class OpenAiCodexOAuthAuthTest {
 
     @Test
     fun `internal result shapes redact secrets in toString`() {
+        val flow = OpenAiCodexOAuthAuth.AuthorizationFlow(
+            "verifier-value",
+            "state-value",
+            "https://example.invalid?state=state-value"
+        ).toString()
         assertTrue(
-            "verifier-value" !in
-                OpenAiCodexOAuthAuth.AuthorizationFlow(
-                    "verifier-value",
-                    "state",
-                    "https://example.invalid"
-                )
-                    .toString()
+            "verifier-value" !in flow && "state-value" !in flow && "example.invalid" !in flow
         )
-        assertTrue("<redacted>" in OpenAiCodexOAuthAuth.AuthorizationFlow("v", "s", "u").toString())
+        assertTrue("<redacted>" in flow)
         val token = OpenAiCodexOAuthAuth.OAuthToken("access-secret", "refresh-secret", 1).toString()
         assertTrue("access-secret" !in token && "refresh-secret" !in token && "<redacted>" in token)
         val success = OpenAiCodexOAuthAuth.DeviceTokenSuccess(
@@ -923,7 +922,7 @@ class OpenAiCodexOAuthAuthTest {
             "ABCD-1234",
             5.0
         ).toString()
-        assertTrue("device-secret" !in device && "ABCD-1234" in device)
+        assertTrue("device-secret" !in device && "ABCD-1234" !in device)
     }
 
     @Test

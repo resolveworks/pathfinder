@@ -63,7 +63,9 @@ class OpenAiChatGPTOAuth(
     private sealed interface AuthorizationOutcome {
         data class Success(val result: AuthorizationResult) : AuthorizationOutcome
 
-        data class Failure(val error: Throwable) : AuthorizationOutcome
+        data class Failure(val error: Throwable) : AuthorizationOutcome {
+            override fun toString(): String = "Failure(error=<redacted>)"
+        }
     }
 
     private data class CallbackServer(val handle: LoopbackCallbackHandle<AuthorizationOutcome>)

@@ -357,7 +357,12 @@ class GitHubCopilotOAuthAuth(
         val verificationUri: String,
         val intervalSeconds: Double?,
         val expiresInSeconds: Double
-    )
+    ) {
+        override fun toString(): String =
+            "DeviceCodeResponse(deviceCode=<redacted>, userCode=<redacted>, " +
+                "verificationUri=<redacted>, " +
+                "intervalSeconds=$intervalSeconds, expiresInSeconds=$expiresInSeconds)"
+    }
 
     private suspend fun startDeviceFlow(domain: String): DeviceCodeResponse {
         val urls = getUrls(domain)

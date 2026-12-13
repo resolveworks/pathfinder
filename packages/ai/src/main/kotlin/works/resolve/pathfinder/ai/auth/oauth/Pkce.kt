@@ -8,7 +8,9 @@ import java.security.SecureRandom
  * base64url-encode to the 43-character RFC-minimum verifier, and the
  * challenge is its S256 form, `BASE64URL(SHA256(ASCII(verifier)))`.
  */
-data class Pkce(val verifier: String, val challenge: String)
+data class Pkce(val verifier: String, val challenge: String) {
+    override fun toString(): String = "Pkce(verifier=<redacted>, challenge=$challenge)"
+}
 
 /** Entropy seam mirrors pi's `crypto.getRandomValues`; tests inject deterministic bytes. */
 class PkceGenerator(private val randomBytes: (Int) -> ByteArray) {

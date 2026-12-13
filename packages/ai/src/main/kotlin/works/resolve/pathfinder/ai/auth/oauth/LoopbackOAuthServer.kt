@@ -27,7 +27,11 @@ internal data class LoopbackCallbackRequest(
     val method: String,
     val path: String,
     val query: Map<String, String>
-)
+) {
+    // OpenRouter's callback path serves as its state check.
+    override fun toString(): String =
+        "LoopbackCallbackRequest(method=$method, path=<redacted>, query=<redacted>)"
+}
 
 internal data class LoopbackCallbackResponse(
     val status: Int,
@@ -35,7 +39,10 @@ internal data class LoopbackCallbackResponse(
     val contentType: String = "text/html; charset=utf-8",
     // Publish the result only after handing the page to the OS: the waiter can close the server immediately.
     val afterResponse: (() -> Unit)? = null
-)
+) {
+    override fun toString(): String =
+        "LoopbackCallbackResponse(status=$status, body=<redacted>, contentType=$contentType)"
+}
 
 /** Handle over a running loopback OAuth callback server. */
 internal interface LoopbackCallbackHandle<R> {
@@ -336,11 +343,15 @@ internal interface OAuthCallbackServer<T> {
 }
 
 private sealed interface CallbackCompletion<out T> {
-    data class Value<T>(val value: T) : CallbackCompletion<T>
+    data class Value<T>(val value: T) : CallbackCompletion<T> {
+        override fun toString(): String = "Value(value=<redacted>)"
+    }
 
     data object Cancelled : CallbackCompletion<Nothing>
 
-    data class Failed(val error: Throwable) : CallbackCompletion<Nothing>
+    data class Failed(val error: Throwable) : CallbackCompletion<Nothing> {
+        override fun toString(): String = "Failed(error=<redacted>)"
+    }
 }
 
 /**
@@ -488,9 +499,13 @@ internal suspend fun <T> startOAuthCallbackServer(
 }
 
 internal sealed interface CallbackOrManualInput<out T> {
-    data class Callback<T>(val value: T) : CallbackOrManualInput<T>
+    data class Callback<T>(val value: T) : CallbackOrManualInput<T> {
+        override fun toString(): String = "Callback(value=<redacted>)"
+    }
 
-    data class Manual(val input: String) : CallbackOrManualInput<Nothing>
+    data class Manual(val input: String) : CallbackOrManualInput<Nothing> {
+        override fun toString(): String = "Manual(input=<redacted>)"
+    }
 }
 
 /**

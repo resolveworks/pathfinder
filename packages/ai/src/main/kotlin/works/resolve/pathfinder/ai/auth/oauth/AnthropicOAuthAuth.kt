@@ -16,6 +16,7 @@ import works.resolve.pathfinder.ai.auth.oauth.PkceGenerator
 import works.resolve.pathfinder.ai.utils.formQuery
 import works.resolve.pathfinder.ai.utils.formUrlEncode
 import works.resolve.pathfinder.ai.utils.lenientJson
+import works.resolve.pathfinder.ai.utils.redactedSecret
 import works.resolve.pathfinder.ai.utils.requireString
 import works.resolve.pathfinder.ai.utils.strictDouble
 import works.resolve.pathfinder.ai.utils.string
@@ -63,44 +64,6 @@ class AnthropicOAuthAuth(
     override val name: String = "Anthropic (Claude Pro/Max)"
 
     override val isSubscription: Boolean = true
-
-    internal data class CallbackResult(val code: String, val state: String)
-
-    /** The expected state is the PKCE verifier: the authorize URL sends `state = verifier`. */
-    private fun callbackResponse(
-        request: LoopbackCallbackRequest,
-        settle: (CallbackResult?) -> Unit,
-        expectedState: String
-    ): LoopbackCallbackResponse {
-        if (request.path != CALLBACK_PATH) {
-            return LoopbackCallbackResponse(404, oauthErrorHtml("Callback route not found."))
-        }
-
-        val code = request.query["code"]
-        val state = request.query["state"]
-        val error = request.query["error"]
-
-        if (!error.isNullOrEmpty()) {
-            return LoopbackCallbackResponse(
-                400,
-                oauthErrorHtml("Anthropic authentication did not complete.", "Error: $error")
-            )
-        }
-
-        if (code.isNullOrEmpty() || state.isNullOrEmpty()) {
-            return LoopbackCallbackResponse(400, oauthErrorHtml("Missing code or state parameter."))
-        }
-
-        if (state != expectedState) {
-            return LoopbackCallbackResponse(400, oauthErrorHtml("State mismatch."))
-        }
-
-        settle(CallbackResult(code, state))
-        return LoopbackCallbackResponse(
-            200,
-            oauthSuccessHtml("Anthropic authentication completed. You can close this window.")
-        )
-    }
 
     override suspend fun login(
         interaction: AuthInteraction,
@@ -256,7 +219,10 @@ class AnthropicOAuthAuth(
         null
     }
 
-    internal data class ParsedAuthorizationInput(val code: String?, val state: String?)
+    internal data class ParsedAuthorizationInput(val code: String?, val state: String?) {
+        override fun toString(): String =
+            "ParsedAuthorizationInput(code=${redactedSecret(code)}, state=${redactedSecret(state)})"
+    }
 
     /** Extracts code/state from a pasted URL, `code#state`, bare `code=` query string, or raw code. */
     internal fun parseAuthorizationInput(input: String): ParsedAuthorizationInput {

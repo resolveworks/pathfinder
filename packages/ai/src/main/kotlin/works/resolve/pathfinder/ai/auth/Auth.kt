@@ -1,6 +1,7 @@
 package works.resolve.pathfinder.ai.auth
 
 import kotlinx.serialization.json.JsonElement
+import works.resolve.pathfinder.ai.utils.redactedSecret
 
 /*
  * pi's `AbortSignal` parameters map to Kotlin structured concurrency: every
@@ -17,7 +18,11 @@ data class ModelAuth(
     val apiKey: String? = null,
     val headers: Map<String, String?> = emptyMap(),
     val baseUrl: String? = null
-)
+) {
+    override fun toString(): String =
+        "ModelAuth(apiKey=${redactedSecret(apiKey)}, headers=${headers.keys}, " +
+            "baseUrl=${redactedSecret(baseUrl)})"
+}
 
 /**
  * Stored api-key credential. `env` holds provider-scoped environment/config
@@ -92,7 +97,9 @@ data class AuthResult(
     val env: Map<String, String> = emptyMap(),
     /** Human-readable label for status UI: "ANTHROPIC_API_KEY", "OAuth", "~/.aws/credentials". */
     val source: String? = null
-)
+) {
+    override fun toString(): String = "AuthResult(auth=$auth, env=${env.keys}, source=$source)"
+}
 
 data class AuthCheck(val source: String? = null, val type: AuthType)
 
@@ -117,7 +124,11 @@ sealed interface AuthPrompt {
     }
 
     /** Manual code entry, e.g. raced against an OAuth callback server. */
-    data class ManualCode(val message: String, val placeholder: String? = null) : AuthPrompt
+    data class ManualCode(val message: String, val placeholder: String? = null) : AuthPrompt {
+        // The placeholder can contain OpenRouter's unguessable callback path.
+        override fun toString(): String =
+            "ManualCode(message=$message, placeholder=${redactedSecret(placeholder)})"
+    }
 }
 
 data class AuthInfoLink(val url: String, val label: String? = null)
@@ -125,7 +136,10 @@ data class AuthInfoLink(val url: String, val label: String? = null)
 sealed interface AuthEvent {
     data class Info(val message: String, val links: List<AuthInfoLink> = emptyList()) : AuthEvent
 
-    data class AuthUrl(val url: String, val instructions: String? = null) : AuthEvent
+    data class AuthUrl(val url: String, val instructions: String? = null) : AuthEvent {
+        // Anthropic sends its PKCE verifier as the state parameter.
+        override fun toString(): String = "AuthUrl(url=<redacted>, instructions=$instructions)"
+    }
 
     data class DeviceCode(
         val userCode: String,
@@ -136,9 +150,18 @@ sealed interface AuthEvent {
         val copyCodeOnConfirm: Boolean? = null,
         val intervalSeconds: Int? = null,
         val expiresInSeconds: Int? = null
-    ) : AuthEvent
+    ) : AuthEvent {
+        override fun toString(): String =
+            "DeviceCode(userCode=<redacted>, verificationUri=<redacted>, " +
+                "openBrowserOnConfirm=$openBrowserOnConfirm, " +
+                "copyCodeOnConfirm=$copyCodeOnConfirm, " +
+                "intervalSeconds=$intervalSeconds, expiresInSeconds=$expiresInSeconds)"
+    }
 
-    data class Progress(val message: String) : AuthEvent
+    data class Progress(val message: String) : AuthEvent {
+        // OpenRouter includes its unguessable callback path in a progress message.
+        override fun toString(): String = "Progress(message=<redacted>)"
+    }
 }
 
 /**

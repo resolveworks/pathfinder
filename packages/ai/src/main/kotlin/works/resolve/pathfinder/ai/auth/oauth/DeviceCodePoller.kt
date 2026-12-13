@@ -23,9 +23,13 @@ sealed interface OAuthDeviceCodePollResult<out T> {
 
     data class SlowDown(val intervalSeconds: Double? = null) : OAuthDeviceCodePollResult<Nothing>
 
-    data class Failed(val message: String) : OAuthDeviceCodePollResult<Nothing>
+    data class Failed(val message: String) : OAuthDeviceCodePollResult<Nothing> {
+        override fun toString(): String = "Failed(message=<redacted>)"
+    }
 
-    data class Complete<out T>(val value: T) : OAuthDeviceCodePollResult<T>
+    data class Complete<out T>(val value: T) : OAuthDeviceCodePollResult<T> {
+        override fun toString(): String = "Complete(value=<redacted>)"
+    }
 }
 
 class OAuthDeviceCodePollOptions<T>(

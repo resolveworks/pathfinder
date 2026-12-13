@@ -69,7 +69,12 @@ class XaiOAuthAuth(private val http: OAuthHttpClient, private val clock: Clock =
         val verificationUriComplete: String?,
         val intervalSeconds: Double?,
         val expiresInSeconds: Double
-    )
+    ) {
+        override fun toString(): String =
+            "XaiDeviceCode(deviceCode=<redacted>, userCode=<redacted>, " +
+                "verificationUri=<redacted>, verificationUriComplete=<redacted>, " +
+                "intervalSeconds=$intervalSeconds, expiresInSeconds=$expiresInSeconds)"
+    }
 
     internal suspend fun requestDeviceCode(): XaiDeviceCode {
         val response = postForm(
@@ -243,7 +248,9 @@ class XaiOAuthAuth(private val http: OAuthHttpClient, private val clock: Clock =
         return url.toString()
     }
 
-    private data class FormResponse(val ok: Boolean, val status: Int, val body: JsonObject)
+    private data class FormResponse(val ok: Boolean, val status: Int, val body: JsonObject) {
+        override fun toString(): String = "FormResponse(ok=$ok, status=$status, body=<redacted>)"
+    }
 
     private suspend fun postForm(url: String, fields: Map<String, String>): FormResponse {
         val response: OAuthHttpResponse

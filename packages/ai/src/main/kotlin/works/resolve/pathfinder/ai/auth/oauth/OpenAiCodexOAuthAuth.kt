@@ -22,6 +22,7 @@ import works.resolve.pathfinder.ai.utils.formUrlEncode
 import works.resolve.pathfinder.ai.utils.jsParseNumberOrNull
 import works.resolve.pathfinder.ai.utils.lenientJson
 import works.resolve.pathfinder.ai.utils.obj
+import works.resolve.pathfinder.ai.utils.redactedSecret
 import works.resolve.pathfinder.ai.utils.strictDouble
 import works.resolve.pathfinder.ai.utils.string
 import works.resolve.pathfinder.ai.utils.stringOrNull
@@ -159,7 +160,7 @@ class OpenAiCodexOAuthAuth(
         val url: String
     ) {
         override fun toString(): String =
-            "AuthorizationFlow(verifier=<redacted>, state=$state, url=$url)"
+            "AuthorizationFlow(verifier=<redacted>, state=<redacted>, url=<redacted>)"
     }
 
     /**
@@ -261,7 +262,10 @@ class OpenAiCodexOAuthAuth(
         return AuthorizationInput(code = value, state = null)
     }
 
-    internal data class AuthorizationInput(val code: String?, val state: String?)
+    internal data class AuthorizationInput(val code: String?, val state: String?) {
+        override fun toString(): String =
+            "AuthorizationInput(code=${redactedSecret(code)}, state=${redactedSecret(state)})"
+    }
 
     // --- device-code login ---
 
@@ -289,7 +293,7 @@ class OpenAiCodexOAuthAuth(
         val intervalSeconds: Double
     ) {
         override fun toString(): String =
-            "DeviceAuthInfo(deviceAuthId=<redacted>, userCode=$userCode, intervalSeconds=$intervalSeconds)"
+            "DeviceAuthInfo(deviceAuthId=<redacted>, userCode=<redacted>, intervalSeconds=$intervalSeconds)"
     }
 
     internal suspend fun startOpenAICodexDeviceAuth(): DeviceAuthInfo {

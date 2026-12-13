@@ -68,9 +68,17 @@ class KimiCodingOAuthAuth(
         val verificationUriComplete: String,
         val intervalSeconds: Double,
         val expiresInSeconds: Double
-    )
+    ) {
+        override fun toString(): String =
+            "DeviceAuthorization(deviceCode=<redacted>, userCode=<redacted>, " +
+                "verificationUri=<redacted>, verificationUriComplete=<redacted>, " +
+                "intervalSeconds=$intervalSeconds, expiresInSeconds=$expiresInSeconds)"
+    }
 
-    internal data class TokenResponse(val access: String, val refresh: String, val expires: Long)
+    internal data class TokenResponse(val access: String, val refresh: String, val expires: Long) {
+        override fun toString(): String =
+            "TokenResponse(access=<redacted>, refresh=<redacted>, expires=$expires)"
+    }
 
     private suspend fun startDeviceAuthorization(): DeviceAuthorization {
         val response = http.execute(
