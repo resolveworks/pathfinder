@@ -213,8 +213,6 @@ data class ChatUiState(
     val sessionSummariesLoaded: Boolean = false,
     /** Drawer search over the current session summaries. */
     val sessionSearchQuery: String = "",
-    /** RELEVANCE matches pi's effective default under a query (its "threaded" mode degrades to relevance). */
-    val sessionSearchSort: SessionSearchSort = SessionSearchSort.RELEVANCE,
     val sessionSearchResults: List<SessionInfo> = emptyList(),
     val messages: List<TranscriptRow> = emptyList(),
     val draft: String = "",

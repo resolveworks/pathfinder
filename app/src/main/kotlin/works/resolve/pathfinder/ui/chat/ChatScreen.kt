@@ -93,6 +93,7 @@ import works.resolve.pathfinder.ai.auth.AuthEvent
 import works.resolve.pathfinder.ai.auth.AuthMethodInfo
 import works.resolve.pathfinder.ai.auth.AuthPrompt
 import works.resolve.pathfinder.ai.providers.AuthPrompt as CatalogAuthPrompt
+import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 import works.resolve.pathfinder.codingagent.core.SessionInfo
 import works.resolve.pathfinder.ui.theme.PathfinderTheme
 
@@ -162,7 +163,6 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
         onNewSession = viewModel::newSession,
         onSwitchSession = viewModel::switchSession,
         onSessionSearchQueryChange = viewModel::onSessionSearchQueryChange,
-        onSessionSearchSortChange = viewModel::setSessionSearchSort,
         onToggleShowThinking = viewModel::setShowThinking,
         onCustomPromptChange = viewModel::setCustomPrompt,
         onNavigateTreeEntry = viewModel::navigateToTreeEntry,
@@ -215,7 +215,6 @@ fun ChatScreen(
     onNewSession: (onCreated: (sessionId: String) -> Unit) -> Unit,
     onSwitchSession: (sessionId: String) -> Unit,
     onSessionSearchQueryChange: (query: String) -> Unit,
-    onSessionSearchSortChange: (sort: SessionSearchSort) -> Unit,
     onToggleShowThinking: (Boolean) -> Unit,
     onCustomPromptChange: (String) -> Unit,
     onNavigateTreeEntry: (entryId: String) -> Unit,
@@ -355,11 +354,9 @@ fun ChatScreen(
                 sessionSummaries = uiState.sessionSummaries,
                 sessionSearchResults = uiState.sessionSearchResults,
                 sessionSearchQuery = uiState.sessionSearchQuery,
-                sessionSearchSort = uiState.sessionSearchSort,
                 sessionSummariesLoaded = uiState.sessionSummariesLoaded,
                 activeSessionId = uiState.activeSessionId,
                 onSessionSearchQueryChange = onSessionSearchQueryChange,
-                onSessionSearchSortChange = onSessionSearchSortChange,
                 onNewSession = {
                     scope.launch { drawerState.close() }
                     onNewSession { sessionId -> pendingComposerFocus = sessionId }
@@ -684,11 +681,9 @@ private fun ChatDrawerContent(
     sessionSummaries: List<SessionInfo>,
     sessionSearchResults: List<SessionInfo>,
     sessionSearchQuery: String,
-    sessionSearchSort: SessionSearchSort,
     sessionSummariesLoaded: Boolean,
     activeSessionId: String?,
     onSessionSearchQueryChange: (String) -> Unit,
-    onSessionSearchSortChange: (SessionSearchSort) -> Unit,
     onNewSession: () -> Unit,
     onSwitchSession: (String) -> Unit,
     onOpenSettings: () -> Unit
@@ -713,59 +708,26 @@ private fun ChatDrawerContent(
             }
         }
         HorizontalDivider()
-        Column(
+        OutlinedTextField(
+            value = sessionSearchQuery,
+            onValueChange = onSessionSearchQueryChange,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
-        ) {
-            OutlinedTextField(
-                value = sessionSearchQuery,
-                onValueChange = onSessionSearchQueryChange,
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                placeholder = { Text(stringResource(R.string.session_search_hint)) },
-                trailingIcon = {
-                    if (sessionSearchQuery.isNotEmpty()) {
-                        IconButton(onClick = { onSessionSearchQueryChange("") }) {
-                            Icon(
-                                Icons.Filled.Close,
-                                contentDescription = stringResource(R.string.search_clear)
-                            )
-                        }
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            singleLine = true,
+            placeholder = { Text(stringResource(R.string.session_search_hint)) },
+            trailingIcon = {
+                if (sessionSearchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onSessionSearchQueryChange("") }) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.search_clear)
+                        )
                     }
                 }
-            )
-            SingleChoiceSegmentedButtonRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp)
-            ) {
-                SessionSearchSort.entries.forEachIndexed { index, sort ->
-                    SegmentedButton(
-                        selected = sessionSearchSort == sort,
-                        onClick = { onSessionSearchSortChange(sort) },
-                        shape = SegmentedButtonDefaults.itemShape(
-                            index,
-                            SessionSearchSort.entries.size
-                        ),
-                        label = {
-                            Text(
-                                stringResource(
-                                    when (sort) {
-                                        SessionSearchSort.RECENT ->
-                                            R.string.session_search_sort_recent
-
-                                        SessionSearchSort.RELEVANCE ->
-                                            R.string.session_search_sort_relevance
-                                    }
-                                )
-                            )
-                        }
-                    )
-                }
             }
-        }
-        val queryBlank = sessionSearchQuery.isBlank()
+        )
+        val queryBlank = trimJsWhitespace(sessionSearchQuery).isEmpty()
         val listedSessions =
             if (queryBlank) sessionSummaries else sessionSearchResults
         LazyColumn(modifier = Modifier.weight(1f)) {
@@ -1030,7 +992,6 @@ private fun PreviewChatScreen(
             onNewSession = {},
             onSwitchSession = {},
             onSessionSearchQueryChange = {},
-            onSessionSearchSortChange = {},
             onToggleShowThinking = {},
             onCustomPromptChange = {},
             onNavigateTreeEntry = {},

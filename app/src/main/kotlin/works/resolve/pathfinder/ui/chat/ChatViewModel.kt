@@ -188,7 +188,6 @@ class ChatViewModel(
                     searchProviderOptions = searchProviders.options,
                     activeSearchProviderId = searchProviders.activeProviderId,
                     sessionSearchQuery = sessionSearch.query,
-                    sessionSearchSort = sessionSearch.sort,
                     sessionSearchResults = sessionSearch.results
                 )
             },
@@ -563,9 +562,6 @@ class ChatViewModel(
 
     /** Filters the current session summaries without re-reading their transcripts. */
     fun onSessionSearchQueryChange(query: String) = sessionSearch.onQueryChange(query)
-
-    /** Switches the drawer search sort and re-filters when a query is active. */
-    fun setSessionSearchSort(sort: SessionSearchSort) = sessionSearch.setSort(sort)
 
     fun newSession(onCreated: (String) -> Unit = {}) {
         viewModelScope.launch {

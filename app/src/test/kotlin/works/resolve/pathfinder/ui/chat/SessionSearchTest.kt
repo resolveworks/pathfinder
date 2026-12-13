@@ -1,96 +1,119 @@
 package works.resolve.pathfinder.ui.chat
 
+import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Test
 import works.resolve.pathfinder.codingagent.core.SessionInfo
 
 class SessionSearchTest {
-    private fun makeSession(id: String, modified: Long, allMessagesText: String): SessionInfo =
+    private fun makeSession(id: String, allMessagesText: String, modified: Long = 1): SessionInfo =
         SessionInfo(
             id = id,
-            path = java.io.File("/tmp/$id.jsonl"),
-            createdAt = modified,
+            path = File("/tmp/$id.jsonl"),
+            createdAt = 0,
             modified = modified,
             messageCount = 1,
             firstMessage = "",
             allMessagesText = allMessagesText
         )
 
+    private fun search(vararg sessions: SessionInfo) = SessionSearch().apply {
+        onSummariesChanged(sessions.toList())
+    }
+
     @Test
     fun filtersByQuotedPhraseWithWhitespaceNormalization() {
-        val sessions =
-            listOf(
-                makeSession("a", 1, "node\n\n   cve was discussed"),
-                makeSession("b", 2, "node something else")
-            )
+        val match = makeSession("a", "node\n\n\u00A0  cve was discussed")
+        val search = search(match, makeSession("b", "node something else cve"))
 
-        val result = filterAndSortSessions(sessions, "\"node cve\"", SessionSearchSort.RECENT)
-        assertEquals(listOf("a"), result.map { it.id })
+        assertEquals(listOf(match), search.filterSessions("\"NODE\t\tCVE\""))
+        assertEquals(listOf(match), search.filterSessions("a\"node cve\"discussed"))
     }
 
     @Test
-    fun filtersByRegexAndIsCaseInsensitive() {
-        val sessions =
-            listOf(
-                makeSession("a", 2, "Brave is great"),
-                makeSession("b", 3, "bravery is not the same")
-            )
+    fun filtersByRegexOnRawFieldsAndIsCaseInsensitive() {
+        val idMatch = makeSession("Brave", "unrelated")
+        val messageMatch = makeSession("a", "Brave\nis great")
+        val search = search(idMatch, messageMatch, makeSession("b", "bravery is not the same"))
 
-        val result = filterAndSortSessions(sessions, "re:\\bbrave\\b", SessionSearchSort.RECENT)
-        assertEquals(listOf("a"), result.map { it.id })
+        assertEquals(listOf(idMatch, messageMatch), search.filterSessions(" re:\\bbrave\\b "))
+        assertEquals(listOf(idMatch), search.filterSessions("re:^brave$"))
+        assertEquals(listOf(messageMatch), search.filterSessions("re:^brave\\nis"))
+        assertEquals(emptyList<SessionInfo>(), search.filterSessions("re:^brave is"))
     }
 
     @Test
-    fun recentSortPreservesInputOrder() {
-        val sessions =
-            listOf(
-                makeSession("newer", 3, "brave"),
-                makeSession("older", 1, "brave"),
-                makeSession("nomatch", 4, "something else")
-            )
+    fun keepsInputOrderRegardlessOfMatchPosition() {
+        val filler = "lorem ipsum dolor sit amet ".repeat(400)
+        val deep = makeSession("deep", "${filler}we discussed the opus model", modified = 2)
+        val early = makeSession("early", "opus $filler", modified = 1)
+        val scattered = makeSession("scattered", "o-p-u-s", modified = 3)
+        val search = search(deep, early, scattered)
 
-        val result = filterAndSortSessions(sessions, "\"brave\"", SessionSearchSort.RECENT)
-        assertEquals(listOf("newer", "older"), result.map { it.id })
+        assertEquals(listOf(deep, early), search.filterSessions("OPUS"))
+        assertEquals(listOf(deep, early), search.filterSessions("\"opus\""))
+        assertEquals(listOf(deep, early), search.filterSessions("re:opus"))
     }
 
     @Test
-    fun relevanceSortOrdersByScoreAndTieBreaksByModifiedDesc() {
-        val sessions =
-            listOf(
-                makeSession("late", 3, "xxxx brave"),
-                makeSession("early", 1, "brave xxxx")
-            )
+    fun doesNotMatchScatteredCharactersInSessionIds() {
+        val match = makeSession("019e9024-aaaa-7bbb-8ccc-dddddddddddd", "unrelated")
+        val search = search(match)
 
-        val result1 = filterAndSortSessions(sessions, "\"brave\"", SessionSearchSort.RELEVANCE)
-        assertEquals(listOf("early", "late"), result1.map { it.id })
-
-        val tieSessions =
-            listOf(
-                makeSession("newer", 3, "brave"),
-                makeSession("older", 1, "brave")
-            )
-
-        val result2 = filterAndSortSessions(tieSessions, "\"brave\"", SessionSearchSort.RELEVANCE)
-        assertEquals(listOf("newer", "older"), result2.map { it.id })
+        assertEquals(emptyList<SessionInfo>(), search.filterSessions("1024"))
+        assertEquals(listOf(match), search.filterSessions("9024-AA"))
     }
 
     @Test
-    fun returnsEmptyListForInvalidRegex() {
-        val sessions = listOf(makeSession("a", 1, "brave"))
+    fun eachTokenMustMatchWithinAFieldButDifferentTokensCanMatchDifferentFields() {
+        val match = makeSession("fuzzy", "search ranking")
+        val search = search(match)
 
-        val result = filterAndSortSessions(sessions, "re:(", SessionSearchSort.RECENT)
-        assertEquals(emptyList<String>(), result.map { it.id })
+        assertEquals(listOf(match), search.filterSessions("FUZZY\u00A0ranking"))
+        assertEquals(emptyList<SessionInfo>(), search.filterSessions("fuzzy missing"))
+        assertEquals(emptyList<SessionInfo>(), search.filterSessions("fuzzysearch"))
+        assertEquals(emptyList<SessionInfo>(), search.filterSessions("\"fuzzy search\""))
+        assertEquals(emptyList<SessionInfo>(), search.filterSessions("re:fuzzy\\s*search"))
     }
 
     @Test
-    fun blankQueryReturnsInputUnchanged() {
-        val sessions =
-            listOf(
-                makeSession("named", 3, "blueberry"),
-                makeSession("other", 1, "blueberry")
-            )
+    fun unclosedQuotesFallBackToLiteralWhitespaceTokens() {
+        val match = makeSession("a", "\"node with cve")
+        val search = search(match, makeSession("b", "node cve"))
 
-        assertEquals(sessions, filterAndSortSessions(sessions, "", SessionSearchSort.RECENT))
-        assertEquals(sessions, filterAndSortSessions(sessions, "   ", SessionSearchSort.RELEVANCE))
+        assertEquals(listOf(match), search.filterSessions("\"node cve"))
+    }
+
+    @Test
+    fun returnsEmptyListForInvalidOrEmptyRegex() {
+        val search = search(makeSession("a", "brave"))
+
+        assertEquals(emptyList<SessionInfo>(), search.filterSessions("re:("))
+        assertEquals(emptyList<SessionInfo>(), search.filterSessions("re:  "))
+    }
+
+    @Test
+    fun queriesWithoutTokensReturnInputUnchanged() {
+        val sessions = listOf(makeSession("a", "blueberry"), makeSession("b", "blueberry"))
+        val search = SessionSearch().apply { onSummariesChanged(sessions) }
+
+        assertSame(sessions, search.filterSessions(""))
+        assertSame(sessions, search.filterSessions(" \uFEFF  "))
+        assertSame(sessions, search.filterSessions("\" \""))
+    }
+
+    @Test
+    fun replacesCachedTextWhenASummaryWithTheSameIdChanges() {
+        val original = makeSession("a", "old\n text")
+        val search = search(original)
+
+        assertEquals(listOf(original), search.filterSessions("\"old text\""))
+        val updated = original.copy(allMessagesText = "new\n text")
+        search.onSummariesChanged(listOf(updated))
+
+        assertEquals(emptyList<SessionInfo>(), search.filterSessions("old"))
+        assertEquals(emptyList<SessionInfo>(), search.filterSessions("\"old text\""))
+        assertEquals(listOf(updated), search.filterSessions("\"new text\""))
     }
 }
