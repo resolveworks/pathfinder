@@ -171,22 +171,13 @@ class WebSearchToolTest {
     }
 
     @Test
-    fun `429 retries once then succeeds`() = runBlocking<Unit> {
+    fun `Brave returns the first 429 as a tool error without retrying`() = runBlocking<Unit> {
         server.enqueue(MockResponse().setResponseCode(429).setBody("rate limited"))
         server.enqueue(MockResponse().setBody("""{"web":{"results":[]}}"""))
         val result = tool().execute("t1", tool().prepare(args(query = "q")), {})
-        assertEquals("No results found for \"q\".", resultText(result))
-        assertEquals(2, server.requestCount)
-    }
-
-    @Test
-    fun `second 429 fails normally`() = runBlocking<Unit> {
-        server.enqueue(MockResponse().setResponseCode(429).setBody("rate limited"))
-        server.enqueue(MockResponse().setResponseCode(429).setBody("rate limited"))
-        val result = tool().execute("t1", tool().prepare(args(query = "q")), {})
         assertEquals("Search failed (429): rate limited", resultText(result))
         assertTrue(result.isError)
-        assertEquals(2, server.requestCount)
+        assertEquals(1, server.requestCount)
         assertEquals("{}", result.details.toString())
     }
 

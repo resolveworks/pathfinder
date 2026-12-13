@@ -1,7 +1,6 @@
 package works.resolve.pathfinder.tools.websearch
 
 import java.net.URLEncoder
-import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -15,7 +14,6 @@ import works.resolve.pathfinder.ai.utils.str
 import works.resolve.pathfinder.ai.utils.string
 import works.resolve.pathfinder.ai.utils.truthyString
 
-/** Brave Web Search API executor (open-webui's brave.py wire shape). */
 class BraveSearchExecutor(
     private val transport: SearchTransport,
     private val baseUrl: String = DEFAULT_BASE_URL
@@ -48,13 +46,7 @@ class BraveSearchExecutor(
     ): List<SearchResult> {
         val request = buildRequest(query, arguments.str("freshness"), apiKey)
 
-        var response = transport.send(request)
-        if (response.code == RATE_LIMIT_CODE) {
-            // Brave's free tier allows 1 req/s (open-webui behavior): wait
-            // once and retry; a second 429 fails normally.
-            delay(RATE_LIMIT_RETRY_DELAY_MS)
-            response = transport.send(request)
-        }
+        val response = transport.send(request)
         if (!response.successful) {
             throw SearchRequestException(response.code, response.reasonPhrase, response.body)
         }
@@ -103,8 +95,5 @@ class BraveSearchExecutor(
 
         /** Top results per search; kept small since the agent can web_fetch any result for depth. */
         private const val RESULT_COUNT = 5
-
-        private const val RATE_LIMIT_CODE = 429
-        private const val RATE_LIMIT_RETRY_DELAY_MS = 1_000L
     }
 }

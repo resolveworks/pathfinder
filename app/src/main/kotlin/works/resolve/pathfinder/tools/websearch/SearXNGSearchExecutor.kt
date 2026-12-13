@@ -4,16 +4,11 @@ import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import works.resolve.pathfinder.ai.utils.arr
-import works.resolve.pathfinder.ai.utils.double
 import works.resolve.pathfinder.ai.utils.lenientJson
 import works.resolve.pathfinder.ai.utils.string
 import works.resolve.pathfinder.ai.utils.truthyString
 
-/**
- * SearXNG executor (open-webui's searxng.py wire shape). Unlike the other
- * search providers there is no API key: [apiKey] carries the user's
- * configured instance base URL.
- */
+/** SearXNG has no API key; `apiKey` carries the configured instance base URL. */
 class SearXNGSearchExecutor(private val transport: SearchTransport) : SearchExecutor {
 
     override val providerId: String = SearchProviderService.SEARXNG_PROVIDER_ID
@@ -37,13 +32,6 @@ class SearXNGSearchExecutor(private val transport: SearchTransport) : SearchExec
                     .addPathSegments("search")
                     .addQueryParameter("q", query)
                     .addQueryParameter("format", "json")
-                    .addQueryParameter("pageno", "1")
-                    .addQueryParameter("safesearch", "1")
-                    .addQueryParameter("language", "all")
-                    .addQueryParameter("time_range", "")
-                    .addQueryParameter("categories", "")
-                    .addQueryParameter("theme", "simple")
-                    .addQueryParameter("image_proxy", "0")
                     .build()
             )
             .get()
@@ -58,17 +46,10 @@ class SearXNGSearchExecutor(private val transport: SearchTransport) : SearchExec
             ?: throw IllegalStateException("SearXNG search response was not a JSON object")
         val results = data.arr("results")
             ?: throw IllegalStateException("SearXNG search response is missing the results array")
-        // The instance's array is not ranked; open-webui sorts by score
-        // descending before truncating.
-        return results
-            .map { element ->
+        return results.take(RESULT_COUNT)
+            .mapIndexed { index, element ->
                 val r = element as? JsonObject
                     ?: throw IllegalStateException("SearXNG search result was not a JSON object")
-                r to (r.double("score") ?: 0.0)
-            }
-            .sortedByDescending { it.second }
-            .take(RESULT_COUNT)
-            .mapIndexed { index, (r, _) ->
                 SearchResult(
                     title = r.string("title")?.takeIf { it.isNotBlank() }
                         ?: throw IllegalStateException(
@@ -87,14 +68,7 @@ class SearXNGSearchExecutor(private val transport: SearchTransport) : SearchExec
         /** Top results per search; kept small since the agent can web_fetch any result for depth. */
         private const val RESULT_COUNT = 5
 
-        /**
-         * The single normalization both save-time validation and the
-         * executor's URL parse rely on: drop any legacy "?query" part,
-         * strip a trailing "/", keep the rest verbatim.
-         *
-         * @throws IllegalArgumentException when the result is not a
-         * parseable http/https URL.
-         */
+        /** Drops legacy query parameters while preserving any reverse-proxy path. */
         fun normalizeInstanceUrl(input: String): String {
             val normalized = input.trim().substringBefore('?').removeSuffix("/")
             val parsed = normalized.toHttpUrlOrNull()

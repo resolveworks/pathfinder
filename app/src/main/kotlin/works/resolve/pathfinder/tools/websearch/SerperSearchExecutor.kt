@@ -12,7 +12,6 @@ import works.resolve.pathfinder.ai.utils.lenientJson
 import works.resolve.pathfinder.ai.utils.string
 import works.resolve.pathfinder.ai.utils.truthyString
 
-/** Serper (Google SERP) search executor (open-webui's serper.py wire shape). */
 class SerperSearchExecutor(
     private val transport: SearchTransport,
     private val baseUrl: String = DEFAULT_BASE_URL
@@ -49,7 +48,6 @@ class SerperSearchExecutor(
             ?: throw IllegalStateException("Serper search response was not a JSON object")
         val results = data.arr("organic")
             ?: throw IllegalStateException("Serper search response is missing the organic array")
-        // The API does not guarantee organic order; rank by its "position" field before truncating.
         return results
             .sortedBy { (it as? JsonObject)?.int("position") ?: Int.MAX_VALUE }
             .take(RESULT_COUNT)

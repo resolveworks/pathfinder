@@ -76,6 +76,12 @@ val extractDefuddle =
         filesMatching("package/dist/index.full.js") { path = "defuddle/index.js" }
     }
 
+val licenseAssetsDir = layout.buildDirectory.dir("generated/licenseAssets")
+val copyLicenseAssets = tasks.register<Sync>("copyLicenseAssets") {
+    from(rootProject.file("LICENSE"), rootProject.file("THIRD_PARTY_NOTICES.md"))
+    into(licenseAssetsDir)
+}
+
 plugins {
     alias(libs.plugins.android.application)
     // AGP 9 provides built-in Kotlin support; no kotlin-android plugin needed.
@@ -134,6 +140,7 @@ android {
     }
 
     sourceSets["main"].assets.directories.add(defuddleAssetsDir.get().asFile.absolutePath)
+    sourceSets["main"].assets.directories.add(licenseAssetsDir.get().asFile.absolutePath)
 
     // android.util.Log calls at the ViewModel error boundary must not throw
     // in JVM unit tests.
@@ -151,8 +158,7 @@ kotlin {
 }
 
 dependencies {
-    // The generated defuddle asset must exist before AGP merges assets.
-    tasks.named("preBuild") { dependsOn(extractDefuddle) }
+    tasks.named("preBuild") { dependsOn(extractDefuddle, copyLicenseAssets) }
     implementation(project(":packages:ai"))
     implementation(project(":packages:agent"))
     implementation(project(":packages:coding-agent"))

@@ -11,7 +11,6 @@ import works.resolve.pathfinder.ai.utils.lenientJson
 import works.resolve.pathfinder.ai.utils.string
 import works.resolve.pathfinder.ai.utils.truthyString
 
-/** Exa search executor (open-webui's exa.py wire shape). */
 class ExaSearchExecutor(
     private val transport: SearchTransport,
     private val baseUrl: String = DEFAULT_BASE_URL

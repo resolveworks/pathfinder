@@ -8,11 +8,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import works.resolve.pathfinder.ai.utils.arr
 import works.resolve.pathfinder.ai.utils.lenientJson
-import works.resolve.pathfinder.ai.utils.obj
 import works.resolve.pathfinder.ai.utils.string
 import works.resolve.pathfinder.ai.utils.truthyString
 
-/** Tavily Search API executor (open-webui's tavily.py wire shape). */
 class TavilySearchExecutor(
     private val transport: SearchTransport,
     private val baseUrl: String = DEFAULT_BASE_URL
