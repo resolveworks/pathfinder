@@ -295,11 +295,8 @@ private fun ThinkingLevelPickerSheet(
  * (Settings ▸ Providers); [options] already falls back to all catalog
  * models when no scope is set.
  *
- * Divergence from pi (deliberate, narrow): pi's Ctrl+S applies the row and
- * persists the default in one gesture; this sheet is purely ephemeral —
- * default-setting lives in Settings ▸ Default model (pi has no
- * settings-screen path for it), so "use it now AND default it" takes two
- * steps.
+ * A pick records the model on the current branch; startup defaults are
+ * changed separately in Settings ▸ Default model.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

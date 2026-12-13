@@ -155,9 +155,8 @@ internal fun SystemPromptContent(
 }
 
 /**
- * Startup-default model screen — the Settings home of pi's picker Ctrl+S
- * persistence. Commit-on-tap; unlike pi's Ctrl+S, setting the default does
- * not switch the live session (see [ChatViewModel.saveStartupDefault]).
+ * Saves the startup default on tap without applying it to the current chat,
+ * unlike pi's picker shortcut, which combines the two actions.
  */
 @Composable
 internal fun DefaultModelContent(

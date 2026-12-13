@@ -65,10 +65,6 @@ import works.resolve.pathfinder.tools.websearch.WebSearchTool
  * [AgentSession]; projects everything into an immutable [ChatUiState] (UDF),
  * except the per-chunk streaming surfaces that live in [streamingState].
  *
- * Model picking follows pi's gesture: applying a model switches the live
- * session and persists the startup default together (pi's picker
- * Ctrl+S); the Settings screens persist a default without switching.
- *
  * Transcript persistence lives inside the runtime: every append (message,
  * model/thinking change, compaction, navigation) reaches the session file
  * inline at event time through the session manager, and a session file is
@@ -304,20 +300,16 @@ class ChatViewModel(
     }
 
     /**
-     * Switches the live session's model for the next provider request without
-     * interrupting the current response. Also persists the startup default;
-     * [saveStartupDefault] persists without switching.
+     * Switches the model for the next provider request and records the change
+     * on the session branch, without changing the startup default or scope.
      */
     fun selectModel(providerId: String, modelId: String) {
         modelSettings.selectModel(providerId, modelId)
     }
 
     /**
-     * Persists the startup default provider+model without switching the
-     * live session (pi: editing the settings field directly, not the
-     * picker gesture). Never touches the model scope: the scope-append of
-     * the picker gesture lives in AgentSession's persist path, which this
-     * action deliberately bypasses.
+     * Persists the startup default without switching the live session or
+     * changing which models are in scope.
      */
     fun saveStartupDefault(providerId: String, modelId: String) {
         modelSettings.saveStartupDefault(providerId, modelId)

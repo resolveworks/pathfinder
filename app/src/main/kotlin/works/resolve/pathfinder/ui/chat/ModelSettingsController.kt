@@ -148,10 +148,7 @@ internal class ModelSettingsController(
         // credential-filtered models (pi's split), and setModel validates
         // auth itself.
         try {
-            // pi's picker gesture: one call both switches the live session
-            // and persists the startup default (setModel with persist, which
-            // also appends to a non-empty resolved scope).
-            session.setModel(model, persist = true)
+            session.setModel(model)
         } catch (e: CancellationException) {
             throw e
         } catch (e: SessionError) {
@@ -163,19 +160,12 @@ internal class ModelSettingsController(
             onError(UiString(R.string.error_model_switch), e)
             return
         }
-        surfaceSettingsErrors()
-        // The chip follows the agent's state emission from setModel above;
-        // only the tree needs re-projecting here. The new model's thinking
-        // level is re-applied inside setModel (pi's rule) from the shared
-        // settings manager's default.
+        // The chip follows the agent's state emission; the branch entries
+        // need a separate tree projection.
         onSessionApplied()
-        projectSettings()
     }
 
     private suspend fun saveStartupDefaultInternal(providerId: String, modelId: String) {
-        // Deliberately NOT the scope-append path: that lives in
-        // AgentSession's setModel persist gesture; pi's settings-file edit
-        // (this action's analog) does not touch the model scope either.
         try {
             settingsManager.setDefaultModelAndProvider(providerId, modelId.trim())
         } catch (e: CancellationException) {
