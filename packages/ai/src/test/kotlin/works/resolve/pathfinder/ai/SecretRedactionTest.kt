@@ -12,6 +12,7 @@ import works.resolve.pathfinder.ai.ThinkingLevel
 import works.resolve.pathfinder.ai.api.AzureOpenAiResponsesOptions
 import works.resolve.pathfinder.ai.api.OpenAiCompletionsOptions
 import works.resolve.pathfinder.ai.api.OpenAiResponsesOptions
+import works.resolve.pathfinder.ai.auth.AuthResolutionOverrides
 import works.resolve.pathfinder.ai.transport.TransportRequest
 
 class SecretRedactionTest {
@@ -181,6 +182,23 @@ class SecretRedactionTest {
         val noKey = ResolvedAuth(headers = mapOf("cf-aig-authorization" to "Bearer x")).toString()
         assertFalse(noKey.contains("redacted"))
         assertTrue(noKey.contains("apiKey=null"))
+    }
+
+    @Test
+    fun `AuthResolutionOverrides toString omits api key and env values`() {
+        val overrides = AuthResolutionOverrides(
+            apiKey = secret,
+            env = mapOf("PI_ENV_A" to "env-secret-value"),
+            minOAuthValidityMs = 600_000L
+        )
+        assertEquals(
+            "AuthResolutionOverrides(apiKey=<redacted>, env=[PI_ENV_A], minOAuthValidityMs=600000)",
+            overrides.toString()
+        )
+        assertEquals(
+            "AuthResolutionOverrides(apiKey=null, env=[], minOAuthValidityMs=null)",
+            AuthResolutionOverrides().toString()
+        )
     }
 
     @Test

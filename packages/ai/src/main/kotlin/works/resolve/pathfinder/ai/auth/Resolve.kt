@@ -9,6 +9,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withTimeoutOrNull
+import works.resolve.pathfinder.ai.utils.optionsToString
+import works.resolve.pathfinder.ai.utils.redactedSecret
 import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 
 /**
@@ -47,7 +49,14 @@ data class AuthResolutionOverrides(
     val apiKey: String? = null,
     val env: Map<String, String> = emptyMap(),
     val minOAuthValidityMs: Long? = null
-)
+) {
+    override fun toString(): String = optionsToString(
+        "AuthResolutionOverrides",
+        "apiKey" to redactedSecret(apiKey),
+        "env" to env.keys,
+        "minOAuthValidityMs" to minOAuthValidityMs
+    )
+}
 
 suspend fun resolveProviderAuth(
     provider: AuthProviderRef,
