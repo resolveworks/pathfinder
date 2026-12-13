@@ -154,10 +154,6 @@ internal fun SystemPromptContent(
     }
 }
 
-/**
- * Saves the startup default on tap without applying it to the current chat,
- * unlike pi's picker shortcut, which combines the two actions.
- */
 @Composable
 internal fun DefaultModelContent(
     modelOptions: List<ModelOption>,
@@ -200,12 +196,6 @@ internal fun DefaultModelContent(
     }
 }
 
-/**
- * Default thinking-level screen — the Settings home of pi's
- * thinking-selector Ctrl+S persistence. Commit-on-tap; unlike the model
- * default, tapping also switches the live session — applied first, then
- * persisted, pi's order (see [ChatViewModel.setThinkingLevelDefault]).
- */
 @Composable
 internal fun DefaultThinkingLevelContent(
     availableLevels: List<ModelThinkingLevel>,

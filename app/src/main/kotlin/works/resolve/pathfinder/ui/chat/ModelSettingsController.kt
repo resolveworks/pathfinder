@@ -51,12 +51,8 @@ internal class ModelSettingsController(
 
     val state: StateFlow<State> = _state.asStateFlow()
 
-    fun selectModel(providerId: String, modelId: String) {
-        scope.launch { selectModelInternal(providerId, modelId) }
-    }
-
-    fun saveStartupDefault(providerId: String, modelId: String) {
-        scope.launch { saveStartupDefaultInternal(providerId, modelId) }
+    fun selectModel(providerId: String, modelId: String, persist: Boolean) {
+        scope.launch { selectModelInternal(providerId, modelId, persist) }
     }
 
     fun toggleModelScope(providerId: String, modelId: String, checked: Boolean) {
@@ -130,9 +126,10 @@ internal class ModelSettingsController(
     /** Catalog display projection of a live session's model; null when unknown. */
     fun modelOption(model: Model): ModelOption? = selectedModelProjection(model)
 
-    private suspend fun selectModelInternal(providerId: String, modelId: String) {
+    private suspend fun selectModelInternal(providerId: String, modelId: String, persist: Boolean) {
         val session = agent()
         if (session == null) {
+            if (persist) return saveDefaultWithoutSession(providerId, modelId)
             onError(UiString(R.string.error_config_invalid), null)
             return
         }
@@ -148,24 +145,27 @@ internal class ModelSettingsController(
         // credential-filtered models (pi's split), and setModel validates
         // auth itself.
         try {
-            session.setModel(model)
+            session.setModel(model, persist = persist)
         } catch (e: CancellationException) {
             throw e
         } catch (e: SessionError) {
-            // A failed model_change append is a save failure, not a switch
-            // failure — the agent already switched in memory.
+            // The switch precedes model_change, and settings may already be
+            // saved if the later thinking_level_change append failed.
             onError(UiString(R.string.error_session_save), e)
-            return
         } catch (e: Exception) {
             onError(UiString(R.string.error_model_switch), e)
             return
+        }
+        if (persist) {
+            surfaceSettingsErrors()
+            projectSettings()
         }
         // The chip follows the agent's state emission; the branch entries
         // need a separate tree projection.
         onSessionApplied()
     }
 
-    private suspend fun saveStartupDefaultInternal(providerId: String, modelId: String) {
+    private suspend fun saveDefaultWithoutSession(providerId: String, modelId: String) {
         try {
             settingsManager.setDefaultModelAndProvider(providerId, modelId.trim())
         } catch (e: CancellationException) {

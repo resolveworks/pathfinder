@@ -159,7 +159,7 @@ internal class ModelConfigurationViewModelTest : ChatHarnessTest() {
             vm.saveStartupDefault("zai", "glm-5.2")
             val failed = vm.awaitState { it.error != null }
             assertEquals(UiString(R.string.error_settings_save), failed.error)
-            assertEquals("glm-4.7", failed.selectedModel?.modelId)
+            assertEquals("glm-5.2", failed.selectedModel?.modelId)
             assertEquals(ChatStatus.Ready, failed.status)
 
             // SettingsManager keeps the failed write's value in memory.
@@ -488,47 +488,58 @@ internal class ModelConfigurationViewModelTest : ChatHarnessTest() {
     }
 
     @Test
-    fun modelScope_isUnchangedByLiveSelectionOrStartupDefaultSave() =
+    fun savingDefault_switchesTheCurrentModel_andExtendsTheScopeForNewChats() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+            h.settingsManager.setEnabledModels(listOf("zai/glm-5.3"))
             val vm = h.newViewModel()
-            vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
-            vm.configure(apiKey = "k")
             val ready = vm.awaitState { it.status == ChatStatus.Ready }
             val session = h.createdAgents.single()
-
-            vm.toggleModelScope("zai", "glm-4.7", false)
-            val scoped = vm.awaitState { it.enabledModels != null }
-            val enabled = scoped.enabledModels!!
-            assertTrue(enabled.isNotEmpty())
-            assertTrue("zai/glm-4.7" !in enabled)
-            val entries = session.sessionManager.getEntries()
+            assertEquals("glm-5.3", ready.selectedModel?.modelId)
 
             vm.saveStartupDefault("zai", "glm-4.7")
             val saved = vm.awaitState { it.defaultModel?.modelId == "glm-4.7" }
-            assertEquals(ready.selectedModel, saved.selectedModel)
-            assertEquals(entries, session.sessionManager.getEntries())
+            assertEquals(ready.activeSessionId, saved.activeSessionId)
+            assertEquals(saved.defaultModel, saved.selectedModel)
+            assertEquals(
+                listOf("glm-5.3", "glm-4.7"),
+                session.sessionManager.getEntries().filterIsInstance<ModelChangeEntry>()
+                    .map { it.modelId }
+            )
+            val enabled = listOf("zai/glm-5.3", "zai/glm-4.7")
             assertEquals(enabled, h.settingsManager.getEnabledModels())
-            val settingsAfterSave = h.storedSettingsJson()
-
-            // The picker filters out this model, but a direct selection must
-            // not append it to the scope as the runtime's persist path would.
-            vm.selectModel("zai", "glm-4.7")
-            val switched = vm.awaitState { it.selectedModel?.modelId == "glm-4.7" }
-            assertEquals(enabled, switched.enabledModels)
-            assertEquals(scoped.scopedModelOptions, switched.scopedModelOptions)
-            assertEquals(enabled, h.settingsManager.getEnabledModels())
+            assertEquals(enabled.toSet(), saved.scopedModelKeys)
             assertEquals(
                 enabled,
                 session.scopedModels.map {
                     "${it.model.provider}/${it.model.id}"
                 }
             )
-            assertEquals(settingsAfterSave, h.storedSettingsJson())
-            assertNull(switched.error)
 
+            vm.newSession()
+            val fresh = vm.awaitState { it.activeSessionId != ready.activeSessionId }
+            assertEquals(saved.defaultModel, fresh.selectedModel)
             vm.closeForTest()
         }
+
+    @Test
+    fun liveSelection_doesNotExtendTheModelScope() = runTest(mainDispatcherRule.scheduler) {
+        val h = harness()
+        h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+        val enabled = listOf("zai/glm-5.3")
+        h.settingsManager.setEnabledModels(enabled)
+        val vm = h.newViewModel()
+        val ready = vm.awaitState { it.status == ChatStatus.Ready }
+        val settingsBefore = h.storedSettingsJson()
+
+        vm.selectModel("zai", "glm-4.7")
+        val switched = vm.awaitState { it.selectedModel?.modelId == "glm-4.7" }
+        assertEquals(ready.scopedModelOptions, switched.scopedModelOptions)
+        assertEquals(enabled, h.settingsManager.getEnabledModels())
+        assertEquals(settingsBefore, h.storedSettingsJson())
+        vm.closeForTest()
+    }
 
     @Test
     fun defaultModel_mirrorsTheSavedDefault_notTheLiveSelection() =
@@ -548,7 +559,8 @@ internal class ModelConfigurationViewModelTest : ChatHarnessTest() {
 
             vm.saveStartupDefault("zai", "glm-5.3")
             val saved = vm.awaitState { it.defaultModel?.modelId == "glm-5.3" }
-            assertEquals("glm-4.7", saved.selectedModel?.modelId)
+            assertEquals(saved.defaultModel, saved.selectedModel)
+            assertNull(saved.enabledModels)
             assertEquals("zai", h.settingsManager.getDefaultProvider())
             assertEquals("glm-5.3", h.settingsManager.getDefaultModel())
 
@@ -755,13 +767,6 @@ internal class ModelConfigurationViewModelTest : ChatHarnessTest() {
             vm2.closeForTest()
         }
 
-    /**
-     * A new chat starts on pi's findInitialModel order — the first scoped
-     * model, else the saved default, else the first available model — never
-     * on the previously active session's running model, and its seed
-     * model_change records that initial selection.
-     */
-
     @Test
     fun newSession_startsOnTheStartupDefault_notTheResumedBranchModel() =
         runTest(mainDispatcherRule.scheduler) {
@@ -815,10 +820,8 @@ internal class ModelConfigurationViewModelTest : ChatHarnessTest() {
             vm2.closeForTest()
         }
 
-    /** With a curated scope, a new chat starts on the first scoped model (pi's --models rule), ahead of the default. */
-
     @Test
-    fun newSession_withScope_startsOnTheFirstScopedModel() = runTest(mainDispatcherRule.scheduler) {
+    fun newSession_skipsAnOutOfScopeDefault() = runTest(mainDispatcherRule.scheduler) {
         val h = harness()
         val vm = h.newViewModel()
         vm.awaitState { it.status == ChatStatus.NeedsConfiguration }

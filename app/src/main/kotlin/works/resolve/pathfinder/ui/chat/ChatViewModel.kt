@@ -304,15 +304,11 @@ class ChatViewModel(
      * on the session branch, without changing the startup default or scope.
      */
     fun selectModel(providerId: String, modelId: String) {
-        modelSettings.selectModel(providerId, modelId)
+        modelSettings.selectModel(providerId, modelId, persist = false)
     }
 
-    /**
-     * Persists the startup default without switching the live session or
-     * changing which models are in scope.
-     */
     fun saveStartupDefault(providerId: String, modelId: String) {
-        modelSettings.saveStartupDefault(providerId, modelId)
+        modelSettings.selectModel(providerId, modelId, persist = true)
     }
 
     /**
