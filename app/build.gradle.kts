@@ -100,8 +100,8 @@ android {
         applicationId = "works.resolve.pathfinder"
         minSdk = 33
         targetSdk = 37
-        versionCode = 33
-        versionName = "0.18.0-beta.1"
+        versionCode = 34
+        versionName = "0.18.0-beta.2"
     }
 
     // F-Droid rejects Google Play's encrypted dependency report in signed APKs.
