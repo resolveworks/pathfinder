@@ -104,6 +104,9 @@ android {
         versionName = "0.17.7"
     }
 
+    // F-Droid rejects Google Play's encrypted dependency report in signed APKs.
+    dependenciesInfo { includeInApk = false }
+
     signingConfigs {
         create("release") {
             // Provided by the release workflow from repository secrets.
