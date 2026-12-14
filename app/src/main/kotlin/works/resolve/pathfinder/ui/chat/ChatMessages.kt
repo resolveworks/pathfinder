@@ -2,7 +2,6 @@ package works.resolve.pathfinder.ui.chat
 
 import android.content.ClipData
 import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,8 +29,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.listSaver
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -41,11 +38,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -65,10 +59,10 @@ import com.mikepenz.markdown.model.rememberStreamingMarkdownState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import works.resolve.pathfinder.R
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.Content
@@ -79,8 +73,6 @@ import works.resolve.pathfinder.ai.ThinkingContent
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.UserMessage
-import works.resolve.pathfinder.ai.utils.int
-import works.resolve.pathfinder.ai.utils.strictBoolean
 import works.resolve.pathfinder.ai.utils.truthyString
 import works.resolve.pathfinder.tools.webfetch.WebFetchTool
 import works.resolve.pathfinder.tools.websearch.WebSearchTool
@@ -88,19 +80,12 @@ import works.resolve.pathfinder.ui.theme.PathfinderTheme
 
 private const val STREAMING_PLACEHOLDER = "…"
 
-/**
- * Collapsed preview cap. pi's terminal fallback (FALLBACK_PREVIEW_LINES)
- * shows 10 rows; preview lines here render as markdown or monospace body
- * in a narrow column, which reads far taller than a terminal row, so the
- * cap halves.
- */
-private const val TOOL_OUTPUT_PREVIEW_LINES = 5
-
 @Composable
 internal fun ConversationContent(
     uiState: ChatUiState,
     streamingState: StateFlow<StreamingUiState>,
     scrollState: ScrollState,
+    onOpenTool: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     // Collected here — the streaming row's scope — so per-chunk updates
@@ -111,8 +96,13 @@ internal fun ConversationContent(
     // "was at bottom" is judged against the content's previous size at
     // each growth, so neither user scrolls nor our own scrolls corrupt it.
     val followThreshold = with(LocalDensity.current) { 48.dp.roundToPx() }
+    // A returning reader already has a measured scroll range. Only a fresh chat starts pinned.
+    val initialEnd = remember(scrollState) {
+        scrollState.maxValue.takeUnless { it == Int.MAX_VALUE }
+            ?: 0
+    }
     LaunchedEffect(scrollState) {
-        var end = 0
+        var end = initialEnd
         snapshotFlow { scrollState.maxValue }.collect { max ->
             val wasAtBottom = scrollState.value >= end - followThreshold
             end = max
@@ -125,11 +115,6 @@ internal fun ConversationContent(
     val renderableMessages = remember(uiState.messages) {
         uiState.messages.filter(TranscriptRow::hasRenderableContent)
     }
-
-    // Provider call IDs can repeat, so expansion belongs to the transcript row.
-    var expandedToolRows by rememberSaveable(
-        stateSaver = listSaver(save = { it.toList() }, restore = { it.toSet() })
-    ) { mutableStateOf(setOf<String>()) }
 
     // Narrowed reads so the item lambdas capture only stable primitives;
     // capturing uiState would re-invalidate every visible row per token.
@@ -163,15 +148,7 @@ internal fun ConversationContent(
                         when (row) {
                             is TranscriptRow.Compacted -> CompactedDivider()
 
-                            is TranscriptRow.Tool -> ToolCallItem(
-                                row = row,
-                                expanded = row.id in expandedToolRows,
-                                onToggleExpanded = {
-                                    expandedToolRows = expandedToolRows.let {
-                                        if (row.id in it) it - row.id else it + row.id
-                                    }
-                                }
-                            )
+                            is TranscriptRow.Tool -> ToolCallItem(row, onOpenTool)
 
                             is TranscriptRow.Chat -> when (val message = row.message) {
                                 is UserMessage -> UserMessageItem(message)
@@ -340,14 +317,14 @@ private val transcriptMarkdownComponents = markdownComponents(table = wrappingTa
  * text-size animation ([noTextSizeAnimation]), wrapping table cells
  * ([transcriptMarkdownComponents]), the compressed heading ladder
  * ([transcriptMarkdownTypography]), and default colors unless
- * [text] overrides the text color — thinking blocks and tool output pass
- * the outline/onSurfaceVariant tone (pi's shown-thinking look, dimmer than
+ * [text] overrides the text color — thinking blocks pass
+ * the outline tone (pi's shown-thinking look, dimmer than
  * the answer text). The overloads follow the renderer's entry points:
  * pre-parsed [State] for committed blocks and tool output, the streaming
  * state for the growing tail.
  */
 @Composable
-private fun TranscriptMarkdown(state: State, text: Color? = null) {
+internal fun TranscriptMarkdown(state: State, text: Color? = null) {
     Markdown(
         state = state,
         colors = if (text == null) markdownColor() else markdownColor(text = text),
@@ -526,31 +503,6 @@ private fun StreamingMarkdownBlock(text: String, thinking: Boolean) {
     )
 }
 
-internal enum class ToolResultFormat {
-    MONO,
-
-    MARKDOWN
-}
-
-internal object ToolResultRenderers {
-    fun formatFor(toolName: String, details: JsonElement?): ToolResultFormat = when (toolName) {
-        WebSearchTool.NAME -> ToolResultFormat.MARKDOWN
-
-        WebFetchTool.NAME -> {
-            val plainText =
-                (details as? JsonObject).strictBoolean(WebFetchTool.PLAIN_TEXT_DETAIL) == true
-            if (plainText) ToolResultFormat.MONO else ToolResultFormat.MARKDOWN
-        }
-
-        else -> ToolResultFormat.MONO
-    }
-}
-
-/**
- * Row title, in pi's renderCall grammar: tool name followed by the key
- * argument, plain concatenation. A missing spec or a missing/empty key
- * argument leaves the bare tool name.
- */
 @Composable
 internal fun toolCallTitle(call: ToolCall): String {
     return when (call.name) {
@@ -575,175 +527,6 @@ internal fun toolCallTitle(call: ToolCall): String {
 @Composable
 internal fun toolCallTitle(call: ToolCall?, fallbackName: String?): String =
     if (call == null) fallbackName ?: "tool" else toolCallTitle(call)
-
-@Composable
-private fun ToolHeader(call: ToolCall, statusLabel: Int?) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Text(
-            text = toolCallTitle(call),
-            style = MaterialTheme.typography.labelLarge,
-            color = if (statusLabel != null) MaterialTheme.colorScheme.error else Color.Unspecified,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        if (statusLabel != null) {
-            Text(
-                text = stringResource(statusLabel),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.error
-            )
-        }
-    }
-}
-
-/**
- * Tool-specific summary line under the header, from the result's details —
- * the channel pi's renderResult renderers draw from. Web search reports
- * its result count, web fetch its HTTP status; null when the tool reports
- * nothing.
- */
-@Composable
-private fun toolResultSummary(result: ToolResultMessage): String? = when (result.toolName) {
-    WebSearchTool.NAME -> (result.details as? JsonObject).int("resultCount")?.let { count ->
-        pluralStringResource(R.plurals.tool_summary_results, count, count)
-    }
-
-    WebFetchTool.NAME -> (result.details as? JsonObject).int("status")?.let { status ->
-        stringResource(R.string.tool_summary_http_status, status)
-    }
-
-    else -> null
-}
-
-@Composable
-private fun ToolCallItem(
-    row: TranscriptRow.Tool,
-    expanded: Boolean,
-    onToggleExpanded: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val result = row.result
-    val output = result?.content?.textContent()?.takeIf { it.isNotEmpty() }
-    val statusLabel = when {
-        row.assistantFailure == StopReason.ABORTED -> R.string.tool_status_interrupted
-
-        row.assistantFailure == StopReason.ERROR || result?.isError == true ->
-            R.string.tool_status_failed
-
-        else -> null
-    }
-    Surface(
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        modifier = modifier.fillMaxWidth()
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            // The whole row is the expand action's touch target.
-            modifier = if (output != null) {
-                Modifier.clickable(
-                    onClickLabel = stringResource(
-                        if (expanded) {
-                            R.string.tool_output_collapse
-                        } else {
-                            R.string.tool_output_expand
-                        }
-                    )
-                ) {
-                    onToggleExpanded()
-                }
-            } else {
-                Modifier
-            }.padding(horizontal = 12.dp, vertical = 10.dp)
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                ToolHeader(call = row.call, statusLabel = statusLabel)
-                if (result != null) {
-                    toolResultSummary(result)?.let { summary ->
-                        Text(
-                            text = summary,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    output?.let {
-                        ToolOutputBody(
-                            format = ToolResultRenderers.formatFor(row.call.name, result.details),
-                            output = it,
-                            expanded = expanded,
-                            isError = result.isError
-                        )
-                    }
-                }
-            }
-            if (row.running) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.dp
-                )
-            }
-        }
-    }
-}
-
-/**
- * The committed output under the call: collapsed, pi's fallback preview —
- * the first [TOOL_OUTPUT_PREVIEW_LINES] source lines — expanded, the whole
- * output in place. Both states render in the output's own format, so
- * expanding only reveals more of the same rendering; the
- * remaining-lines notice is its own muted line (pi tones its notice down
- * separately from the output). Parsing is synchronous and content-keyed
- * like the committed blocks': the renderer's MarkdownState renders a blank
- * Loading frame first, which would flash the row on every expand.
- */
-@Composable
-private fun ToolOutputBody(
-    format: ToolResultFormat,
-    output: String,
-    expanded: Boolean,
-    isError: Boolean
-) {
-    val contentColor = if (isError) {
-        MaterialTheme.colorScheme.error
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val lines = remember(output) { output.split("\n") }
-    val visible = if (expanded) lines.size else minOf(lines.size, TOOL_OUTPUT_PREVIEW_LINES)
-    val remaining = lines.size - visible
-    val text = remember(output, visible) { lines.take(visible).joinToString("\n") }
-    Column(
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        when (format) {
-            ToolResultFormat.MARKDOWN -> TranscriptMarkdown(
-                state = remember(text) { parseTranscriptMarkdown(text) },
-                text = contentColor
-            )
-
-            ToolResultFormat.MONO -> Text(
-                text = text,
-                style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
-                color = contentColor
-            )
-        }
-        if (remaining > 0) {
-            Text(
-                text = stringResource(R.string.tool_output_more_lines, remaining),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
 
 /**
  * pi's hidden thinking state as a non-interactive label line: spinner on
@@ -833,8 +616,16 @@ private fun ConversationContentThinkingPreview() {
                         toolCallId = "t1",
                         toolName = "web_search",
                         content = listOf(
-                            TextContent("1. Arithmetic — Wikipedia\n2. Addition — Wikipedia")
-                        )
+                            TextContent("## Arithmetic\n\nSource: https://example.com")
+                        ),
+                        details = buildJsonObject {
+                            putJsonArray("results") {
+                                addJsonObject {
+                                    put("title", "Arithmetic")
+                                    put("url", "https://example.com")
+                                }
+                            }
+                        }
                     )
                 )
             )
@@ -842,7 +633,8 @@ private fun ConversationContentThinkingPreview() {
         ConversationContent(
             uiState = uiState,
             streamingState = remember { MutableStateFlow(StreamingUiState()) },
-            scrollState = rememberScrollState()
+            scrollState = rememberScrollState(),
+            onOpenTool = {}
         )
     }
 }

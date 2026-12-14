@@ -3,7 +3,6 @@ package works.resolve.pathfinder.tools.webfetch
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -16,6 +15,8 @@ import works.resolve.pathfinder.ai.Content
 import works.resolve.pathfinder.ai.ImageContent
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ToolCall
+import works.resolve.pathfinder.ai.utils.int
+import works.resolve.pathfinder.ai.utils.string
 import works.resolve.pathfinder.ai.utils.validateToolArguments
 
 class WebFetchToolTest {
@@ -100,7 +101,12 @@ class WebFetchToolTest {
     fun `execute returns title source and markdown`() = runBlocking {
         val result = tool.execute("call-1", args("https://example.com/")) {}
         assertEquals("# Example\n\nSource: https://example.com/\n\nHello world", resultText(result))
-        assertEquals(buildJsonObject { put("status", 200) }, result.details)
+        val details = result.details as JsonObject
+        assertEquals(200, details.int("status"))
+        assertEquals("Example", details.string("title"))
+        assertEquals("MARKDOWN", details.string("format"))
+        assertEquals(11, details.int("charCount"))
+        assertEquals("Hello world", resultText(result).substring(details.int("bodyStart")!!))
     }
 
     @Test
@@ -108,17 +114,15 @@ class WebFetchToolTest {
         val requestedUrl = "https://example.com/"
         val finalUrl = "https://example.com/missing"
         val body = "\n  # Heading\n\t{ \"body\": \"*literal* `<tag>&`\" }  \n\n"
-        page = PageContent.Text(finalUrl, null, body, 203, isPlainText = true)
+        page = PageContent.Text(finalUrl, null, body, 203, TextFormat.PLAIN)
 
         val result = tool.execute("call-1", args(requestedUrl)) {}
         assertEquals("Source: $finalUrl\n\n$body", resultText(result))
-        assertEquals(
-            buildJsonObject {
-                put("status", 203)
-                put("plainText", true)
-            },
-            result.details
-        )
+        val details = result.details as JsonObject
+        assertEquals(203, details.int("status"))
+        assertEquals(finalUrl, details.string("url"))
+        assertEquals("PLAIN", details.string("format"))
+        assertEquals(body.length, details.int("charCount"))
     }
 
     @Test
@@ -130,43 +134,43 @@ class WebFetchToolTest {
         val result = tool.execute("call-1", args("https://example.com/")) {}
 
         assertEquals(listOf<Content>(TextContent("Source: $finalUrl"), image), result.content)
-        assertEquals(buildJsonObject { put("status", 203) }, result.details)
+        val details = result.details as JsonObject
+        assertEquals(203, details.int("status"))
+        assertEquals(finalUrl, details.string("url"))
+        assertNull(details.int("charCount"))
     }
 
     @Test
     fun `execute reports no readable content for a blank body`() = runBlocking {
-        for (isPlainText in listOf(false, true)) {
-            page = PageContent.Text("https://example.com/final", "Empty", "", 200, isPlainText)
+        for (format in TextFormat.entries) {
+            page = PageContent.Text("https://example.com/final", "Empty", "", 200, format)
             val result = tool.execute("call-1", args("https://example.com/")) {}
             assertEquals(
                 "No readable content found at https://example.com/final.",
                 resultText(result)
             )
-            assertEquals(
-                buildJsonObject {
-                    put("status", 200)
-                    if (isPlainText) put("plainText", true)
-                },
-                result.details
-            )
+            assertEquals(0, (result.details as JsonObject).int("charCount"))
         }
     }
 
     @Test
     fun `execute preserves whitespace-only literal content`() = runBlocking {
         page =
-            PageContent.Text("https://example.com/final", null, " \t\r\n", 200, isPlainText = true)
+            PageContent.Text("https://example.com/final", null, " \t\r\n", 200, TextFormat.PLAIN)
         val result = tool.execute("call-1", args("https://example.com/")) {}
         assertEquals("Source: https://example.com/final\n\n \t\r\n", resultText(result))
+        assertEquals(0, (result.details as JsonObject).int("charCount"))
     }
 
     @Test
     fun `execute truncates both oversized markdown and plain text bodies`() = runBlocking {
         val prefix = "  " + "x".repeat(49_997) + "\t"
-        for (isPlainText in listOf(false, true)) {
+        for (format in TextFormat.entries) {
             page =
-                PageContent.Text("https://example.com/", null, prefix + "omitted", 200, isPlainText)
-            val text = resultText(tool.execute("call-1", args("https://example.com/")) {})
+                PageContent.Text("https://example.com/", null, prefix + "omitted", 200, format)
+            val result = tool.execute("call-1", args("https://example.com/")) {}
+            val text = resultText(result)
+            assertEquals(MAX_CONTENT_CHARS, (result.details as JsonObject).int("charCount"))
             assertEquals("Source: https://example.com/\n\n$prefix\n\n[Content truncated]", text)
         }
     }
@@ -184,7 +188,7 @@ class WebFetchToolTest {
         assertEquals(203, page.httpStatus)
         assertEquals("Título — “quoted”\nline", page.title)
         assertEquals("# Heading\n\nSome *markdown* with é and \"quotes\"", page.content)
-        assertFalse(page.isPlainText)
+        assertEquals(TextFormat.MARKDOWN, page.format)
     }
 
     @Test

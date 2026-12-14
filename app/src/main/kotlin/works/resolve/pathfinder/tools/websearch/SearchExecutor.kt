@@ -1,5 +1,6 @@
 package works.resolve.pathfinder.tools.websearch
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
 /**
@@ -14,6 +15,7 @@ data class SearchParameter(val name: String, val schema: JsonObject)
  * A provider's answer to one search, already stripped to the fields the
  * web_search result blocks render.
  */
+@Serializable
 data class SearchResult(val title: String, val url: String, val snippet: String?)
 
 /**

@@ -1,8 +1,29 @@
 package works.resolve.pathfinder.tools.webfetch
 
+import okhttp3.HttpUrl
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 
 internal enum class DocumentKind { HTML, TEXT, PDF, IMAGE, UNKNOWN, UNSUPPORTED }
+
+enum class TextFormat { MARKDOWN, PLAIN, PREFORMATTED }
+
+/** Raw file hosts often serve Markdown and source files as text/plain. */
+internal fun textFormat(type: MediaType, url: HttpUrl): TextFormat = when (type.subtype) {
+    "markdown", "x-markdown" -> TextFormat.MARKDOWN
+
+    "plain" -> when (url.pathSegments.last().substringAfterLast('.', "").lowercase()) {
+        "md", "markdown", "mdown" -> TextFormat.MARKDOWN
+
+        "json", "xml", "csv", "yaml", "yml", "toml", "css", "html", "js", "ts", "jsx", "tsx",
+        "kt", "kts", "java", "py", "rb", "go", "rs", "c", "h", "cpp", "cs", "sh", "sql", "swift" ->
+            TextFormat.PREFORMATTED
+
+        else -> TextFormat.PLAIN
+    }
+
+    else -> TextFormat.PREFORMATTED
+}
 
 internal fun classifyContentType(contentType: String?): DocumentKind {
     if (contentType.isNullOrBlank()) return DocumentKind.UNKNOWN

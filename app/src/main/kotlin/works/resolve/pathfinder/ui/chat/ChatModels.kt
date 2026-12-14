@@ -55,6 +55,10 @@ sealed interface TranscriptRow {
 @Serializable
 data object ChatNavKey : NavKey
 
+/** Call IDs can repeat. Resolve the row in the transcript instead of saving its payload. */
+@Serializable
+data class ToolResultNavKey(val rowId: String) : NavKey
+
 @Serializable
 data object SettingsNavKey : NavKey
 

@@ -4,12 +4,14 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import works.resolve.pathfinder.agent.AgentTool
 import works.resolve.pathfinder.agent.AgentToolResult
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.utils.MAX_PROVIDER_ERROR_BODY_CHARS
+import works.resolve.pathfinder.ai.utils.lenientJson
 import works.resolve.pathfinder.ai.utils.str
 import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 import works.resolve.pathfinder.ai.utils.truncateErrorText
@@ -69,16 +71,14 @@ class WebSearchTool(
             )
         }
 
+        val details = buildJsonObject { put("results", lenientJson.encodeToJsonElement(results)) }
         if (results.isEmpty()) {
             return AgentToolResult(
                 content = listOf(TextContent("No results found for \"$query\".")),
-                details = buildJsonObject { put("resultCount", 0) }
+                details = details
             )
         }
 
-        // web_fetch's block shape — title, source, body — so a result page
-        // spans many lines and the transcript's generic preview cap collapses
-        // and expands search rows exactly like fetch rows.
         val blocks = results.map { result ->
             buildString {
                 append("## ").appendLine(result.title)
@@ -94,7 +94,7 @@ class WebSearchTool(
 
         return AgentToolResult(
             content = listOf(TextContent(blocks.joinToString("\n\n"))),
-            details = buildJsonObject { put("resultCount", results.size) }
+            details = details
         )
     }
 

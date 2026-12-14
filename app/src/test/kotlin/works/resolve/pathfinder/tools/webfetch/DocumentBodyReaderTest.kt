@@ -55,7 +55,7 @@ class DocumentBodyReaderTest {
         val result = reader().read(url("/start"), DocumentKind.TEXT)
 
         assertEquals(
-            PageContent.Text(url("/final.txt"), null, text, 203, isPlainText = true),
+            PageContent.Text(url("/final.txt"), null, text, 203, TextFormat.PLAIN),
             result
         )
         for (path in listOf("/start", "/final.txt")) {
@@ -114,6 +114,25 @@ class DocumentBodyReaderTest {
     }
 
     @Test
+    fun `text rendering follows the final response type with a filename hint only for plain text`() =
+        runTest {
+            for ((path, type, expected) in listOf(
+                Triple("/doc", "text/markdown; charset=utf-8", TextFormat.MARKDOWN),
+                Triple("/README.MD?raw=true", "text/plain", TextFormat.MARKDOWN),
+                Triple("/doc.txt", "text/plain", TextFormat.PLAIN),
+                Triple("/Main.kt", "text/plain", TextFormat.PREFORMATTED),
+                Triple("/doc.md", "application/problem+json", TextFormat.PREFORMATTED),
+                Triple("/doc.md", "text/javascript", TextFormat.PREFORMATTED)
+            )) {
+                server.enqueue(redirectTo(path))
+                server.enqueue(document(type, "# Title"))
+                val result = assertIs<PageContent.Text>(reader().read(url(), DocumentKind.TEXT))
+                assertEquals(expected, result.format, path)
+                assertEquals("# Title", result.content)
+            }
+        }
+
+    @Test
     fun `JSON is returned literally with at most one code unit beyond the output budget`() =
         runTest {
             val prefix = "  [\"" + "€".repeat(MAX_CONTENT_CHARS)
@@ -122,7 +141,7 @@ class DocumentBodyReaderTest {
             val result = assertIs<PageContent.Text>(reader().read(url(), DocumentKind.TEXT))
 
             assertEquals(prefix.take(MAX_CONTENT_CHARS + 1), result.content)
-            assertTrue(result.isPlainText)
+            assertEquals(TextFormat.PREFORMATTED, result.format)
         }
 
     @Test
@@ -132,7 +151,7 @@ class DocumentBodyReaderTest {
         server.enqueue(document("application/rss+xml", xml))
 
         assertEquals(
-            PageContent.Text(url(), null, xml, 200, isPlainText = true),
+            PageContent.Text(url(), null, xml, 200, TextFormat.PREFORMATTED),
             reader().read(url(), DocumentKind.TEXT)
         )
     }
@@ -217,7 +236,13 @@ class DocumentBodyReaderTest {
         val result = reader.read(url(), DocumentKind.PDF)
 
         assertEquals(
-            PageContent.Text(url("/final.pdf"), null, text.take(MAX_CONTENT_CHARS + 1), 200, true),
+            PageContent.Text(
+                url("/final.pdf"),
+                null,
+                text.take(MAX_CONTENT_CHARS + 1),
+                200,
+                TextFormat.PLAIN
+            ),
             result
         )
         assertTempEmpty()

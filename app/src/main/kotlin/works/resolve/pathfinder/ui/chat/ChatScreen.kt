@@ -302,6 +302,7 @@ fun ChatScreen(
         positionedTreeSessionId = uiState.activeSessionId
     }
 
+    val openTool: (String) -> Unit = { backStack.add(ToolResultNavKey(it)) }
     val pushSettings: () -> Unit = { backStack.add(SettingsNavKey) }
     val pushDefaultModel: () -> Unit = { backStack.add(DefaultModelNavKey) }
     val pushDefaultThinking: () -> Unit = { backStack.add(DefaultThinkingNavKey) }
@@ -320,6 +321,7 @@ fun ChatScreen(
         if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
     }
     val topKey = backStack.lastOrNull() ?: ChatNavKey
+    val tool = (topKey as? ToolResultNavKey)?.let { uiState.toolRow(it) }
     // The provider-family destination's option (chat or search provider),
     // resolved once for the top bar: its name is the title, and once a
     // credential is stored the bar carries the leave action beside it.
@@ -395,6 +397,8 @@ fun ChatScreen(
                                     )
                                 }
                             }
+                        } else if (tool != null) {
+                            { OpenSourceAction(tool) }
                         } else if (topProviderOption?.configured == true) {
                             {
                                 ProviderLeaveAction(
@@ -412,7 +416,7 @@ fun ChatScreen(
                             {}
                         }
                     ChatTopBar(
-                        title = topProviderOption?.name ?: when (topKey) {
+                        title = tool?.readerTitle ?: topProviderOption?.name ?: when (topKey) {
                             SettingsNavKey -> stringResource(R.string.settings_title)
 
                             DefaultModelNavKey -> stringResource(R.string.settings_default_model)
@@ -489,6 +493,7 @@ fun ChatScreen(
                                                 onSelectModel = onSelectModel,
                                                 onSelectThinkingLevel = onSelectThinkingLevel,
                                                 scrollState = chatScrollState,
+                                                onOpenTool = openTool,
                                                 composerModifier = Modifier.focusRequester(
                                                     composerFocus
                                                 )
@@ -525,9 +530,13 @@ fun ChatScreen(
                                         onStop = onStop,
                                         onSelectModel = onSelectModel,
                                         onSelectThinkingLevel = onSelectThinkingLevel,
-                                        scrollState = chatScrollState
+                                        scrollState = chatScrollState,
+                                        onOpenTool = openTool
                                     )
                                 }
+                            }
+                            entry<ToolResultNavKey> { key ->
+                                ToolResultScreen(uiState.toolRow(key))
                             }
                             entry<SettingsNavKey> {
                                 SettingsContent(

@@ -28,8 +28,7 @@ sealed interface PageContent {
         val title: String?,
         val content: String,
         override val httpStatus: Int,
-        /** Selects literal rendering in chat for text and PDF documents. */
-        val isPlainText: Boolean = false
+        val format: TextFormat = TextFormat.MARKDOWN
     ) : PageContent
 
     class Image(override val url: String, override val httpStatus: Int, val image: ImageContent) :
@@ -85,45 +84,49 @@ class WebFetchTool(private val fetcher: PageFetcher) : AgentTool {
         val target = normalizedHttpUrlOrNull(url)
             ?: throw IllegalArgumentException("web_fetch: 'url' must be an absolute http(s) URL")
         val page = fetcher.fetch(target)
-        return AgentToolResult(
-            content = when (page) {
-                is PageContent.Text -> listOf(TextContent(formatContent(page)))
+        return when (page) {
+            is PageContent.Text -> textResult(page)
 
-                is PageContent.Image -> listOf(
-                    TextContent("Source: ${page.url}"),
-                    page.image
-                )
-            },
+            is PageContent.Image -> AgentToolResult(
+                content = listOf(TextContent("Source: ${page.url}"), page.image),
+                details = buildJsonObject {
+                    put("status", page.httpStatus)
+                    put("url", page.url)
+                }
+            )
+        }
+    }
+
+    private fun textResult(page: PageContent.Text): AgentToolResult {
+        val body = page.content.take(MAX_CONTENT_CHARS)
+        val charCount = if (body.isBlank()) 0 else body.codePointCount(0, body.length)
+        val header = buildString {
+            page.title?.let { append("# $it\n\n") }
+            append("Source: ${page.url}\n\n")
+        }
+        val text = when {
+            body.isEmpty() || (page.format == TextFormat.MARKDOWN && charCount == 0) ->
+                "No readable content found at ${page.url}."
+
+            page.content.length > body.length -> header + body + "\n\n[Content truncated]"
+
+            else -> header + body
+        }
+        return AgentToolResult(
+            content = listOf(TextContent(text)),
             details = buildJsonObject {
                 put("status", page.httpStatus)
-                if (page is PageContent.Text && page.isPlainText) put(PLAIN_TEXT_DETAIL, true)
+                put("url", page.url)
+                page.title?.let { put("title", it) }
+                put("format", page.format.name)
+                // The reader can skip the model's header without copying or parsing the body.
+                if (charCount > 0) put("bodyStart", header.length)
+                put("charCount", charCount)
             }
         )
     }
 
-    private fun formatContent(page: PageContent.Text): String {
-        if (page.content.isEmpty() || (!page.isPlainText && page.content.isBlank())) {
-            return "No readable content found at ${page.url}."
-        }
-        return buildString {
-            page.title?.let {
-                append("# ").appendLine(it)
-                appendLine()
-            }
-            appendLine("Source: ${page.url}")
-            appendLine()
-            append(truncate(page.content))
-        }
-    }
-
     companion object {
         const val NAME = "web_fetch"
-        internal const val PLAIN_TEXT_DETAIL = "plainText"
-
-        private fun truncate(text: String): String = if (text.length <= MAX_CONTENT_CHARS) {
-            text
-        } else {
-            text.take(MAX_CONTENT_CHARS) + "\n\n[Content truncated]"
-        }
     }
 }

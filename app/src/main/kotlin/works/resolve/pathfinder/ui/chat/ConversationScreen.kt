@@ -60,6 +60,7 @@ internal fun ChatSurface(
     onSelectModel: (providerId: String, modelId: String) -> Unit,
     onSelectThinkingLevel: (ModelThinkingLevel) -> Unit,
     scrollState: ScrollState,
+    onOpenTool: (String) -> Unit,
     composerModifier: Modifier = Modifier
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -67,6 +68,7 @@ internal fun ChatSurface(
             uiState = uiState,
             streamingState = streamingState,
             scrollState = scrollState,
+            onOpenTool = onOpenTool,
             modifier = Modifier.weight(1f)
         )
         Column {

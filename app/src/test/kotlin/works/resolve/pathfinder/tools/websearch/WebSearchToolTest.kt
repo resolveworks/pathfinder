@@ -20,6 +20,8 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ToolCall
+import works.resolve.pathfinder.ai.utils.arr
+import works.resolve.pathfinder.ai.utils.string
 import works.resolve.pathfinder.ai.utils.validateToolArguments
 
 class WebSearchToolTest {
@@ -150,7 +152,12 @@ class WebSearchToolTest {
                     "## Third\n\nSource: https://c.example",
                 resultText(result)
             )
-            assertEquals("{\"resultCount\":3}", result.details.toString())
+            val hits = (result.details as JsonObject).arr("results")!!
+            assertEquals(3, hits.size)
+            val first = hits.first() as JsonObject
+            assertEquals("First", first.string("title"))
+            assertEquals("https://a.example", first.string("url"))
+            assertEquals("Desc one", first.string("snippet"))
         }
 
     @Test
@@ -159,6 +166,7 @@ class WebSearchToolTest {
         val result = tool().execute("t1", tool().prepare(args(query = "nothing")), {})
         assertEquals("No results found for \"nothing\".", resultText(result))
         assertFalse(result.isError)
+        assertEquals(0, (result.details as JsonObject).arr("results")?.size)
 
         server.enqueue(MockResponse().setBody("{}"))
         val malformed = assertFailsWith<IllegalStateException> {

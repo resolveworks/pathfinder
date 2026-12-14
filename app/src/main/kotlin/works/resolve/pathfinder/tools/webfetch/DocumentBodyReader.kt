@@ -20,7 +20,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -45,16 +47,18 @@ internal class DocumentBodyReader(
     suspend fun read(url: String, kind: DocumentKind): PageContent = when (kind) {
         DocumentKind.TEXT -> {
             val text = download(url, kind, readBody = ::readText)
-            text.toPageContent(text.payload)
+            text.toPageContent(text.payload, textFormat(text.type, text.url))
         }
 
         DocumentKind.PDF -> {
             val pdf = download(url, kind, discard = { it.delete() }, readBody = ::spoolPdf)
             try {
                 val text =
-                    withTimeoutOrNull(EXTRACT_TIMEOUT_MS) { extractPdf(pdf.url, pdf.payload) }
+                    withTimeoutOrNull(EXTRACT_TIMEOUT_MS) {
+                        extractPdf(pdf.url.toString(), pdf.payload)
+                    }
                         ?: throw WebFetchException("Timed out extracting PDF from ${pdf.url}")
-                pdf.toPageContent(text.take(OUTPUT_LIMIT))
+                pdf.toPageContent(text.take(OUTPUT_LIMIT), TextFormat.PLAIN)
             } finally {
                 pdf.payload.delete()
             }
@@ -62,19 +66,24 @@ internal class DocumentBodyReader(
 
         DocumentKind.IMAGE -> {
             val image = download(url, kind, readBody = ::readImage)
-            PageContent.Image(image.url, image.status, image.payload)
+            PageContent.Image(image.url.toString(), image.status, image.payload)
         }
 
         else -> throw IllegalArgumentException("Only text, PDF, and image bodies can be read")
     }
 
-    private class Download<T>(val url: String, val status: Int, val payload: T) {
-        fun toPageContent(content: String) = PageContent.Text(
-            url = url,
+    private class Download<T>(
+        val url: HttpUrl,
+        val status: Int,
+        val type: MediaType,
+        val payload: T
+    ) {
+        fun toPageContent(content: String, format: TextFormat) = PageContent.Text(
+            url = url.toString(),
             title = null,
             content = content,
             httpStatus = status,
-            isPlainText = true
+            format = format
         )
     }
 
@@ -114,7 +123,12 @@ internal class DocumentBodyReader(
                                 "Expected $kind at $finalUrl (HTTP $status), received $actual"
                             )
                         }
-                        download = Download(finalUrl, status, readBody(it.body, finalUrl))
+                        download = Download(
+                            it.request.url,
+                            status,
+                            checkNotNull(it.body.contentType()),
+                            readBody(it.body, finalUrl)
+                        )
                     }
                 } catch (e: Exception) {
                     download?.let { discard(it.payload) }

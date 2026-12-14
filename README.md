@@ -22,9 +22,11 @@ providers you configure — there is no Pathfinder server in between.
   Exa, or the URL of a SearXNG instance with JSON search enabled. Switching
   search providers applies to subsequent model requests; tool calls for a
   response already in flight stay with the provider advertised for that
-  response. `web_fetch` reads webpages, PDFs, and text documents. It extracts
-  rendered HTML as Markdown and returns text and PDFs as plain text. File
-  reads use a separate HTTP request without WebView cookies.
+  response. `web_fetch` reads webpages, PDFs, text documents, and still images.
+  File reads use a separate HTTP request without WebView cookies. Tap a completed
+  tool call to inspect the results without expanding the conversation. Webpages
+  and Markdown files use the same formatting as replies, while JSON, XML, and
+  source code retain their literal formatting.
 - **Sessions**: stored on device as plain JSONL. Branch any turn into a new
   line of conversation, search across sessions, export or share them.
 - **Runtime**: automatic retries, automatic compaction when a conversation

@@ -90,10 +90,18 @@
 
     <string name="tool_status_failed">Failed</string>
     <string name="tool_status_interrupted">Interrupted</string>
-    <string name="tool_output_expand">Expand tool output</string>
-    <string name="tool_output_collapse">Collapse tool output</string>
-    <string name="tool_output_more_lines">… (%1$d more lines, tap to expand)</string>
-    <string name="tool_summary_http_status">HTTP %1$d</string>
+    <string name="tool_search">Web search</string>
+    <string name="tool_fetch">Web fetch</string>
+    <string name="tool_open_source">Open in browser</string>
+    <string name="tool_no_content">No content</string>
+    <string name="tool_no_results">No results</string>
+    <string name="tool_image">Image</string>
+    <string name="tool_image_error">Could not display image</string>
+    <string name="tool_unavailable">Result unavailable</string>
+    <plurals name="tool_summary_chars">
+        <item quantity="one">%s char</item>
+        <item quantity="other">%s chars</item>
+    </plurals>
     <plurals name="tool_summary_results">
         <item quantity="one">%d result</item>
         <item quantity="other">%d results</item>
