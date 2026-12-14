@@ -1,0 +1,3 @@
+Switching models in a chat now affects only that chat. Saving a new default also switches the active chat to that model and adds it to your shortlist if needed.
+
+Chat no longer shows internal summaries of older messages. SearXNG searches respect your instance’s defaults and ranking. Brave Search no longer retries rate-limit or quota errors automatically.
