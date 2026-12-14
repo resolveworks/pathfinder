@@ -5,7 +5,6 @@ import android.icu.number.Notation
 import android.icu.number.NumberFormatter
 import android.icu.number.Precision
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,6 +22,7 @@ import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,7 +45,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.mikepenz.markdown.model.State
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mikepenz.markdown.model.rememberMarkdownState
 import java.io.IOException
 import java.util.Base64
 import kotlinx.coroutines.Dispatchers
@@ -197,11 +198,13 @@ internal fun ToolResultScreen(row: TranscriptRow.Tool?) {
     }
     CompositionLocalProvider(LocalUriHandler provides links) {
         SelectionContainer {
+            val scroll = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            if (result?.isError == false && results != null) {
+                Column(scroll) { SearchResults(results) }
+                return@SelectionContainer
+            }
             Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
+                modifier = scroll.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 when {
@@ -211,8 +214,6 @@ internal fun ToolResultScreen(row: TranscriptRow.Tool?) {
                         result.content.textContent(),
                         color = MaterialTheme.colorScheme.error
                     )
-
-                    results != null -> SearchResults(results)
 
                     image != null -> FetchedImage(image, row.readerTitle)
 
@@ -227,22 +228,23 @@ internal fun ToolResultScreen(row: TranscriptRow.Tool?) {
 
 @Composable
 private fun SearchResults(results: JsonArray) {
+    if (results.isEmpty()) {
+        Text(stringResource(R.string.tool_no_results), Modifier.padding(16.dp))
+        return
+    }
     val links = LocalUriHandler.current
-    if (results.isEmpty()) Text(stringResource(R.string.tool_no_results))
     for (item in results) {
         val hit = item as? JsonObject ?: continue
         val url = hit.string("url") ?: continue
         val source = url.toHttpUrlOrNull()
-        Column(
-            Modifier.fillMaxWidth().clickable(enabled = source != null) { links.openUri(url) }
+        val snippet = hit.string("snippet")
+        ListItem(
+            onClick = { links.openUri(url) },
+            enabled = source != null,
+            overlineContent = { Text(source?.host ?: url) },
+            supportingContent = snippet?.let { { Text(it) } }
         ) {
-            Text(hit.string("title") ?: url, style = MaterialTheme.typography.titleMedium)
-            Text(
-                source?.host ?: url,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            hit.string("snippet")?.let { Text(it) }
+            Text(hit.string("title") ?: url)
         }
     }
 }
@@ -259,7 +261,10 @@ private fun FetchedDocument(result: ToolResultMessage) {
         Text(it, style = MaterialTheme.typography.titleLarge)
     }
     when (details.string("format")) {
-        TextFormat.MARKDOWN.name -> FetchedMarkdown(body)
+        TextFormat.MARKDOWN.name -> {
+            val state by rememberMarkdownState(body).state.collectAsStateWithLifecycle()
+            TranscriptMarkdown(state)
+        }
 
         TextFormat.PREFORMATTED.name -> Text(
             body,
@@ -275,14 +280,6 @@ internal fun ToolResultMessage.fetchedBody(): String? {
     val start = (details as? JsonObject).int("bodyStart") ?: return null
     val text = (content.firstOrNull() as? TextContent)?.text ?: return null
     return if (start in 0..text.length) text.substring(start) else null
-}
-
-@Composable
-private fun FetchedMarkdown(body: String) {
-    val state by produceState<State?>(null, body) {
-        value = withContext(Dispatchers.Default) { parseTranscriptMarkdown(body) }
-    }
-    state?.let { TranscriptMarkdown(it) } ?: CircularProgressIndicator()
 }
 
 @Composable
