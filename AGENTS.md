@@ -139,8 +139,24 @@ must not be hand-edited.
   state-hoisted composables.
 - `PathfinderApplication` is the manual composition root. Add a DI framework
   only if the dependency graph clearly justifies it.
-- Follow current official Android documentation and prefer stock Material 3
-  behavior and components.
+
+### Framework ownership
+
+Pathfinder decides what to show and what actions mean. Prefer letting Android,
+Compose, Material 3, and the libraries we adopt handle how they work.
+
+- Choose the standard component that matches the interaction before assembling
+  one from lower-level primitives. Prefer its default appearance, sizing,
+  typography, spacing, accessibility, and interaction feedback.
+- Let the framework manage navigation transitions, back gestures, lifecycle,
+  and state restoration. Avoid coordinating the same behavior in app code.
+- Use library APIs for state and processing lifecycles rather than reproducing
+  them in the application.
+- Deviate for concrete application requirements. Keep exceptions narrow and
+  explain non-obvious reasons.
+- Consult current official Android documentation, implementation, and samples.
+  Local source checkouts under `~/Projects/` may be ahead of the dependencies
+  we ship; verify behavior against the shipped versions.
 
 ## Security
 
