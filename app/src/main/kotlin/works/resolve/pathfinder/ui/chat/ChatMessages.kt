@@ -148,7 +148,7 @@ internal fun ConversationContent(
                         when (row) {
                             is TranscriptRow.Compacted -> CompactedDivider()
 
-                            is TranscriptRow.Tool -> ToolCallItem(row, onOpenTool)
+                            is TranscriptRow.Tool -> ToolCallChip(row, onOpenTool)
 
                             is TranscriptRow.Chat -> when (val message = row.message) {
                                 is UserMessage -> UserMessageItem(message)
@@ -636,5 +636,29 @@ private fun ConversationContentThinkingPreview() {
             scrollState = rememberScrollState(),
             onOpenTool = {}
         )
+    }
+}
+
+@Preview(showBackground = true, widthDp = 320, fontScale = 1.3f)
+@Composable
+private fun ToolCallChipsPreview() {
+    val call = ToolCall(
+        id = "fetch",
+        name = WebFetchTool.NAME,
+        arguments = buildJsonObject { put("url", "https://example.com/articles/a-long-page-name") }
+    )
+    val result = ToolResultMessage(
+        call.id,
+        call.name,
+        content = listOf(TextContent("Sample")),
+        details = buildJsonObject { put("charCount", 5) }
+    )
+    PathfinderTheme {
+        Column {
+            ToolCallChip(TranscriptRow.Tool("1", call, running = true)) {}
+            ToolCallChip(TranscriptRow.Tool("2", call, result)) {}
+            ToolCallChip(TranscriptRow.Tool("3", call, result.copy(isError = true))) {}
+            ToolCallChip(TranscriptRow.Tool("4", call, assistantFailure = StopReason.ABORTED)) {}
+        }
     }
 }

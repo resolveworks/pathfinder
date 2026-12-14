@@ -8,6 +8,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -17,11 +18,11 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -29,7 +30,9 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalConfiguration
@@ -81,70 +84,92 @@ internal val TranscriptRow.Tool.headline: String
     } ?: call.name
 
 @Composable
-internal fun ToolCallItem(row: TranscriptRow.Tool, onOpenTool: (String) -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    ListItem(
+internal fun ToolCallChip(row: TranscriptRow.Tool, onOpenTool: (String) -> Unit) {
+    val failure = when {
+        row.assistantFailure == StopReason.ABORTED -> R.string.tool_status_interrupted
+
+        row.assistantFailure == StopReason.ERROR || row.result?.isError == true ->
+            R.string.tool_status_failed
+
+        else -> null
+    }
+    AssistChip(
         onClick = { onOpenTool(row.id) },
         enabled = row.result != null,
-        shapes = ListItemDefaults.shapes(shape = MaterialTheme.shapes.medium),
-        colors = ListItemDefaults.colors(
-            containerColor = colors.surfaceContainerLow,
-            disabledContainerColor = colors.surfaceContainerLow,
-            disabledContentColor = colors.onSurface,
-            disabledLeadingContentColor = colors.onSurfaceVariant
-        ),
-        leadingContent = {
+        leadingIcon = {
+            val size = Modifier.size(AssistChipDefaults.IconSize)
             if (row.call.name == WebSearchTool.NAME) {
-                Icon(Icons.Default.Search, stringResource(R.string.tool_search))
+                Icon(Icons.Default.Search, stringResource(R.string.tool_search), size)
             } else {
-                Icon(painterResource(R.drawable.ic_language), stringResource(R.string.tool_fetch))
+                Icon(
+                    painterResource(R.drawable.ic_language),
+                    stringResource(R.string.tool_fetch),
+                    size
+                )
             }
         },
-        trailingContent = {
-            when {
-                row.running -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-
-                row.assistantFailure == StopReason.ABORTED ->
-                    Text(stringResource(R.string.tool_status_interrupted), color = colors.error)
-
-                row.assistantFailure == StopReason.ERROR || row.result?.isError == true ->
-                    Text(stringResource(R.string.tool_status_failed), color = colors.error)
-
-                row.result != null -> ToolSummary(row.result)
+        label = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    row.headline,
+                    modifier = Modifier.weight(1f, fill = false),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val summary =
+                    failure?.let { stringResource(it) } ?: row.result?.let { toolSummary(it) }
+                if (summary != null) {
+                    Text(
+                        " · $summary",
+                        color = if (failure == null) {
+                            Color.Unspecified
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
+        },
+        trailingIcon = if (row.running) {
+            {
+                CircularProgressIndicator(
+                    Modifier.size(AssistChipDefaults.IconSize),
+                    strokeWidth = 2.dp
+                )
+            }
+        } else {
+            null
         }
-    ) {
-        Text(row.headline, maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
+    )
 }
 
 @Composable
-private fun ToolSummary(result: ToolResultMessage) {
+private fun toolSummary(result: ToolResultMessage): String {
     val details = result.details as? JsonObject
     val count = details.arr("results")?.size
     val chars = details.int("charCount")
-    Text(
-        when {
-            count == 0 -> stringResource(R.string.tool_no_results)
+    return when {
+        count == 0 -> stringResource(R.string.tool_no_results)
 
-            count != null -> pluralStringResource(R.plurals.tool_summary_results, count, count)
+        count != null -> pluralStringResource(R.plurals.tool_summary_results, count, count)
 
-            result.content.any { it is ImageContent } -> stringResource(R.string.tool_image)
+        result.content.any { it is ImageContent } -> stringResource(R.string.tool_image)
 
-            chars == 0 -> stringResource(R.string.tool_no_content)
+        chars == 0 -> stringResource(R.string.tool_no_content)
 
-            chars != null -> {
-                val locale = LocalConfiguration.current.locales[0]
-                val compact = remember(chars, locale) {
-                    NumberFormatter.withLocale(locale).notation(Notation.compactShort())
-                        .precision(Precision.maxFraction(1)).format(chars).toString()
-                }
-                pluralStringResource(R.plurals.tool_summary_chars, chars, compact)
+        chars != null -> {
+            val locale = LocalConfiguration.current.locales[0]
+            val compact = remember(chars, locale) {
+                NumberFormatter.withLocale(locale).notation(Notation.compactShort())
+                    .precision(Precision.maxFraction(1)).format(chars).toString()
             }
-
-            else -> stringResource(R.string.tool_unavailable)
+            pluralStringResource(R.plurals.tool_summary_chars, chars, compact)
         }
-    )
+
+        else -> stringResource(R.string.tool_unavailable)
+    }
 }
 
 @Composable
