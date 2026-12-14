@@ -2,6 +2,7 @@ package works.resolve.pathfinder.ui.chat
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -125,13 +127,13 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
         view.keepScreenOn = uiState.isStreaming
         onDispose { view.keepScreenOn = false }
     }
-    // The chat/tree view selection is presentation state: saveable, owned
-    // here, and hoisted into the stateless ChatScreen.
-    var conversationView by rememberSaveable { mutableStateOf(ConversationView.Chat) }
-    // The initial stack comes from the first collected state (Loading with
-    // startKey = Chat); initialize() soon swaps it via the reset effect in
-    // ChatScreen, so Loading never flashes Chat.
-    val backStack = rememberNavBackStack(uiState.startKey)
+    var conversationView by key(uiState.activeSessionId) {
+        rememberSaveable { mutableStateOf(ConversationView.Chat) }
+    }
+    // Reset only when the ViewModel requests a new root, not on recreation.
+    val backStack = key(uiState.startKey, uiState.navigationEpoch) {
+        rememberNavBackStack(uiState.startKey)
+    }
     ChatScreen(
         uiState = uiState,
         streamingState = viewModel.streamingState,
@@ -178,7 +180,6 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
  * Compose memory: it is never saved across process death, logged, or written
  * to any state that outlives the configuration form.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     uiState: ChatUiState,
@@ -259,15 +260,6 @@ fun ChatScreen(
         }
     }
 
-    // Reset signal from the ViewModel: rebuild the stack to exactly the
-    // current root. A single-entry stack makes NavDisplay's onBack a no-op,
-    // so NeedsConfiguration is a dead end; a bumped epoch (session adopted /
-    // configuration saved) lands back on the root.
-    LaunchedEffect(uiState.startKey, uiState.navigationEpoch) {
-        backStack.clear()
-        backStack.add(uiState.startKey)
-    }
-
     // A login destination is pushed where its flow begins and popped by
     // regular back (which cancels the flow); this only removes an entry
     // whose flow has ended on its own — success, failure, or one that died
@@ -276,11 +268,6 @@ fun ChatScreen(
         if (uiState.authFlow == null && backStack.lastOrNull() is ProviderLoginNavKey) {
             backStack.removeAt(backStack.lastIndex)
         }
-    }
-
-    // A session switch (or init's null -> real id) shows the transcript.
-    LaunchedEffect(uiState.activeSessionId) {
-        onConversationViewChange(ConversationView.Chat)
     }
 
     // The tree opens positioned on the current leaf (pi's tree opens with
@@ -302,16 +289,6 @@ fun ChatScreen(
         positionedTreeSessionId = uiState.activeSessionId
     }
 
-    val openTool: (String) -> Unit = { backStack.add(ToolResultNavKey(it)) }
-    val pushSettings: () -> Unit = { backStack.add(SettingsNavKey) }
-    val pushDefaultModel: () -> Unit = { backStack.add(DefaultModelNavKey) }
-    val pushDefaultThinking: () -> Unit = { backStack.add(DefaultThinkingNavKey) }
-    val pushSystemPrompt: () -> Unit = { backStack.add(SystemPromptNavKey) }
-    val pushProviders: () -> Unit = { backStack.add(ProvidersNavKey) }
-    val pushProviderAuth: (String) -> Unit = { backStack.add(ProviderAuthNavKey(it)) }
-    val pushProviderApiKeyForm: (String) -> Unit = { backStack.add(ProviderApiKeyNavKey(it)) }
-    val pushSearchProviders: () -> Unit = { backStack.add(SearchProvidersNavKey) }
-    val pushSearchProviderAuth: (String) -> Unit = { backStack.add(SearchProviderAuthNavKey(it)) }
     val popBackStack: () -> Unit = {
         // Popping the login destination cancels its flow: a login must
         // never outlive the screen it belongs to.
@@ -320,27 +297,260 @@ fun ChatScreen(
         }
         if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
     }
-    val topKey = backStack.lastOrNull() ?: ChatNavKey
-    val tool = (topKey as? ToolResultNavKey)?.let { uiState.toolRow(it) }
-    // The provider-family destination's option (chat or search provider),
-    // resolved once for the top bar: its name is the title, and once a
-    // credential is stored the bar carries the leave action beside it.
-    val topProviderOption = when (topKey) {
-        is SearchProviderAuthNavKey ->
-            uiState.searchProviderOptions.firstOrNull { it.id == topKey.providerId }
+    val chatRoot = backStack.lastOrNull() == ChatNavKey && uiState.status == ChatStatus.Ready
+    val openProviders: () -> Unit = { backStack.add(ProvidersNavKey) }
 
-        else -> providerNavKeyId(topKey)?.let { providerId ->
-            uiState.providerOptions.firstOrNull { it.id == providerId }
-        }
-    }
-    val chatRoot = topKey == ChatNavKey && uiState.status == ChatStatus.Ready
-    val openDrawer: () -> Unit = { scope.launch { drawerState.open() } }
-
-    // System back on the tree view returns to the transcript instead of
-    // leaving the Chat root (BackHandler wins over Nav3's onBack while
-    // enabled).
+    // The tree is a view of the root, not a separate destination.
     BackHandler(enabled = chatRoot && conversationView == ConversationView.Tree) {
         onConversationViewChange(ConversationView.Chat)
+    }
+
+    val destinations = entryProvider<NavKey> {
+        entry<ChatNavKey> {
+            val ready = uiState.status == ChatStatus.Ready
+            DestinationScaffold(
+                title = stringResource(R.string.session_title),
+                onOpenDrawer = if (ready) {
+                    { scope.launch { drawerState.open() } }
+                } else {
+                    null
+                },
+                actions = {
+                    if (ready) {
+                        ConversationViewToggle(
+                            view = conversationView,
+                            onViewChange = onConversationViewChange
+                        )
+                        IconButton(onClick = onShareSession) {
+                            Icon(
+                                Icons.Outlined.Share,
+                                stringResource(R.string.action_share_session)
+                            )
+                        }
+                    }
+                }
+            ) {
+                if (uiState.status == ChatStatus.Failed) {
+                    FailedContent(
+                        error = uiState.error ?: UiString(R.string.error_generic),
+                        onOpenProviders = openProviders
+                    )
+                    return@DestinationScaffold
+                }
+                when (conversationView) {
+                    ConversationView.Chat -> {
+                        val composerFocus = remember { FocusRequester() }
+                        val focusRequest = pendingComposerFocus?.takeIf {
+                            chatRoot && it == uiState.activeSessionId &&
+                                drawerState.isClosed &&
+                                !drawerState.isAnimationRunning
+                        }
+                        LaunchedEffect(focusRequest) {
+                            if (focusRequest != null) {
+                                pendingComposerFocus = null
+                                composerFocus.requestFocus()
+                            }
+                        }
+                        ChatSurface(
+                            uiState = uiState,
+                            streamingState = streamingState,
+                            onDraftChange = onDraftChange,
+                            onSend = sendAndFollow,
+                            onStop = onStop,
+                            onSelectModel = onSelectModel,
+                            onSelectThinkingLevel = onSelectThinkingLevel,
+                            scrollState = chatScrollState,
+                            onOpenTool = { backStack.add(ToolResultNavKey(it)) },
+                            composerModifier = Modifier.focusRequester(composerFocus)
+                        )
+                    }
+
+                    ConversationView.Tree -> TreePanel(
+                        rows = uiState.treeRows,
+                        filter = uiState.treeFilter,
+                        onFilterChange = onTreeFilterChange,
+                        onNavigate = { entryId ->
+                            onNavigateTreeEntry(entryId)
+                            // Return to the transcript even if navigation is rejected.
+                            scope.launch {
+                                chatScrollState.scrollTo(chatScrollState.maxValue)
+                            }
+                            onConversationViewChange(ConversationView.Chat)
+                        },
+                        listState = treeListState,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        }
+        entry<ToolResultNavKey> { key ->
+            val row = uiState.toolRow(key)
+            DestinationScaffold(
+                title = row?.readerTitle ?: stringResource(R.string.session_title),
+                onBack = popBackStack,
+                actions = { if (row != null) OpenSourceAction(row) }
+            ) {
+                ToolResultScreen(row)
+            }
+        }
+        entry<SettingsNavKey> { key ->
+            DestinationScaffold(
+                title = stringResource(R.string.settings_title),
+                onBack = popBackStack.takeUnless { key == uiState.startKey }
+            ) {
+                SettingsContent(
+                    defaultModel = uiState.defaultModel,
+                    defaultThinkingLevel = uiState.defaultThinkingLevel,
+                    showDefaultThinkingRow = uiState.availableThinkingLevels.isNotEmpty(),
+                    showThinking = uiState.showThinking,
+                    customPrompt = uiState.customPrompt,
+                    onOpenDefaultModel = { backStack.add(DefaultModelNavKey) },
+                    onOpenDefaultThinking = { backStack.add(DefaultThinkingNavKey) },
+                    onOpenProviders = openProviders,
+                    onOpenSearchProviders = { backStack.add(SearchProvidersNavKey) },
+                    onOpenSystemPrompt = { backStack.add(SystemPromptNavKey) },
+                    onToggleShowThinking = onToggleShowThinking
+                )
+            }
+        }
+        entry<SystemPromptNavKey> {
+            DestinationScaffold(
+                title = stringResource(R.string.settings_system_prompt),
+                onBack = popBackStack
+            ) {
+                SystemPromptContent(
+                    customPrompt = uiState.customPrompt,
+                    defaultSystemPrompt = uiState.defaultSystemPrompt,
+                    onCustomPromptChange = onCustomPromptChange
+                )
+            }
+        }
+        entry<DefaultModelNavKey> {
+            DestinationScaffold(
+                title = stringResource(R.string.settings_default_model),
+                onBack = popBackStack
+            ) {
+                DefaultModelContent(
+                    modelOptions = uiState.modelOptions,
+                    defaultModel = uiState.defaultModel,
+                    onSetDefault = onSetStartupDefault,
+                    onOpenProviders = openProviders
+                )
+            }
+        }
+        entry<DefaultThinkingNavKey> {
+            DestinationScaffold(
+                title = stringResource(R.string.settings_default_thinking),
+                onBack = popBackStack
+            ) {
+                DefaultThinkingLevelContent(
+                    availableLevels = uiState.availableThinkingLevels,
+                    defaultLevel = uiState.defaultThinkingLevel,
+                    onSetDefault = onSetDefaultThinkingLevel
+                )
+            }
+        }
+        entry<ProvidersNavKey> { key ->
+            DestinationScaffold(
+                title = stringResource(R.string.providers_title),
+                onBack = popBackStack.takeUnless { key == uiState.startKey }
+            ) {
+                ProvidersContent(
+                    providerOptions = uiState.providerOptions,
+                    onRefresh = onRefreshProviderStatus,
+                    onOpenProvider = { backStack.add(ProviderAuthNavKey(it)) }
+                )
+            }
+        }
+        entry<SearchProvidersNavKey> {
+            DestinationScaffold(
+                title = stringResource(R.string.search_providers_title),
+                onBack = popBackStack
+            ) {
+                SearchProvidersContent(
+                    providerOptions = uiState.searchProviderOptions,
+                    activeProviderId = uiState.activeSearchProviderId,
+                    onSetActive = onSetActiveSearchProvider,
+                    onRefresh = onRefreshSearchProviderStatus,
+                    onOpenProvider = { backStack.add(SearchProviderAuthNavKey(it)) }
+                )
+            }
+        }
+        entry<SearchProviderAuthNavKey> { key ->
+            ProviderDestination(
+                provider = uiState.searchProviderOptions.find { it.id == key.providerId },
+                onBack = popBackStack,
+                onRemove = onRemoveSearchProviderCredential
+            ) { option ->
+                if (option.configured) {
+                    StoredProviderContent(provider = option)
+                } else {
+                    ProviderAuthContent(
+                        prompts = searchAuthPrompts(key.providerId),
+                        onSave = { apiKeyInput, _ ->
+                            onSaveSearchProviderCredential(key.providerId, apiKeyInput)
+                        },
+                        onClose = popBackStack
+                    )
+                }
+            }
+        }
+        entry<ProviderAuthNavKey> { key ->
+            ProviderDestination(
+                provider = uiState.providerOptions.find { it.id == key.providerId },
+                onBack = popBackStack,
+                onRemove = onRemoveProviderCredential
+            ) { option ->
+                ProviderAuthScreen(
+                    provider = option,
+                    methods = authMethods(key.providerId),
+                    modelOptions = uiState.modelOptions,
+                    scopedModelKeys = uiState.scopedModelKeys,
+                    onToggleModelScope = onToggleModelScope,
+                    onOpenApiKeyForm = {
+                        backStack.add(ProviderApiKeyNavKey(key.providerId))
+                    },
+                    onBeginLogin = { method ->
+                        if (onBeginProviderAuthLogin(key.providerId, method)) {
+                            backStack.add(ProviderLoginNavKey(key.providerId))
+                        }
+                    }
+                )
+            }
+        }
+        entry<ProviderApiKeyNavKey> { key ->
+            ProviderDestination(
+                provider = uiState.providerOptions.find { it.id == key.providerId },
+                onBack = popBackStack,
+                onRemove = onRemoveProviderCredential
+            ) { option ->
+                // Keep typed input until the save succeeds, including on retry.
+                LaunchedEffect(option.configured) {
+                    if (option.configured && backStack.lastOrNull() == key) {
+                        popBackStack()
+                    }
+                }
+                ProviderAuthContent(
+                    prompts = authPrompts(key.providerId),
+                    onSave = { apiKeyInput, envInputs ->
+                        onSaveProviderCredential(key.providerId, apiKeyInput, envInputs)
+                    },
+                    onClose = popBackStack
+                )
+            }
+        }
+        entry<ProviderLoginNavKey> { key ->
+            ProviderDestination(
+                provider = uiState.providerOptions.find { it.id == key.providerId },
+                onBack = popBackStack,
+                onRemove = onRemoveProviderCredential
+            ) {
+                val flow = uiState.authFlow
+                if (flow != null && flow.providerId == key.providerId) {
+                    ProviderLoginScreen(flow = flow, onSubmit = onSubmitAuthPrompt)
+                }
+            }
+        }
     }
 
     ModalNavigationDrawer(
@@ -369,319 +579,46 @@ fun ChatScreen(
                 },
                 onOpenSettings = {
                     scope.launch { drawerState.close() }
-                    pushSettings()
+                    backStack.add(SettingsNavKey)
                 }
             )
         }
     ) {
-        Scaffold(
-            topBar = {
-                if (uiState.status != ChatStatus.Loading) {
-                    val canPop = backStack.size > 1
-                    // A configured provider carries its leave action in the
-                    // bar, beside its name; the page itself keeps only its
-                    // content surfaces.
-                    val topBarActions: @Composable RowScope.() -> Unit =
-                        if (chatRoot) {
-                            {
-                                ConversationViewToggle(
-                                    view = conversationView,
-                                    onViewChange = onConversationViewChange
-                                )
-                                IconButton(onClick = onShareSession) {
-                                    Icon(
-                                        Icons.Outlined.Share,
-                                        contentDescription = stringResource(
-                                            R.string.action_share_session
-                                        )
-                                    )
-                                }
-                            }
-                        } else if (tool != null) {
-                            { OpenSourceAction(tool) }
-                        } else if (topProviderOption?.configured == true) {
-                            {
-                                ProviderLeaveAction(
-                                    provider = topProviderOption,
-                                    onRemove = {
-                                        if (topKey is SearchProviderAuthNavKey) {
-                                            onRemoveSearchProviderCredential(topProviderOption.id)
-                                        } else {
-                                            onRemoveProviderCredential(topProviderOption.id)
-                                        }
-                                    }
-                                )
-                            }
-                        } else {
-                            {}
-                        }
-                    ChatTopBar(
-                        title = tool?.readerTitle ?: topProviderOption?.name ?: when (topKey) {
-                            SettingsNavKey -> stringResource(R.string.settings_title)
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+            if (uiState.status == ChatStatus.Loading) {
+                LoadingContent()
+            } else {
+                NavDisplay(
+                    backStack = backStack,
+                    onBack = popBackStack,
+                    entryProvider = destinations
+                )
+            }
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.align(Alignment.BottomCenter).safeDrawingPadding()
+            )
+        }
+    }
+}
 
-                            DefaultModelNavKey -> stringResource(R.string.settings_default_model)
-
-                            DefaultThinkingNavKey -> stringResource(
-                                R.string.settings_default_thinking
-                            )
-
-                            SystemPromptNavKey -> stringResource(R.string.settings_system_prompt)
-
-                            ProvidersNavKey -> stringResource(R.string.providers_title)
-
-                            SearchProvidersNavKey -> stringResource(R.string.search_providers_title)
-
-                            is SearchProviderAuthNavKey ->
-                                stringResource(R.string.search_providers_title)
-
-                            else -> stringResource(R.string.session_title)
-                        },
-                        // The drawer belongs to the Chat root (on both its
-                        // views); nested destinations navigate up instead. A
-                        // forced root (unconfigured app) is a dead end: no Up
-                        // arrow.
-                        onOpenDrawer = if (chatRoot) openDrawer else null,
-                        onBack = if (canPop) popBackStack else null,
-                        actions = topBarActions
-                    )
-                }
-            },
-            snackbarHost = { SnackbarHost(snackbarHostState) }
-        ) { contentPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(contentPadding)
-                    .consumeWindowInsets(contentPadding)
-            ) {
-                when {
-                    uiState.status == ChatStatus.Loading -> LoadingContent()
-
-                    // Any settings-family destination pushed on top of a
-                    // failed init replaces the error surface; popping returns.
-                    uiState.status == ChatStatus.Failed && topKey == ChatNavKey -> FailedContent(
-                        error = uiState.error ?: UiString(R.string.error_generic),
-                        onOpenProviders = pushProviders
-                    )
-
-                    else -> NavDisplay(
-                        backStack = backStack,
-                        onBack = popBackStack,
-                        entryProvider = entryProvider {
-                            entry<ChatNavKey> {
-                                if (chatRoot) {
-                                    when (conversationView) {
-                                        ConversationView.Chat -> {
-                                            val composerFocus = remember { FocusRequester() }
-                                            val focusRequest = pendingComposerFocus?.takeIf {
-                                                it == uiState.activeSessionId &&
-                                                    drawerState.isClosed &&
-                                                    !drawerState.isAnimationRunning
-                                            }
-                                            LaunchedEffect(focusRequest) {
-                                                if (focusRequest != null) {
-                                                    pendingComposerFocus = null
-                                                    composerFocus.requestFocus()
-                                                }
-                                            }
-                                            ChatSurface(
-                                                uiState = uiState,
-                                                streamingState = streamingState,
-                                                onDraftChange = onDraftChange,
-                                                onSend = sendAndFollow,
-                                                onStop = onStop,
-                                                onSelectModel = onSelectModel,
-                                                onSelectThinkingLevel = onSelectThinkingLevel,
-                                                scrollState = chatScrollState,
-                                                onOpenTool = openTool,
-                                                composerModifier = Modifier.focusRequester(
-                                                    composerFocus
-                                                )
-                                            )
-                                        }
-
-                                        ConversationView.Tree -> TreePanel(
-                                            rows = uiState.treeRows,
-                                            filter = uiState.treeFilter,
-                                            onFilterChange = onTreeFilterChange,
-                                            onNavigate = { entryId ->
-                                                onNavigateTreeEntry(entryId)
-                                                // pi's tree selector closes on
-                                                // selection (even when navigation
-                                                // is rejected): return to the
-                                                // transcript.
-                                                scope.launch {
-                                                    chatScrollState.scrollTo(
-                                                        chatScrollState.maxValue
-                                                    )
-                                                }
-                                                onConversationViewChange(ConversationView.Chat)
-                                            },
-                                            listState = treeListState,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                    }
-                                } else {
-                                    ChatSurface(
-                                        uiState = uiState,
-                                        streamingState = streamingState,
-                                        onDraftChange = onDraftChange,
-                                        onSend = sendAndFollow,
-                                        onStop = onStop,
-                                        onSelectModel = onSelectModel,
-                                        onSelectThinkingLevel = onSelectThinkingLevel,
-                                        scrollState = chatScrollState,
-                                        onOpenTool = openTool
-                                    )
-                                }
-                            }
-                            entry<ToolResultNavKey> { key ->
-                                ToolResultScreen(uiState.toolRow(key))
-                            }
-                            entry<SettingsNavKey> {
-                                SettingsContent(
-                                    defaultModel = uiState.defaultModel,
-                                    defaultThinkingLevel = uiState.defaultThinkingLevel,
-                                    showDefaultThinkingRow =
-                                        uiState.availableThinkingLevels.isNotEmpty(),
-                                    showThinking = uiState.showThinking,
-                                    customPrompt = uiState.customPrompt,
-                                    onOpenDefaultModel = pushDefaultModel,
-                                    onOpenDefaultThinking = pushDefaultThinking,
-                                    onOpenProviders = pushProviders,
-                                    onOpenSearchProviders = pushSearchProviders,
-                                    onOpenSystemPrompt = pushSystemPrompt,
-                                    onToggleShowThinking = onToggleShowThinking
-                                )
-                            }
-                            entry<SystemPromptNavKey> {
-                                SystemPromptContent(
-                                    customPrompt = uiState.customPrompt,
-                                    defaultSystemPrompt = uiState.defaultSystemPrompt,
-                                    onCustomPromptChange = onCustomPromptChange
-                                )
-                            }
-                            entry<DefaultModelNavKey> {
-                                DefaultModelContent(
-                                    modelOptions = uiState.modelOptions,
-                                    defaultModel = uiState.defaultModel,
-                                    onSetDefault = onSetStartupDefault,
-                                    onOpenProviders = pushProviders
-                                )
-                            }
-                            entry<DefaultThinkingNavKey> {
-                                DefaultThinkingLevelContent(
-                                    availableLevels = uiState.availableThinkingLevels,
-                                    defaultLevel = uiState.defaultThinkingLevel,
-                                    onSetDefault = onSetDefaultThinkingLevel
-                                )
-                            }
-                            entry<ProvidersNavKey> {
-                                ProvidersContent(
-                                    providerOptions = uiState.providerOptions,
-                                    onRefresh = onRefreshProviderStatus,
-                                    onOpenProvider = pushProviderAuth
-                                )
-                            }
-                            entry<SearchProvidersNavKey> {
-                                SearchProvidersContent(
-                                    providerOptions = uiState.searchProviderOptions,
-                                    activeProviderId = uiState.activeSearchProviderId,
-                                    onSetActive = onSetActiveSearchProvider,
-                                    onRefresh = onRefreshSearchProviderStatus,
-                                    onOpenProvider = pushSearchProviderAuth
-                                )
-                            }
-                            entry<SearchProviderAuthNavKey> { key ->
-                                val option = uiState.searchProviderOptions
-                                    .firstOrNull { it.id == key.providerId }
-                                if (option != null) {
-                                    // Search providers offer a single
-                                    // credential form — an API key, or
-                                    // SearXNG's instance URL — so the page is
-                                    // that form while unconfigured and the
-                                    // stored state once saved (env inputs are
-                                    // not forwarded).
-                                    if (option.configured) {
-                                        StoredProviderContent(provider = option)
-                                    } else {
-                                        ProviderAuthContent(
-                                            prompts = searchAuthPrompts(key.providerId),
-                                            onSave = { apiKeyInput, _ ->
-                                                onSaveSearchProviderCredential(
-                                                    key.providerId,
-                                                    apiKeyInput
-                                                )
-                                            },
-                                            onClose = popBackStack
-                                        )
-                                    }
-                                }
-                            }
-                            entry<ProviderAuthNavKey> { key ->
-                                val option = uiState.providerOptions
-                                    .firstOrNull { it.id == key.providerId }
-                                if (option != null) {
-                                    ProviderAuthScreen(
-                                        provider = option,
-                                        methods = authMethods(key.providerId),
-                                        modelOptions = uiState.modelOptions,
-                                        scopedModelKeys = uiState.scopedModelKeys,
-                                        onToggleModelScope = onToggleModelScope,
-                                        onOpenApiKeyForm = {
-                                            pushProviderApiKeyForm(key.providerId)
-                                        },
-                                        onBeginLogin = { method ->
-                                            if (onBeginProviderAuthLogin(key.providerId, method)) {
-                                                backStack.add(ProviderLoginNavKey(key.providerId))
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-                            entry<ProviderApiKeyNavKey> { key ->
-                                val option = uiState.providerOptions
-                                    .firstOrNull { it.id == key.providerId }
-                                if (option != null) {
-                                    // The form finishes itself once the save is
-                                    // confirmed — the provider flipping to
-                                    // configured — so a failed save keeps the
-                                    // typed inputs for correction; a restored
-                                    // entry whose credential already persisted
-                                    // pops the same way.
-                                    LaunchedEffect(option.configured) {
-                                        if (option.configured && backStack.lastOrNull() == key) {
-                                            backStack.removeAt(backStack.lastIndex)
-                                        }
-                                    }
-                                    ProviderAuthContent(
-                                        prompts = authPrompts(key.providerId),
-                                        onSave = { apiKeyInput, envInputs ->
-                                            onSaveProviderCredential(
-                                                key.providerId,
-                                                apiKeyInput,
-                                                envInputs
-                                            )
-                                        },
-                                        onClose = popBackStack
-                                    )
-                                }
-                            }
-                            entry<ProviderLoginNavKey> { key ->
-                                uiState.authFlow
-                                    ?.takeIf { it.providerId == key.providerId }
-                                    ?.let { flow ->
-                                        ProviderLoginScreen(
-                                            flow = flow,
-                                            onSubmit = onSubmitAuthPrompt
-                                        )
-                                    }
-                            }
-                        }
-                    )
-                }
+@Composable
+private fun ProviderDestination(
+    provider: ProviderOption?,
+    onBack: () -> Unit,
+    onRemove: (String) -> Unit,
+    content: @Composable (ProviderOption) -> Unit
+) {
+    DestinationScaffold(
+        title = provider?.name ?: stringResource(R.string.providers_title),
+        onBack = onBack,
+        actions = {
+            if (provider?.configured == true) {
+                ProviderLeaveAction(provider, onRemove = { onRemove(provider.id) })
             }
         }
+    ) {
+        if (provider != null) content(provider)
     }
 }
 
@@ -796,39 +733,48 @@ private fun ChatDrawerContent(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ChatTopBar(
+private fun DestinationScaffold(
     title: String,
-    onOpenDrawer: (() -> Unit)?,
-    onBack: (() -> Unit)?,
-    actions: @Composable RowScope.() -> Unit = {}
+    onBack: (() -> Unit)? = null,
+    onOpenDrawer: (() -> Unit)? = null,
+    actions: @Composable RowScope.() -> Unit = {},
+    content: @Composable () -> Unit
 ) {
-    TopAppBar(
-        title = {
-            Text(
-                title,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        },
-        navigationIcon = {
-            when {
-                onOpenDrawer != null -> IconButton(onClick = onOpenDrawer) {
-                    Icon(
-                        Icons.Default.Menu,
-                        contentDescription = stringResource(R.string.action_menu)
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                }
+                },
+                navigationIcon = {
+                    when {
+                        onOpenDrawer != null -> IconButton(onClick = onOpenDrawer) {
+                            Icon(
+                                Icons.Default.Menu,
+                                contentDescription = stringResource(R.string.action_menu)
+                            )
+                        }
 
-                onBack != null -> IconButton(onClick = onBack) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = stringResource(R.string.action_back)
-                    )
-                }
-            }
-        },
-        actions = actions
-    )
+                        onBack != null -> IconButton(onClick = onBack) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.action_back)
+                            )
+                        }
+                    }
+                },
+                actions = actions
+            )
+        }
+    ) { padding ->
+        Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+            content()
+        }
+    }
 }
 
 /**
@@ -861,14 +807,6 @@ private fun ConversationViewToggle(
             )
         }
     }
-}
-
-/** The provider id of a provider-family destination key, or null for other roots. */
-private fun providerNavKeyId(key: NavKey): String? = when (key) {
-    is ProviderAuthNavKey -> key.providerId
-    is ProviderApiKeyNavKey -> key.providerId
-    is ProviderLoginNavKey -> key.providerId
-    else -> null
 }
 
 @Composable
@@ -973,7 +911,7 @@ private fun PreviewChatScreen(
         ChatScreen(
             uiState = uiState,
             streamingState = remember { MutableStateFlow(streaming) },
-            backStack = rememberNavBackStack(startKey).apply { addAll(extraKeys) },
+            backStack = rememberNavBackStack(startKey, *extraKeys.toTypedArray()),
             conversationView = conversationView,
             onConversationViewChange = {},
             onShareSession = {},
