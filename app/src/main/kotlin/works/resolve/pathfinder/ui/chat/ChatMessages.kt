@@ -6,9 +6,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -141,10 +143,11 @@ internal fun ConversationContent(
                     .fillMaxWidth()
                     .defaultMinSize(minHeight = viewportHeight)
                     .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom)
+                verticalArrangement = Arrangement.Bottom
             ) {
-                renderableMessages.forEach { row ->
+                renderableMessages.forEachIndexed { index, row ->
                     key(row.id) {
+                        TurnSpacing(renderableMessages.getOrNull(index - 1), row.isAssistantContent)
                         when (row) {
                             is TranscriptRow.Compacted -> CompactedDivider()
 
@@ -169,6 +172,7 @@ internal fun ConversationContent(
                     }
                 }
                 streaming.streaming?.let { streaming ->
+                    TurnSpacing(renderableMessages.lastOrNull(), isAssistant = true)
                     StreamingAssistantMessageItem(
                         streaming = streaming,
                         showThinking = showThinking
@@ -176,6 +180,17 @@ internal fun ConversationContent(
                 }
             }
         }
+    }
+}
+
+private val TranscriptRow.isAssistantContent: Boolean
+    get() = this is TranscriptRow.Tool ||
+        (this is TranscriptRow.Chat && message is AssistantMessage)
+
+@Composable
+private fun TurnSpacing(previous: TranscriptRow?, isAssistant: Boolean) {
+    if (previous != null && !(previous.isAssistantContent && isAssistant)) {
+        Spacer(Modifier.height(12.dp))
     }
 }
 
@@ -209,7 +224,9 @@ internal fun TranscriptRow.hasRenderableContent(): Boolean = when (this) {
         is AssistantMessage -> message.showsTruncationNotice() ||
             message.errorMessage != null || blocks.isNotEmpty()
 
-        else -> true
+        is UserMessage -> true
+
+        is SystemMessage, is ToolResultMessage -> false
     }
 }
 
@@ -387,10 +404,7 @@ private fun AssistantMessageItem(
 ) {
     val text = remember(message.content) { message.content.textContent() }
     CopyableMessage(text = text, modifier = modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             MarkdownBlocks(blocks, showThinking)
             val notice = if (message.showsTruncationNotice()) {
                 stringResource(R.string.chat_response_truncated)
@@ -449,10 +463,7 @@ private fun CopyableMessage(
 @Composable
 private fun StreamingAssistantMessageItem(streaming: StreamingMessageUi, showThinking: Boolean) {
     SelectionContainer(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             MarkdownBlocks(streaming.blocks, showThinking)
             if (streaming.hasBody || streaming.errorMessage != null) {
                 streaming.tail?.let { tail ->
@@ -653,12 +664,19 @@ private fun ToolCallChipsPreview() {
         content = listOf(TextContent("Sample")),
         details = buildJsonObject { put("charCount", 5) }
     )
+    val messages = listOf(
+        TranscriptRow.Chat("prompt", UserMessage.ofText("Check these pages.")),
+        TranscriptRow.Tool("1", call, running = true),
+        TranscriptRow.Tool("2", call, result),
+        TranscriptRow.Tool("3", call, result.copy(isError = true)),
+        TranscriptRow.Tool("4", call, assistantFailure = StopReason.ABORTED)
+    )
     PathfinderTheme {
-        Column {
-            ToolCallChip(TranscriptRow.Tool("1", call, running = true)) {}
-            ToolCallChip(TranscriptRow.Tool("2", call, result)) {}
-            ToolCallChip(TranscriptRow.Tool("3", call, result.copy(isError = true))) {}
-            ToolCallChip(TranscriptRow.Tool("4", call, assistantFailure = StopReason.ABORTED)) {}
-        }
+        ConversationContent(
+            uiState = ChatUiState(status = ChatStatus.Ready, messages = messages),
+            streamingState = remember { MutableStateFlow(StreamingUiState()) },
+            scrollState = rememberScrollState(),
+            onOpenTool = {}
+        )
     }
 }
