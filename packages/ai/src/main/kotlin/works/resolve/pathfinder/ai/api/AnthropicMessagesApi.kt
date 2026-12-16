@@ -27,6 +27,7 @@ import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.ProviderAuthException
 import works.resolve.pathfinder.ai.ProviderResponse
 import works.resolve.pathfinder.ai.ProviderStreamException
+import works.resolve.pathfinder.ai.SessionResourceCleanup
 import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.StreamOptions
@@ -154,12 +155,7 @@ internal data class AnthropicThreadEntry(
 internal data class PreparedThreadRequest(val sessionId: String, val body: JsonObject)
 
 /**
- * Per-session message-thread continuation state, keyed by the same session id
- * as pi's module-level `threadState`. The instance lives as long as the
- * process-wide [AnthropicMessagesApi] that owns it, so a restored or
- * re-created agent session keeps continuing the thread the server holds.
- * pi frees entries through `registerSessionResourceCleanup`; Android has no
- * session-lifecycle hook here, so the session cap bounds memory instead.
+ * The cap bounds state even for callers that never dispose their sessions.
  * Dropping the least recently updated session is cheap: its thread has most
  * likely expired on the server already (after a few minutes idle), and
  * otherwise its next request just starts a new thread.
@@ -254,6 +250,10 @@ internal class AnthropicMessageThreads {
     /** Turns threads off for the session after the endpoint rejected them. */
     fun disable(sessionId: String) {
         setState(sessionId, Value.Off)
+    }
+
+    fun clear(sessionId: String) {
+        synchronized(lock) { states.remove(sessionId) }
     }
 
     private fun setState(sessionId: String, value: Value) = synchronized(lock) {
@@ -511,9 +511,12 @@ class AnthropicMessagesApi(
     private val transport: HttpStreamingTransport,
     private val retry: ProviderRetry = ProviderRetry(),
     private val clock: Clock = Clock.System
-) : ChatApi {
+) : ChatApi,
+    SessionResourceCleanup {
 
     private val threads = AnthropicMessageThreads()
+
+    override suspend fun cleanupSessionResources(sessionId: String) = threads.clear(sessionId)
 
     fun stream(
         model: Model,

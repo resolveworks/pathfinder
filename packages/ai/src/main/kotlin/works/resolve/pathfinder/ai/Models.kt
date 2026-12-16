@@ -187,6 +187,10 @@ class Models(
 ) {
     private val byId = providers.associateBy { it.id }
 
+    // A session can switch providers. Keep cleanup scoped to this stack, not just its final model.
+    internal val sessionResourceCleanups = byId.values.flatMap { it.apis.values }
+        .filterIsInstance<SessionResourceCleanup>().toSet()
+
     /** pi's in-flight credential writes, including detached OAuth refreshes. */
     private val serverCredentialWrites = ServerCredentialWrites(credentials)
 

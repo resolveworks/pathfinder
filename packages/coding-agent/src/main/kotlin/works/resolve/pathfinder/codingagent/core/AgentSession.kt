@@ -915,7 +915,7 @@ class AgentSession(
             agent.prepareRequest = null
             agent.prepareNextTurnWithContext = null
             agent.toolResultImageProcessor = null
-            cleanupSessionResources(manager.getSessionId())
+            cleanupSessionResources(manager.getSessionId(), models)
         } finally {
             completion.complete(Unit)
         }

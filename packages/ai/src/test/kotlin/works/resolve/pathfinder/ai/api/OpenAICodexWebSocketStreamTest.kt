@@ -34,12 +34,15 @@ import works.resolve.pathfinder.ai.Context
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.ModelCost
 import works.resolve.pathfinder.ai.ModelThinkingLevel
+import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.OpenAiResponsesCompat
+import works.resolve.pathfinder.ai.Provider
 import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.Transport
 import works.resolve.pathfinder.ai.UserMessage
+import works.resolve.pathfinder.ai.cleanupSessionResources
 import works.resolve.pathfinder.ai.providers.CatalogProvider
 import works.resolve.pathfinder.ai.testing.FakeClock
 import works.resolve.pathfinder.ai.testing.FakeTransport
@@ -152,6 +155,20 @@ class OpenAICodexWebSocketStreamTest {
         ws: WebSocketStreamingTransport,
         sessions: OpenAICodexWebSocketSessions = cleanSlate()
     ) = OpenAICodexResponsesApi(http, webSocketTransport = ws, webSocketSessions = sessions)
+
+    private fun registeredModels(api: OpenAICodexResponsesApi) = Models(
+        listOf(
+            Provider(
+                id = model.provider,
+                name = "OpenAI Codex",
+                baseUrl = model.baseUrl,
+                auth = fixedApiKeyAuth(jwt("acc_test")),
+                models = listOf(model),
+                apiId = model.api,
+                api = api
+            )
+        )
+    )
 
     private fun textEvents(responseId: String, text: String = "Hello", endTurn: Boolean? = false) =
         listOf(
@@ -689,6 +706,9 @@ class OpenAICodexWebSocketStreamTest {
             assertEquals(true, stats.websocketFallbackActive)
             assertEquals("WebSocket connect timeout after 50ms", stats.lastWebSocketError)
 
+            cleanupSessionResources("ws-connect-timeout", registeredModels(api))
+            assertEquals(stats, sessions.getOpenAICodexWebSocketDebugStats("ws-connect-timeout"))
+
             api.stream(
                 model,
                 context,
@@ -974,35 +994,56 @@ class OpenAICodexWebSocketStreamTest {
     }
 
     @Test
-    fun `close sessions closes pooled sockets before returning`() = runTest {
+    fun `session cleanup closes only its pooled socket and drops its continuation`() = runTest {
         val sessions = cleanSlate()
         val ws = FakeWebSocketTransport()
         val http = FakeTransport()
-        val api = api(http, ws, sessions)
+        val models = registeredModels(api(http, ws, sessions))
+        var responseCount = 0
         ws.onConnect = { connection ->
-            connection.onSend = { _ -> connection.serverAll(completedOnly("resp_1")) }
+            connection.onSend = { _ -> connection.serverAll(textEvents("resp_${++responseCount}")) }
         }
-        val context = normalizeContext(
-            Context(
-                systemPrompt = "You are a helpful assistant.",
-                messages = listOf(UserMessage.ofText("Say hello"))
-            )
-        )
-        api.stream(
-            model,
-            context,
-            OpenAICodexResponsesOptions(
-                apiKey = jwt("acc_test"),
-                sessionId = "close-session",
-                transport = Transport.WEBSOCKET_CACHED
-            )
-        ).toList()
-        val connection = ws.connections.single()
-        assertTrue(connection.isOpen)
+        val initial = Context(messages = listOf(UserMessage.ofText("Say hello")))
+        fun followUp(reply: AssistantMessage) =
+            initial.copy(messages = initial.messages + reply + UserMessage.ofText("Now finish"))
 
-        sessions.closeOpenAICodexWebSocketSessions("close-session")
+        suspend fun request(sessionId: String, context: Context): AssistantMessage {
+            val events = models.stream(
+                model,
+                context,
+                SimpleStreamOptions(sessionId = sessionId, transport = Transport.WEBSOCKET_CACHED)
+            ).toList()
+            return assertIs<AssistantMessageEvent.Done>(events.last()).message
+        }
 
-        assertFalse(connection.isOpen)
+        try {
+            val firstA = request("session-a", initial)
+            val firstB = request("session-b", initial)
+            assertEquals(2, ws.connections.size)
+            val (socketA, socketB) = ws.connections
+            assertTrue(socketA.isOpen)
+
+            cleanupSessionResources("session-a", models)
+
+            assertFalse(socketA.isOpen)
+            assertTrue(socketB.isOpen)
+            assertEquals(1, sessions.getOpenAICodexWebSocketDebugStats("session-a")?.requests)
+            request("session-b", followUp(firstB))
+            assertEquals(2, ws.connections.size)
+            assertEquals(
+                "resp_2",
+                frameOf(socketB, 1)["previous_response_id"]?.jsonPrimitive?.content
+            )
+
+            request("session-a", followUp(firstA))
+            assertEquals(3, ws.connections.size)
+            val reopened = frameOf(ws.connections.last())
+            assertNull(reopened["previous_response_id"])
+            assertEquals(3, reopened.getValue("input").jsonArray.size)
+            assertTrue(http.requests.isEmpty())
+        } finally {
+            sessions.closeOpenAICodexWebSocketSessions()
+        }
     }
 
     @Test

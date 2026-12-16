@@ -35,6 +35,7 @@ import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.ProviderAuthException
 import works.resolve.pathfinder.ai.ProviderResponse
 import works.resolve.pathfinder.ai.ProviderStreamException
+import works.resolve.pathfinder.ai.SessionResourceCleanup
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.TranscriptContext
 import works.resolve.pathfinder.ai.Transport
@@ -90,9 +91,6 @@ import works.resolve.pathfinder.telemetry.TelemetryContext
  *   preserved without the attached diagnostic). The diagnostics field
  *   itself now exists ([AssistantMessage.diagnostics]) and is populated by
  *   the Anthropic adapter.
- * - pi's Node session-lifecycle cleanup hook has no counterpart; the public
- *   close/reset API ([closeOpenAICodexWebSocketSessions]) plus the pool's
- *   idle TTL and max connection age own cleanup.
  * - AbortSignal aborts map to coroutine cancellation (no ABORTED error
  *   event).
  */
@@ -273,7 +271,11 @@ class OpenAICodexResponsesApi(
     private val webSocketTransport: WebSocketStreamingTransport,
     /** The app-process pool shared by every runtime provider stack. */
     private val webSocketSessions: OpenAICodexWebSocketSessions
-) : ChatApi {
+) : ChatApi,
+    SessionResourceCleanup {
+
+    override suspend fun cleanupSessionResources(sessionId: String) =
+        webSocketSessions.closeOpenAICodexWebSocketSessions(sessionId)
 
     private fun nowMs(): Long = clock.now().toEpochMilliseconds()
 
@@ -1086,16 +1088,8 @@ internal fun mapCodexEvent(
  *
  * Divergences from pi:
  * - pi keeps this state in module-level variables on the single-threaded JS
- *   event loop; here one instance is owned by the app composition root for
- *   the whole process and injected into every runtime provider stack, so a
- *   restored or re-created session keeps its pooled connections and cached
- *   `previous_response_id` continuation. State is guarded by a [Mutex], and
- *   idle expiry uses a timer coroutine instead of `setTimeout` (pi's
- *   `scheduleSessionWebSocketExpiry`).
- * - pi registers cleanup through `registerSessionResourceCleanup` (a Node
- *   session-lifecycle hook with no Android counterpart); the public
- *   [closeOpenAICodexWebSocketSessions] plus the idle TTL / max connection age
- *   own cleanup.
+ *   event loop; here the app injects one pool shared by all runtime provider
+ *   stacks. State is guarded by a [Mutex], and idle expiry uses a timer coroutine.
  * - pi's clock reads `Date.now()`; [clock] is constructor-injected for tests.
  */
 class OpenAICodexWebSocketSessions(val clock: Clock = Clock.System) {

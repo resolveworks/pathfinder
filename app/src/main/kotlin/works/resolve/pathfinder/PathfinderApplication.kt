@@ -81,12 +81,6 @@ class PathfinderApplication : Application() {
         OkHttpWebSocketTransport(client = okHttpClient)
     }
 
-    /**
-     * One Codex WebSocket pool for the app process. Every runtime provider
-     * stack receives this instance, matching pi's module-global session cache
-     * so a restored or re-created session keeps its pooled connections and
-     * `previous_response_id` continuation.
-     */
     val codexWebSocketSessions: OpenAICodexWebSocketSessions by lazy {
         OpenAICodexWebSocketSessions()
     }
