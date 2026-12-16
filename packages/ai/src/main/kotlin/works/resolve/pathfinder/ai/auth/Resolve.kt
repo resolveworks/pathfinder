@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import works.resolve.pathfinder.ai.utils.optionsToString
 import works.resolve.pathfinder.ai.utils.redactedSecret
@@ -154,19 +155,22 @@ internal suspend fun refreshStoredOAuthCredential(
     needsRefresh: (OAuthCredential) -> Boolean
 ): OAuthCredential? {
     val callerContext = currentCoroutineContext()
-    val refreshStarted = AtomicBoolean(false)
+    val waitingForLock = AtomicBoolean(true)
     // Detached from the caller's Job: caller cancellation must not cancel a
     // refresh that has already started.
     val scope = CoroutineScope(callerContext + Job())
     val deferred = scope.async {
         credentials.modify(providerId) { current ->
+            // Stop forwarding cancellation before checking the caller. If the caller
+            // already saw a cancellable lock wait, it must fail this check.
+            waitingForLock.set(false)
+            callerContext.ensureActive()
             // logged out meanwhile
             val currentOAuth = current as? OAuthCredential ?: return@modify null
             if (!needsRefresh(currentOAuth)) {
                 return@modify null // another request refreshed
             }
-            refreshStarted.set(true)
-            val refreshed = try {
+            try {
                 withTimeoutOrNull(DEFAULT_OAUTH_REFRESH_TIMEOUT_MS) {
                     oauth.refresh(currentOAuth)
                 }
@@ -179,15 +183,10 @@ internal suspend fun refreshStoredOAuthCredential(
                     error
                 )
             } ?: throw ModelsError(
-                // pi's refresh signal is AbortSignal.any([caller signal,
-                // timeout]): its timeout surfaces as a TimeoutError cause
-                // under the same "OAuth refresh failed" message as any other
-                // refresh failure.
                 ModelsErrorCode.OAUTH,
                 "OAuth refresh failed for $providerId",
                 TimeoutException("Timed out waiting for ${DEFAULT_OAUTH_REFRESH_TIMEOUT_MS} ms")
             )
-            refreshed
         }
     }
 
@@ -197,9 +196,7 @@ internal suspend fun refreshStoredOAuthCredential(
     } catch (error: ModelsError) {
         throw error
     } catch (error: CancellationException) {
-        // Cancellation before the refresh starts releases the lock wait;
-        // after it starts the detached job completes and persists.
-        if (!refreshStarted.get()) deferred.cancel()
+        if (waitingForLock.get()) deferred.cancel()
         throw error
     } catch (error: Throwable) {
         throw ModelsError(

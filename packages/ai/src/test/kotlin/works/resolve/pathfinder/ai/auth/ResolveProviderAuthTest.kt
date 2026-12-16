@@ -3,11 +3,13 @@ package works.resolve.pathfinder.ai.auth
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -401,40 +403,104 @@ class ResolveProviderAuthTest {
     }
 
     @Test
-    fun `caller cancellation during refresh propagates as cancellation and still persists`() =
+    fun `caller cancellation stops the detached credential lock wait`() = runTest {
+        val waiting = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val store = object : CredentialStore by InMemoryCredentialStore() {
+            override suspend fun modify(
+                providerId: String,
+                update: suspend (current: Credential?) -> Credential?
+            ): Credential? {
+                waiting.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    stopped.complete(Unit)
+                }
+            }
+        }
+        val oauth = StubOAuthAuth(refreshed = OAuthCredential("a2", "r2", nowMs + 60 * 60 * 1000L))
+        val caller = launch { refreshStoredOAuthCredential(store, "openai", oauth) { true } }
+        waiting.await()
+        caller.cancel()
+        withTimeout(1_000) { stopped.await() }
+    }
+
+    @Test
+    fun `caller cancelled before the store hands off to update does not refresh`() = runTest {
+        val store = InMemoryCredentialStore()
+        val expired = OAuthCredential("a", "r", nowMs)
+        store.modify("openai") { expired }
+        val oauth = StubOAuthAuth(refreshed = OAuthCredential("a2", "r2", nowMs + 60 * 60 * 1000L))
+        lateinit var caller: Job
+        val storeView = object : CredentialStore by store {
+            override suspend fun modify(
+                providerId: String,
+                update: suspend (current: Credential?) -> Credential?
+            ): Credential? = store.modify(providerId) { current ->
+                // The caller cannot resume to handle cancellation before update is invoked.
+                caller.cancel()
+                update(current)
+            }
+        }
+        caller = launch {
+            assertFailsWith<CancellationException> {
+                resolveProviderAuth(
+                    provider(oauth = oauth),
+                    storeView,
+                    RecordingAuthContext(),
+                    clock = clock
+                )
+            }
+        }
+        caller.join()
+
+        assertTrue(caller.isCancelled)
+        assertEquals(0, oauth.refreshCalls)
+        assertEquals(expired, store.read("openai"))
+    }
+
+    @Test
+    fun `second caller gets the refresh even when the first caller is cancelled after it starts`() =
         runTest {
             val store = InMemoryCredentialStore()
             store.modify("openai") { OAuthCredential(access = "a", refresh = "r", expires = nowMs) }
             val refreshed = OAuthCredential("a2", "r2", nowMs + 60 * 60 * 1000L)
             val refreshStarted = CompletableDeferred<Unit>()
             val finishRefresh = CompletableDeferred<Unit>()
-            val oauth = object : OAuthAuth by StubOAuthAuth(refreshed = refreshed) {
+            val stub = StubOAuthAuth(refreshed = refreshed)
+            val oauth = object : OAuthAuth by stub {
                 override suspend fun refresh(credential: OAuthCredential): OAuthCredential {
+                    val result = stub.refresh(credential)
                     refreshStarted.complete(Unit)
                     finishRefresh.await()
-                    return refreshed
+                    return result
                 }
+
+                override suspend fun toAuth(credential: OAuthCredential): ModelAuth =
+                    ModelAuth(apiKey = credential.access)
             }
-            val job = launch {
-                try {
-                    resolveProviderAuth(
-                        provider(oauth = oauth),
-                        store,
-                        RecordingAuthContext(),
-                        clock = clock
-                    )
-                } catch (e: ModelsError) {
-                    error("cancellation must not be wrapped: ${e.message}")
+            val provider = provider(oauth = oauth)
+            val context = RecordingAuthContext()
+            val first = launch {
+                assertFailsWith<CancellationException> {
+                    resolveProviderAuth(provider, store, context, clock = clock)
                 }
             }
             refreshStarted.await()
-            job.cancel()
-            job.join()
-            assertTrue(job.isCancelled)
-            finishRefresh.complete(Unit)
-            withTimeout(1_000) {
-                while (store.read("openai") != refreshed) yield()
+            val second = async(start = CoroutineStart.UNDISPATCHED) {
+                resolveProviderAuth(provider, store, context, clock = clock)
             }
+            assertFalse(second.isCompleted)
+
+            first.cancel()
+            withTimeout(1_000) { first.join() }
+            assertTrue(first.isCancelled)
+            finishRefresh.complete(Unit)
+
+            assertEquals(ModelAuth(apiKey = refreshed.access), second.await()?.auth)
+            assertEquals(1, stub.refreshCalls)
+            assertEquals(refreshed, store.read("openai"))
         }
 
     @Test
