@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -220,6 +221,9 @@ class ChatViewModel(
     init {
         viewModelScope.launch { initialize() }
         viewModelScope.launch {
+            conversations.runs.collect { runs -> _uiState.update { it.copy(runs = runs) } }
+        }
+        viewModelScope.launch {
             conversations.summaries.collect { summaries ->
                 if (summaries == null) return@collect
                 _uiState.update {
@@ -230,10 +234,12 @@ class ChatViewModel(
         }
         viewModelScope.launch {
             searchProviders.state
+                // A recreated screen must not disable live tools before credentials load.
+                .filter { it.options.isNotEmpty() }
                 .map { it.activeProviderId to it.activeConfigured }
                 .distinctUntilChanged()
                 .collect {
-                    agent?.let(searchProviders::applyTo)
+                    conversations.forEachLive { searchProviders.applyTo(it.agent) }
                 }
         }
         // Prompt changes apply like pi's restart: rebuild the agent over the
@@ -260,7 +266,7 @@ class ChatViewModel(
     }
 
     fun dismissError() {
-        conversation?.dismissFailure()
+        conversation?.let(conversations::dismissFailure)
         _uiState.update { it.copy(error = null) }
     }
 
@@ -438,8 +444,11 @@ class ChatViewModel(
      */
     fun navigateToTreeEntry(id: String) {
         viewModelScope.launch {
-            if (rejectWhileBusy()) return@launch
             val session = agent ?: return@launch
+            if (session.isStreaming.value) {
+                setError(UiString(R.string.error_busy))
+                return@launch
+            }
             val result = try {
                 session.navigateTree(id)
             } catch (e: CancellationException) {
@@ -468,7 +477,9 @@ class ChatViewModel(
             // Navigation never changes the running model: pi's navigateTree
             // rebuilds only the transcript. A branch's folded model re-applies
             // at the next session load, not on navigation.
-            val rows = withContext(defaultDispatcher) { session.projectCommittedTranscript() }
+            val cache = transcriptMarkdown
+            val rows = withContext(defaultDispatcher) { session.projectCommittedTranscript(cache) }
+            if (agent !== session) return@launch
             _uiState.update {
                 it.copy(
                     // A typed draft is never clobbered by navigation; the
@@ -519,7 +530,6 @@ class ChatViewModel(
 
     fun newSession(onCreated: (String) -> Unit = {}) {
         viewModelScope.launch {
-            if (rejectWhileBusy()) return@launch
             val created = adopt(R.string.error_session_create) { conversations.create() }
             if (created != null) onCreated(created.id)
         }
@@ -527,7 +537,6 @@ class ChatViewModel(
 
     fun switchSession(sessionId: String) {
         viewModelScope.launch {
-            if (rejectWhileBusy()) return@launch
             adopt(R.string.error_session_load) {
                 conversations.open(sessionId) ?: run {
                     setError(UiString(R.string.error_session_missing))
@@ -608,7 +617,6 @@ class ChatViewModel(
             throw e
         } catch (e: Exception) {
             val message = when (e) {
-                is ConversationRepository.Busy -> R.string.error_busy
                 is ConversationRepository.InvalidConfiguration -> R.string.error_config_invalid
                 is ConversationRepository.SelectionWriteFailed -> R.string.error_settings_save
                 else -> error
@@ -635,6 +643,9 @@ class ChatViewModel(
         val manager = incoming.agent.sessionManager
         // Keep binding and selection in one Main turn: a frame must never render the
         // incoming transcript with the outgoing conversation's scroll state.
+        if (outgoing.activeSessionId != null && outgoing.activeSessionId != incoming.id) {
+            _uiState.update { it.copy(error = null) }
+        }
         bind(incoming)
         _uiState.update {
             it.copy(
@@ -924,15 +935,6 @@ class ChatViewModel(
 
     private fun onProviderAvailabilityChanged() {
         modelSettings.projectSettings()
-    }
-
-    /** True (and sets an error) when a session/config-changing intent arrives mid-stream. */
-    private fun rejectWhileBusy(): Boolean {
-        if (_uiState.value.isStreaming) {
-            setError(UiString(R.string.error_busy))
-            return true
-        }
-        return false
     }
 
     // ---- helpers ----

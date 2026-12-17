@@ -97,6 +97,7 @@ import works.resolve.pathfinder.ai.auth.AuthPrompt
 import works.resolve.pathfinder.ai.providers.AuthPrompt as CatalogAuthPrompt
 import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 import works.resolve.pathfinder.codingagent.core.SessionInfo
+import works.resolve.pathfinder.data.conversations.ConversationRun
 import works.resolve.pathfinder.ui.theme.PathfinderTheme
 
 @Composable
@@ -123,8 +124,9 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
     // Keep the screen awake while a response streams; cleared on dispose so
     // the flag never outlives the composable.
     val view = LocalView.current
-    DisposableEffect(uiState.isStreaming) {
-        view.keepScreenOn = uiState.isStreaming
+    val researching = uiState.runs.values.any { it.running }
+    DisposableEffect(researching) {
+        view.keepScreenOn = researching
         onDispose { view.keepScreenOn = false }
     }
     var conversationView by key(uiState.activeSessionId) {
@@ -244,7 +246,7 @@ fun ChatScreen(
 
     // Resolve during composition: stringResource cannot run inside the effect.
     val errorText = uiState.error?.asText()
-    LaunchedEffect(uiState.error) {
+    LaunchedEffect(uiState.activeSessionId, uiState.error) {
         if (errorText != null) {
             snackbarHostState.showSnackbar(errorText)
             onDismissError()
@@ -564,6 +566,7 @@ fun ChatScreen(
         drawerContent = {
             ChatDrawerContent(
                 sessionSummaries = uiState.sessionSummaries,
+                runs = uiState.runs,
                 sessionSearchResults = uiState.sessionSearchResults,
                 sessionSearchQuery = uiState.sessionSearchQuery,
                 sessionSummariesLoaded = uiState.sessionSummariesLoaded,
@@ -625,6 +628,7 @@ private fun ProviderDestination(
 @Composable
 private fun ChatDrawerContent(
     sessionSummaries: List<SessionInfo>,
+    runs: Map<String, ConversationRun>,
     sessionSearchResults: List<SessionInfo>,
     sessionSearchQuery: String,
     sessionSummariesLoaded: Boolean,
@@ -688,20 +692,22 @@ private fun ChatDrawerContent(
                     )
                 }
             }
+            if (queryBlank) {
+                for ((id, run) in runs) {
+                    if (listedSessions.none { it.id == id }) {
+                        item(key = id) {
+                            SessionItem(id, run.prompt, run, activeSessionId, onSwitchSession)
+                        }
+                    }
+                }
+            }
             items(listedSessions, key = SessionInfo::id) { summary ->
-                NavigationDrawerItem(
-                    label = {
-                        Text(
-                            text = summary.firstMessage,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    selected = summary.id == activeSessionId,
-                    onClick = {
-                        if (summary.id != activeSessionId) onSwitchSession(summary.id)
-                    },
-                    modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+                SessionItem(
+                    summary.id,
+                    summary.firstMessage,
+                    runs[summary.id],
+                    activeSessionId,
+                    onSwitchSession
                 )
             }
             if (!queryBlank && listedSessions.isEmpty()) {
@@ -729,6 +735,26 @@ private fun ChatDrawerContent(
             Text(stringResource(R.string.action_new_chat))
         }
     }
+}
+
+@Composable
+private fun SessionItem(
+    id: String,
+    title: String,
+    run: ConversationRun?,
+    activeSessionId: String?,
+    onSwitchSession: (String) -> Unit
+) {
+    NavigationDrawerItem(
+        label = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        badge = run?.let {
+            val label = if (it.running) R.string.session_running else R.string.session_failed
+            { Text(stringResource(label)) }
+        },
+        selected = id == activeSessionId,
+        onClick = { if (id != activeSessionId) onSwitchSession(id) },
+        modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

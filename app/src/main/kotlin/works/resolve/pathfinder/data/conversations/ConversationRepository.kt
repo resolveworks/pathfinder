@@ -21,6 +21,9 @@ import works.resolve.pathfinder.codingagent.core.SessionManager
 import works.resolve.pathfinder.data.settings.SettingsRepository
 import works.resolve.pathfinder.runtime.AgentFactory
 
+/** The prompt is a temporary drawer title until the first persisted summary is available. */
+data class ConversationRun(val prompt: String, val running: Boolean)
+
 /** Session ownership lasts beyond a screen. Only the runtime writes conversation history. */
 @MainThread
 class ConversationRepository(
@@ -37,6 +40,10 @@ class ConversationRepository(
     private val _summaries = MutableStateFlow<List<SessionInfo>?>(null)
     val summaries = _summaries.asStateFlow()
 
+    private val _runs = MutableStateFlow<Map<String, ConversationRun>>(emptyMap())
+    val runs = _runs.asStateFlow()
+
+    private val live = mutableMapOf<String, LiveConversation>()
     internal var current: LiveConversation? = null
         private set
 
@@ -57,30 +64,58 @@ class ConversationRepository(
     }
 
     internal suspend fun open(id: String): LiveConversation? = selection.withLock {
-        current?.takeIf { it.id == id }?.let { return it }
+        live[id]?.let { existing ->
+            if (existing !== current) {
+                persistSelection(id)
+                select(existing)
+            }
+            return existing
+        }
         val file = summaries.value?.firstOrNull { it.id == id }?.path ?: return null
         activate(openSession(file) ?: return null)
     }
 
     /** A persona change rebuilds the agent over the same tree, never during a prompt. */
     internal suspend fun rebuild(conversation: LiveConversation): LiveConversation? =
-        selection.withLock {
-            if (current !== conversation || conversation.busy) return null
+        selection.withLock(owner = conversation) {
+            if (current !== conversation || !conversation.canRelease) return null
             activate(conversation.manager)
         }
 
     internal fun send(conversation: LiveConversation, text: String): Boolean {
-        if (selection.isLocked || current !== conversation) return false
+        // Only a rebuild of this very agent can invalidate it during send. In particular,
+        // another conversation releasing its resources must not block a prompt here.
+        if (current !== conversation || selection.holdsLock(conversation)) return false
+        if (!conversation.busy) {
+            conversation.dismissFailure()
+            _runs.value += conversation.id to ConversationRun(text, running = true)
+        }
         conversation.send(text)
         return true
     }
 
-    internal class Busy : Exception()
+    internal fun dismissFailure(conversation: LiveConversation) {
+        if (conversation.progress.value.failure == null) return
+        conversation.dismissFailure()
+        if (!conversation.busy) _runs.value -= conversation.id
+    }
+
+    internal fun forEachLive(action: (LiveConversation) -> Unit) = live.values.forEach(action)
+
     internal class InvalidConfiguration(cause: Exception) : Exception(cause)
     internal class SelectionWriteFailed(cause: Exception) : Exception(cause)
 
+    private suspend fun persistSelection(id: String) {
+        try {
+            settings.setActiveSessionId(id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            throw SelectionWriteFailed(e)
+        }
+    }
+
     private suspend fun activate(manager: SessionManager): LiveConversation {
-        if (current?.busy == true) throw Busy()
         val result = try {
             factory.create(manager)
         } catch (e: CancellationException) {
@@ -89,16 +124,56 @@ class ConversationRepository(
             throw InvalidConfiguration(e)
         }
         try {
-            settings.setActiveSessionId(manager.getSessionId())
-        } catch (e: CancellationException) {
-            result.session.dispose()
-            throw e
+            persistSelection(manager.getSessionId())
         } catch (e: Exception) {
             result.session.dispose()
-            throw SelectionWriteFailed(e)
+            throw e
         }
-        current?.dispose()
-        return LiveConversation(manager, result, scope, ::refreshSummary).also { current = it }
+        val incoming = LiveConversation(
+            manager,
+            result,
+            scope,
+            onAssistantStart = { refreshSummary(it, onlyIfMissing = true) },
+            onSettled = ::onSettled
+        )
+        select(incoming)
+        return incoming
+    }
+
+    private suspend fun select(incoming: LiveConversation) {
+        val outgoing = current
+        current = incoming
+        if (outgoing != null) releaseIfIdle(outgoing)
+        live[incoming.id] = incoming
+    }
+
+    private fun onSettled(conversation: LiveConversation) {
+        val id = conversation.id
+        val run = _runs.value[id] ?: return
+        if (conversation.progress.value.failure == null) {
+            _runs.value -= id
+        } else {
+            _runs.value += id to run.copy(running = false)
+        }
+        refreshSummary(conversation, onlyIfMissing = false)
+        if (current === conversation) return
+        scope.launch {
+            // Switching back and final disposal compete for the same writer. Check
+            // selection inside the lock, not when the run first reported idle.
+            selection.withLock { releaseIfIdle(conversation) }
+        }
+    }
+
+    private suspend fun releaseIfIdle(conversation: LiveConversation) {
+        if (conversation === current || !conversation.canRelease) return
+        if (!live.remove(conversation.id, conversation)) return
+        try {
+            conversation.dispose()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            logger.warn("session_cleanup_failed")
+        }
     }
 
     private suspend fun newManager() = SessionManager.create(

@@ -31,7 +31,8 @@ internal class LiveConversation(
     val manager: SessionManager,
     val result: CreateAgentSessionResult,
     parent: CoroutineScope,
-    private val refreshSummary: (LiveConversation, Boolean) -> Unit
+    private val onAssistantStart: (LiveConversation) -> Unit,
+    private val onSettled: (LiveConversation) -> Unit
 ) {
     enum class Failure { AUTH, BUSY, SAVE }
 
@@ -52,6 +53,10 @@ internal class LiveConversation(
     // isStreaming covers retry and compaction but starts only after the suspending auth check.
     private var pendingPrompts = 0
     val busy: Boolean get() = pendingPrompts != 0 || agent.isStreaming.value
+
+    // Pending steering and preflight/storage failures have no durable representation.
+    val canRelease: Boolean
+        get() = !busy && agent.pendingMessageCount == 0 && progress.value.failure == null
 
     data class StreamingMessage(val boundary: AssistantMessage, val tail: String)
 
@@ -86,7 +91,7 @@ internal class LiveConversation(
                 _progress.update { it.copy(failure = failure) }
             } finally {
                 pendingPrompts--
-                if (!busy) refreshSummary(this@LiveConversation, false)
+                if (!busy) onSettled(this@LiveConversation)
             }
         }
     }
@@ -100,8 +105,11 @@ internal class LiveConversation(
     }
 
     suspend fun dispose() {
-        agent.dispose()
-        scope.cancel()
+        try {
+            agent.dispose()
+        } finally {
+            scope.cancel()
+        }
     }
 
     private fun onEvent(event: AgentEvent) {
@@ -122,7 +130,7 @@ internal class LiveConversation(
                 val message = event.message as? AssistantMessage ?: return
                 seed(message)
                 // The first user message has flushed by the following assistant start.
-                refreshSummary(this, true)
+                onAssistantStart(this)
             }
 
             is AgentEvent.MessageUpdate -> when (val update = event.assistantMessageEvent) {

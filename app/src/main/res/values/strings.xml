@@ -137,6 +137,8 @@
 
     <string name="search_hint">Search</string>
     <string name="search_clear">Clear search</string>
+    <string name="session_running">Running</string>
+    <string name="session_failed">Failed</string>
     <string name="session_search_hint">Search chats</string>
     <string name="session_search_no_results">No matching chats</string>
     <string name="tree_filter_all">All</string>

@@ -1082,58 +1082,48 @@ internal class ChatViewModelTest : ChatHarnessTest() {
     }
 
     @Test
-    fun busyIntents_areRejectedWhileStreaming() = runTest(mainDispatcherRule.scheduler) {
-        val h = harness()
-        val vm = h.newViewModel()
-        vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
-        vm.configure(apiKey = "k")
-        vm.awaitState { it.status == ChatStatus.Ready }
+    fun missingSessionAndBlankSend_doNotInterruptStreaming() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val vm = h.newViewModel()
+            vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
+            vm.configure(apiKey = "k")
+            vm.awaitState { it.status == ChatStatus.Ready }
 
-        val gate = CompletableDeferred<Unit>()
-        h.scriptedStreams.add(h.gatedStream("world", gate))
-        vm.onDraftChange("Hello")
-        vm.send()
-        vm.awaitState { it.isStreaming }
-        val sessionId = vm.uiState.value.activeSessionId
-        val sessionsBefore = h.countSessions()
+            val gate = CompletableDeferred<Unit>()
+            h.scriptedStreams.add(h.gatedStream("world", gate))
+            vm.onDraftChange("Hello")
+            vm.send()
+            vm.awaitState { it.isStreaming }
+            val sessionId = vm.uiState.value.activeSessionId
+            vm.switchSession("other")
+            vm.awaitState { it.error?.res == R.string.error_session_missing }
+            assertEquals(sessionId, vm.uiState.value.activeSessionId)
+            vm.dismissError()
 
-        val created = CompletableDeferred<String>()
-        vm.newSession { created.complete(it) }
-        vm.awaitState { it.error != null }
-        mainDispatcherRule.scheduler.runCurrent()
-        assertFalse(created.isCompleted)
-        assertEquals(sessionId, vm.uiState.value.activeSessionId)
-        assertEquals(sessionsBefore, h.countSessions())
-        vm.dismissError()
+            // A live model switch is NOT busy-rejected: a mid-stream pick applies
+            // to the next prompt.
+            vm.selectModel("zai", "glm-5.3")
+            mainDispatcherRule.scheduler.advanceUntilIdle()
+            assertNull(vm.uiState.value.error)
+            assertEquals("glm-5.3", vm.uiState.value.selectedModel?.modelId)
+            assertTrue(vm.uiState.value.isStreaming)
 
-        vm.switchSession("other")
-        vm.awaitState { it.error != null }
-        assertEquals(sessionId, vm.uiState.value.activeSessionId)
-        vm.dismissError()
+            vm.onDraftChange("   ")
+            assertFalse(vm.uiState.value.canSend)
+            vm.send()
+            assertEquals(2, vm.uiState.value.messages.size)
 
-        // A live model switch is NOT busy-rejected: a mid-stream pick applies
-        // to the next prompt.
-        vm.selectModel("zai", "glm-5.3")
-        mainDispatcherRule.scheduler.advanceUntilIdle()
-        assertNull(vm.uiState.value.error)
-        assertEquals("glm-5.3", vm.uiState.value.selectedModel?.modelId)
-        assertTrue(vm.uiState.value.isStreaming)
+            gate.complete(Unit)
+            vm.awaitState { !it.isStreaming && it.messages.size == 3 }
+            // Wait for the final persistence before tearing the scope down.
+            vm.awaitState {
+                it.sessionSummaries.firstOrNull { s -> s.id == sessionId }?.messageCount ==
+                    3
+            }
 
-        vm.onDraftChange("   ")
-        assertFalse(vm.uiState.value.canSend)
-        vm.send()
-        assertEquals(2, vm.uiState.value.messages.size)
-
-        gate.complete(Unit)
-        vm.awaitState { !it.isStreaming && it.messages.size == 3 }
-        // Wait for the final persistence before tearing the scope down.
-        vm.awaitState {
-            it.sessionSummaries.firstOrNull { s -> s.id == sessionId }?.messageCount ==
-                3
+            vm.closeForTest()
         }
-
-        vm.closeForTest()
-    }
 
     @Test
     fun switchAfterCompletion_keepsTranscriptsSeparated() = runTest(mainDispatcherRule.scheduler) {

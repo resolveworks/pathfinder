@@ -13,6 +13,7 @@ import works.resolve.pathfinder.ai.auth.AuthMethodInfo
 import works.resolve.pathfinder.ai.auth.AuthPrompt
 import works.resolve.pathfinder.ai.auth.AuthType
 import works.resolve.pathfinder.codingagent.core.SessionInfo
+import works.resolve.pathfinder.data.conversations.ConversationRun
 import works.resolve.pathfinder.tools.websearch.SearchProviderService
 
 /** Which conversation surface the chat root shows: the transcript or the session tree. */
@@ -212,6 +213,7 @@ data class ChatUiState(
     /** The persisted default thinking level. */
     val defaultThinkingLevel: ModelThinkingLevel? = null,
     val activeSessionId: String? = null,
+    val runs: Map<String, ConversationRun> = emptyMap(),
     val sessionSummaries: List<SessionInfo> = emptyList(),
     /** False until the one-time background summary build lands; true even when the list is empty. */
     val sessionSummariesLoaded: Boolean = false,
