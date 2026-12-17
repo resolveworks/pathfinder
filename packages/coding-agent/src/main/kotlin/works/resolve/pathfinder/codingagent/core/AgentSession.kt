@@ -22,6 +22,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.put
 import works.resolve.pathfinder.agent.Agent
@@ -99,8 +101,8 @@ data class QueuedMessages(
  * event sink and fails the run: the [Agent] awaits the sink inline, so a
  * failed append surfaces from [prompt].
  *
- * Tree mutation is serialized by the manager's internal mutex (pi relies on
- * JS single-threadedness); no additional conversation lock exists here.
+ * The manager serializes individual tree writes. A model selection can span
+ * multiple writes, all of which must finish before another session takes over.
  */
 class AgentSession(
     val agent: Agent,
@@ -168,6 +170,10 @@ class AgentSession(
 
     /** Non-null once we have closed admission, completed after disconnect and cleanup. Guarded by [lock]. */
     private var retirement: CompletableDeferred<Unit>? = null
+
+    // pi's model and thinking changes are synchronous after auth. Here both
+    // settings and history writes can suspend partway through a selection.
+    private val selectionWrites = Mutex()
 
     private val _isStreaming = MutableStateFlow(false)
 
@@ -899,7 +905,7 @@ class AgentSession(
 
     /**
      * Close admission before settling the active run so its terminal events still reach the tree.
-     * Auth preflights need not settle: they cannot claim the run slot once retirement begins.
+     * Auth preflights need not settle: they can no longer start a run or commit a selection.
      */
     suspend fun dispose() = withContext(NonCancellable) {
         val completion = CompletableDeferred<Unit>()
@@ -917,6 +923,7 @@ class AgentSession(
         }
         try {
             abort()
+            selectionWrites.withLock { /* Drain a selection admitted before retirement. */ }
             agent.attachEventSink {}
             agent.prepareRequest = null
             agent.prepareNextTurnWithContext = null
@@ -924,6 +931,13 @@ class AgentSession(
             cleanupSessionResources(manager.getSessionId(), models)
         } finally {
             completion.complete(Unit)
+        }
+    }
+
+    private suspend fun commitSelection(change: suspend () -> Unit) {
+        selectionWrites.withLock {
+            synchronized(lock) { ensureAcceptingWork() }
+            change()
         }
     }
 
@@ -953,16 +967,16 @@ class AgentSession(
         if (models.checkAuth(model.provider) == null) {
             throw IllegalStateException("No API key for ${model.provider}/${model.id}")
         }
-        val thinkingLevel = getThinkingLevelForModelSwitch(model)
-        agent.setModel(model)
-        manager.appendModelChange(model.provider, model.id)
-        if (persist) {
-            settingsManager.setDefaultModelAndProvider(model.provider, model.id)
-            addPersistedDefaultToNonEmptyScope(model)
+        commitSelection {
+            val thinkingLevel = getThinkingLevelForModelSwitch(model)
+            agent.setModel(model)
+            manager.appendModelChange(model.provider, model.id)
+            if (persist) {
+                settingsManager.setDefaultModelAndProvider(model.provider, model.id)
+                addPersistedDefaultToNonEmptyScope(model)
+            }
+            applyThinkingLevel(thinkingLevel, persist = false)
         }
-        // Apply the thinking level for the new model; setThinkingLevel
-        // clamps to model capabilities and appends only on change.
-        setThinkingLevel(thinkingLevel)
     }
 
     /** pi's _addPersistedDefaultToNonEmptyScope. */
@@ -991,6 +1005,10 @@ class AgentSession(
      * Like [setModel], this takes effect at the next request boundary.
      */
     suspend fun setThinkingLevel(level: ModelThinkingLevel, persist: Boolean = false) {
+        commitSelection { applyThinkingLevel(level, persist) }
+    }
+
+    private suspend fun applyThinkingLevel(level: ModelThinkingLevel, persist: Boolean) {
         val available = getSupportedThinkingLevels(agent.model)
         val effective = if (available.contains(
                 level

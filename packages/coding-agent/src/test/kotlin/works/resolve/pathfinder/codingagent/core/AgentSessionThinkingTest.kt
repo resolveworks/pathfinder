@@ -2,6 +2,9 @@ package works.resolve.pathfinder.codingagent.core
 
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.io.path.createTempDirectory
+import kotlin.test.assertFailsWith
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
@@ -10,6 +13,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
@@ -288,6 +292,29 @@ class AgentSessionThinkingTest {
     }
 
     // ---- model-switch thinking level (pi's _getThinkingLevelForModelSwitch; upstream has no direct tests) ----
+
+    @Test
+    fun `disposal waits for both selection entries once a model change starts`() = runTest {
+        val manager = SessionManager.create(
+            createTempDirectory("thinking-test").toFile(),
+            ioDispatcher = StandardTestDispatcher(testScheduler)
+        )
+        val s = session(
+            reasoningModel,
+            manager,
+            SettingsManager.inMemory(Settings(defaultThinkingLevel = ModelThinkingLevel.HIGH))
+        )
+        val next = reasoningModel.copy(id = "model-b")
+        launch(start = CoroutineStart.UNDISPATCHED) { s.setModel(next) }
+        assertEquals(next, s.model)
+
+        s.dispose()
+
+        val branch = manager.getBranch()
+        assertEquals(next.id, branch.filterIsInstance<ModelChangeEntry>().single().modelId)
+        assertEquals("high", branch.filterIsInstance<ThinkingLevelEntry>().single().thinkingLevel)
+        assertFailsWith<CancellationException> { s.setThinkingLevel(ModelThinkingLevel.LOW) }
+    }
 
     @Test
     fun `a per-model override beats the global default on model switch`() = runTest {

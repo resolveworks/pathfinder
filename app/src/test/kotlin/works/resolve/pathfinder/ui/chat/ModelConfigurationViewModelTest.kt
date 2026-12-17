@@ -768,6 +768,42 @@ internal class ModelConfigurationViewModelTest : ChatHarnessTest() {
         }
 
     @Test
+    fun modelAuthFinishingAfterReopenCannotWriteToTheOldBranch() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            h.seedStartupDefault("zai", "glm-4.7")
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+            val vm = h.newViewModel()
+            val id = vm.awaitState { it.status == ChatStatus.Ready }.activeSessionId!!
+            vm.exchange(h, "First", "Answer")
+            vm.awaitState { it.runs.isEmpty() && it.sessionSummaries.any { row -> row.id == id } }
+
+            val checking = CompletableDeferred<Unit>()
+            val resume = CompletableDeferred<Unit>()
+            h.credentials.beforeRead = {
+                h.credentials.beforeRead = null
+                checking.complete(Unit)
+                resume.await()
+            }
+            vm.selectModel("zai", "glm-5.3")
+            checking.await()
+            vm.newSession()
+            vm.awaitState { it.activeSessionId != id }
+            vm.switchSession(id)
+            vm.awaitState { it.activeSessionId == id }
+            resume.complete(Unit)
+            mainDispatcherRule.scheduler.runCurrent()
+
+            vm.exchange(h, "Next", "Reply")
+            mainDispatcherRule.scheduler.advanceUntilIdle()
+            val history = h.stored(id)!!
+            val changes = history.getEntries().filterIsInstance<ModelChangeEntry>()
+            assertEquals(listOf("glm-4.7"), changes.map { it.modelId })
+            assertEquals(history.getEntries(), history.getBranch())
+            assertEquals(listOf("glm-4.7", "glm-4.7"), h.streamedModels.map { it.id })
+        }
+
+    @Test
     fun newSession_startsOnTheStartupDefault_notTheResumedBranchModel() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
