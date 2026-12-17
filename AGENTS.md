@@ -13,8 +13,12 @@ the Android application stays thin.
   provider parity is not a goal.
 - Android is the source of truth for the application layer. Use current Android,
   Jetpack Compose, and Material 3 patterns rather than copying pi's terminal UI.
+- Prefer upstream ownership. Don't duplicate pi's or a library's state,
+  lifecycle, scheduling, persistence, streaming, or recovery. Check the
+  upstream contract before adding a workaround.
 - Optimize for low maintenance: avoid parallel models, speculative abstractions,
   custom UI primitives, compatibility shims, and unjustified dependencies.
+  Prefer removing unnecessary machinery over adding coordination around it.
 - Development data is disposable. Support only current pi and Pathfinder data
   shapes; reject old formats unless migration is explicitly requested.
 - Target the latest GrapheneOS, Android platform, and toolchain. Resolve
@@ -158,6 +162,15 @@ Compose, Material 3, and the libraries we adopt handle how they work.
   Local source checkouts under `~/Projects/` may be ahead of the dependencies
   we ship; verify behavior against the shipped versions.
 
+## Error handling
+
+Validate external input. Trust internal contracts; don't add defensive guards
+or silent fallbacks for states that should be impossible.
+
+Let failures propagate. Catch only for specific recovery, required cleanup,
+or translation at an established error boundary. Preserve the cause without
+exposing sensitive data. Don't turn programming errors into ordinary user errors.
+
 ## Security
 
 Never log API keys, credentials, message text, model responses, or tool
@@ -195,6 +208,11 @@ match exactly, since Obtainium compares the tag against the APK's
 un-flagging the beta tag.
 
 ## Check
+
+Test observable behavior through public interfaces. Fake external dependencies
+at their boundaries. Trust libraries to test their documented behavior; test
+what Pathfinder decides, not private helpers or incidental call order. The
+Kotlin port is our implementation, so verify its behavior against pi.
 
 Do not start Android emulators. Interactive testing normally uses a
 pre-release installed on a physical device.
