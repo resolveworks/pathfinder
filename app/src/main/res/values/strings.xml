@@ -85,6 +85,11 @@
     <string name="auth_more_info">Learn more</string>
     <string name="auth_user_code">Code: %1$s</string>
 
+    <string name="research_channel">Research</string>
+    <string name="research_running">Research in progress</string>
+    <string name="research_count">%1$d conversations running</string>
+    <string name="error_research_start">Android couldn’t start background research. Try sending again.</string>
+    <string name="error_research_interrupted">Android stopped background research</string>
     <string name="login_notification_channel">Sign-in</string>
     <string name="login_notification_text">Signing in…</string>
 

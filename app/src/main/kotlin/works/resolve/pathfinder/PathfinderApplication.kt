@@ -87,7 +87,7 @@ class PathfinderApplication : Application() {
 
     /**
      * App foreground state, fed from MainActivity's onResume/onPause via
-     * [ChatViewModel]; OAuth flows gate loopback waits and all OAuth network
+     * [ChatViewModel]; OAuth flows gate loopback waits and interactive sign-in
      * work on it.
      */
     val appForegroundGate: AppForegroundGate by lazy { AppForegroundGate() }
@@ -176,12 +176,13 @@ class PathfinderApplication : Application() {
         )
     }
 
-    private val conversations by lazy {
+    internal val conversations by lazy {
         ConversationRepository(
             File(filesDir, SESSIONS_DIRECTORY),
             settingsRepository,
             agentFactory,
-            processScope
+            processScope,
+            startResearch = { ResearchService.start(this) }
         )
     }
 

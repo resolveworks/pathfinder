@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
 import org.slf4j.LoggerFactory
@@ -34,7 +35,7 @@ internal class LiveConversation(
     private val onAssistantStart: (LiveConversation) -> Unit,
     private val onSettled: (LiveConversation) -> Unit
 ) {
-    enum class Failure { AUTH, BUSY, SAVE }
+    enum class Failure { AUTH, BUSY, SAVE, INTERRUPTED }
 
     data class Progress(
         val queue: AgentEvent.QueueUpdate = AgentEvent.QueueUpdate(emptyList(), emptyList()),
@@ -51,8 +52,8 @@ internal class LiveConversation(
     val progress = _progress.asStateFlow()
 
     // isStreaming covers retry and compaction but starts only after the suspending auth check.
-    private var pendingPrompts = 0
-    val busy: Boolean get() = pendingPrompts != 0 || agent.isStreaming.value
+    private val pendingPrompts = mutableSetOf<Job>()
+    val busy: Boolean get() = pendingPrompts.isNotEmpty() || agent.isStreaming.value
 
     // Pending steering and preflight/storage failures have no durable representation.
     val canRelease: Boolean
@@ -76,7 +77,7 @@ internal class LiveConversation(
     fun send(text: String) {
         val behavior = if (agent.isStreaming.value) StreamingBehavior.STEER else null
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            pendingPrompts++
+            pendingPrompts += coroutineContext.job
             try {
                 agent.prompt(text, behavior)
             } catch (e: CancellationException) {
@@ -90,7 +91,7 @@ internal class LiveConversation(
                 logger.error("prompt_failed: {}", failure)
                 _progress.update { it.copy(failure = failure) }
             } finally {
-                pendingPrompts--
+                pendingPrompts -= coroutineContext.job
                 if (!busy) onSettled(this@LiveConversation)
             }
         }
@@ -100,8 +101,15 @@ internal class LiveConversation(
         _progress.update { it.copy(failure = null) }
     }
 
+    fun interrupt() {
+        _progress.update { it.copy(failure = Failure.INTERRUPTED) }
+        stop()
+    }
+
     fun stop() {
-        scope.launch { agent.abort() }
+        // AgentSession.abort cannot see a prompt still suspended in its auth preflight.
+        if (!agent.isStreaming.value) pendingPrompts.toList().forEach { it.cancel() }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { agent.abort() }
     }
 
     suspend fun dispose() {

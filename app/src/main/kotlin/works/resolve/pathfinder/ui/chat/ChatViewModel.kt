@@ -218,8 +218,9 @@ class ChatViewModel(
     private val sessionDrafts = mutableMapOf<String, String>()
     private val reportedSessionWarnings = mutableSetOf<UiString>()
 
+    private val initialization = viewModelScope.launch { initialize() }
+
     init {
-        viewModelScope.launch { initialize() }
         viewModelScope.launch {
             conversations.runs.collect { runs -> _uiState.update { it.copy(runs = runs) } }
         }
@@ -423,10 +424,14 @@ class ChatViewModel(
         val state = _uiState.value
         val current = conversation ?: return
         if (!state.canSend) return
-        if (conversations.send(current, state.draft.trim())) {
-            _uiState.update { it.copy(draft = "") }
-        } else {
-            setError(UiString(R.string.error_busy))
+        when (conversations.send(current, state.draft.trim())) {
+            ConversationRepository.SendResult.SENT -> _uiState.update { it.copy(draft = "") }
+
+            ConversationRepository.SendResult.BUSY -> setError(UiString(R.string.error_busy))
+
+            ConversationRepository.SendResult.START_FAILED -> setError(
+                UiString(R.string.error_research_start)
+            )
         }
     }
 
@@ -535,8 +540,14 @@ class ChatViewModel(
         }
     }
 
+    fun openRun(token: String) {
+        conversations.sessionForRun(token)?.let(::switchSession)
+    }
+
     fun switchSession(sessionId: String) {
         viewModelScope.launch {
+            // A notification may arrive before a recreated Activity has reattached.
+            initialization.join()
             adopt(R.string.error_session_load) {
                 conversations.open(sessionId) ?: run {
                     setError(UiString(R.string.error_session_missing))
@@ -728,9 +739,16 @@ class ChatViewModel(
             val refresh = revision != progress.treeRevision
             revision = progress.treeRevision
             val failure = when (progress.failure) {
+                LiveConversation.Failure.INTERRUPTED -> UiString(
+                    R.string.error_research_interrupted
+                )
+
                 LiveConversation.Failure.AUTH -> UiString(R.string.error_prompt_auth)
+
                 LiveConversation.Failure.BUSY -> UiString(R.string.error_already_streaming)
+
                 LiveConversation.Failure.SAVE -> UiString(R.string.error_session_save)
+
                 null -> null
             }
             _uiState.update {

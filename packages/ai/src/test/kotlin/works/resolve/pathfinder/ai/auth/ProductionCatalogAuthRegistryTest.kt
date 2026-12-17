@@ -5,11 +5,20 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.auth.CatalogProviderAuth
 import works.resolve.pathfinder.ai.auth.oauth.AnthropicOAuthAuth
+import works.resolve.pathfinder.ai.auth.oauth.AppForegroundGate
 import works.resolve.pathfinder.ai.auth.oauth.GitHubCopilotOAuthAuth
 import works.resolve.pathfinder.ai.auth.oauth.KimiCodingOAuthAuth
+import works.resolve.pathfinder.ai.auth.oauth.OAuthHttpClient
+import works.resolve.pathfinder.ai.auth.oauth.OAuthHttpRequest
+import works.resolve.pathfinder.ai.auth.oauth.OAuthHttpResponse
 import works.resolve.pathfinder.ai.auth.oauth.OpenAiChatGPTOAuth
 import works.resolve.pathfinder.ai.auth.oauth.OpenAiCodexOAuthAuth
 import works.resolve.pathfinder.ai.auth.oauth.OpenRouterOAuthAuth
@@ -18,6 +27,27 @@ import works.resolve.pathfinder.ai.providers.CatalogProvider
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
 
 class ProductionCatalogAuthRegistryTest {
+
+    @Test
+    fun `interactive login still waits for foreground before contacting the provider`() =
+        runBlocking {
+            val gate = AppForegroundGate().apply { onAppBackgrounded() }
+            val registry = ProductionCatalogAuthRegistry(gate) {
+                object : OAuthHttpClient {
+                    override suspend fun execute(request: OAuthHttpRequest): OAuthHttpResponse =
+                        error("login reached network while backgrounded")
+                }
+            }
+            val interaction = object : AuthInteraction {
+                override suspend fun prompt(prompt: AuthPrompt): String = error("unexpected prompt")
+                override suspend fun notify(event: AuthEvent) = error("unexpected event")
+            }
+            val login = launch(start = CoroutineStart.UNDISPATCHED) {
+                registry.oauthAuth(provider("kimi-coding"))!!.login(interaction)
+            }
+            assertTrue(login.isActive)
+            login.cancelAndJoin()
+        }
 
     @Test
     fun `production registry exposes only the implemented OAuth flows`() {

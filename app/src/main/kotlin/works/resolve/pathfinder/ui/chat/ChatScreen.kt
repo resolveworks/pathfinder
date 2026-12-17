@@ -1,7 +1,12 @@
 package works.resolve.pathfinder.ui.chat
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -103,9 +108,15 @@ import works.resolve.pathfinder.ui.theme.PathfinderTheme
 @Composable
 fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    // The share sheet launch is the one step of the export flow that needs
-    // the Activity context, so it stays here at the route.
     val context = LocalContext.current
+    val activity = LocalActivity.current
+    var requestedFor by rememberSaveable { mutableStateOf<String?>(null) }
+    // Post the first foreground notification after the permission decision. Denying it
+    // hides the drawer controls but does not prevent foreground service execution.
+    val notifications =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            if (requestedFor == viewModel.uiState.value.activeSessionId) viewModel.send()
+        }
     LaunchedEffect(viewModel) {
         viewModel.shareRequests.collect { file ->
             val uri = FileProvider.getUriForFile(
@@ -129,7 +140,7 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
         view.keepScreenOn = researching
         onDispose { view.keepScreenOn = false }
     }
-    var conversationView by key(uiState.activeSessionId) {
+    var conversationView by key(uiState.activeSessionId, uiState.navigationEpoch) {
         rememberSaveable { mutableStateOf(ConversationView.Chat) }
     }
     // Reset only when the ViewModel requests a new root, not on recreation.
@@ -144,7 +155,18 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
         onConversationViewChange = { conversationView = it },
         onShareSession = viewModel::shareSession,
         onDraftChange = viewModel::onDraftChange,
-        onSend = viewModel::send,
+        onSend = {
+            val permission = Manifest.permission.POST_NOTIFICATIONS
+            if (requestedFor == null &&
+                context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED &&
+                activity?.shouldShowRequestPermissionRationale(permission) == false
+            ) {
+                requestedFor = uiState.activeSessionId
+                notifications.launch(permission)
+            } else {
+                viewModel.send()
+            }
+        },
         onStop = viewModel::stop,
         onSelectModel = viewModel::selectModel,
         onSetStartupDefault = viewModel::saveStartupDefault,

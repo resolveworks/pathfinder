@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 
 /**
- * Platform gate that suspends OAuth network work while the app is
+ * Platform gate that suspends interactive OAuth network work while the app is
  * backgrounded. Deliberate Android-only divergence: pi's desktop processes
  * are never network-restricted, but Android can stop Pathfinder's activity
  * while a browser Custom Tab or another app is foregrounded and then revoke
@@ -25,11 +25,7 @@ fun interface OAuthForegroundGate {
     }
 }
 
-/**
- * The single seam that gates token exchanges, device-code polling, and
- * refreshes uniformly for all flows, without branching the ported flow
- * logic.
- */
+/** Login token exchanges and device-code polling share the loopback server's visibility gate. */
 internal class ForegroundGatedOAuthHttpClient(
     private val delegate: OAuthHttpClient,
     private val gate: OAuthForegroundGate

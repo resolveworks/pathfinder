@@ -22,7 +22,7 @@ import works.resolve.pathfinder.data.settings.SettingsRepository
 import works.resolve.pathfinder.runtime.AgentFactory
 
 /** The prompt is a temporary drawer title until the first persisted summary is available. */
-data class ConversationRun(val prompt: String, val running: Boolean)
+data class ConversationRun(val prompt: String, val running: Boolean, val token: String = uuidv7())
 
 /** Session ownership lasts beyond a screen. Only the runtime writes conversation history. */
 @MainThread
@@ -31,6 +31,7 @@ class ConversationRepository(
     private val settings: SettingsRepository,
     private val factory: AgentFactory,
     processScope: CoroutineScope,
+    private val startResearch: () -> Boolean,
     private val idFactory: () -> String = ::uuidv7,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
@@ -82,16 +83,47 @@ class ConversationRepository(
             activate(conversation.manager)
         }
 
-    internal fun send(conversation: LiveConversation, text: String): Boolean {
+    internal enum class SendResult { SENT, BUSY, START_FAILED }
+
+    internal fun send(conversation: LiveConversation, text: String): SendResult {
         // Only a rebuild of this very agent can invalidate it during send. In particular,
         // another conversation releasing its resources must not block a prompt here.
-        if (current !== conversation || selection.holdsLock(conversation)) return false
-        if (!conversation.busy) {
+        if (current !== conversation || selection.holdsLock(conversation)) return SendResult.BUSY
+        if (conversation.busy) {
+            // Only a live stream can accept steering. Don't enqueue a second auth preflight
+            // or send into a run that lost foreground protection and is still settling.
+            if (!conversation.agent.isStreaming.value ||
+                runs.value[conversation.id]?.running != true
+            ) {
+                return SendResult.BUSY
+            }
+        } else {
+            // Start synchronously from the visible send action, never from a lifecycle callback.
+            if (runs.value.values.none { it.running } && !startResearch()) {
+                return SendResult.START_FAILED
+            }
             conversation.dismissFailure()
             _runs.value += conversation.id to ConversationRun(text, running = true)
         }
         conversation.send(text)
-        return true
+        return SendResult.SENT
+    }
+
+    /** Stale notification actions must not target a later prompt in the same conversation. */
+    internal fun sessionForRun(token: String): String? =
+        runs.value.entries.firstOrNull { it.value.running && it.value.token == token }?.key
+
+    internal fun stopRun(token: String) {
+        val id = sessionForRun(token) ?: return
+        live[id]?.stop()
+    }
+
+    internal fun interruptResearch() {
+        // The service must stop immediately. A new send cannot rely on its protection
+        // while the interrupted sessions finish their terminal writes.
+        val active = runs.value.filterValues { it.running }
+        _runs.value += active.mapValues { it.value.copy(running = false) }
+        active.keys.forEach { id -> live[id]?.interrupt() }
     }
 
     internal fun dismissFailure(conversation: LiveConversation) {

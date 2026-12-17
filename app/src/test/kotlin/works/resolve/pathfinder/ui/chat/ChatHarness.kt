@@ -106,11 +106,13 @@ internal val testModel = Model(
 internal class FakeCredentialStore : CredentialStore {
     val creds = mutableMapOf<String, Credential>()
     var failWrites = false
+    var beforeRead: (suspend () -> Unit)? = null
     var beforeModify: (suspend () -> Unit)? = null
     private fun check() {
         if (failWrites) throw java.io.IOException("credential store failed")
     }
     override suspend fun read(providerId: String): Credential? {
+        beforeRead?.invoke()
         check()
         return creds[providerId]
     }
@@ -361,11 +363,12 @@ internal class ChatHarness(
         }
     }
 
-    fun newRepository() = ConversationRepository(
+    fun newRepository(startResearch: () -> Boolean = { true }) = ConversationRepository(
         sessionsDir,
         settings,
         factory,
         processScope,
+        startResearch,
         sessionIdFactory,
         sessionIoDispatcher
     )

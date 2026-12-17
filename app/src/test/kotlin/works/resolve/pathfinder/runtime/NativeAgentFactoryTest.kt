@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -39,6 +40,10 @@ import works.resolve.pathfinder.ai.auth.CredentialInfo
 import works.resolve.pathfinder.ai.auth.CredentialStore
 import works.resolve.pathfinder.ai.auth.OAuthCredential
 import works.resolve.pathfinder.ai.auth.ProductionCatalogAuthRegistry
+import works.resolve.pathfinder.ai.auth.oauth.AppForegroundGate
+import works.resolve.pathfinder.ai.auth.oauth.OAuthHttpClient
+import works.resolve.pathfinder.ai.auth.oauth.OAuthHttpRequest
+import works.resolve.pathfinder.ai.auth.oauth.OAuthHttpResponse
 import works.resolve.pathfinder.ai.providers.CatalogProvider
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
 import works.resolve.pathfinder.ai.testing.TestCatalogs
@@ -104,7 +109,7 @@ class NativeAgentFactoryTest {
         }
     }
 
-    private class RecordingTransport : HttpStreamingTransport {
+    private class RecordingTransport(val callToolFirst: Boolean = false) : HttpStreamingTransport {
         val requests = mutableListOf<TransportRequest>()
 
         override suspend fun post(
@@ -116,13 +121,22 @@ class NativeAgentFactoryTest {
             return TransportResponse(
                 status = 200,
                 headers = mapOf("content-type" to listOf("text/event-stream")),
-                events = flowOf(
-                    SseEvent("""{"choices":[{"delta":{"content":"Hi"}}]}"""),
-                    SseEvent(
-                        """{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"""
-                    ),
-                    SseEvent("[DONE]")
-                )
+                events = if (callToolFirst && requests.size == 1) {
+                    flowOf(
+                        SseEvent(
+                            """{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","type":"function","function":{"name":"web_search","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"""
+                        ),
+                        SseEvent("[DONE]")
+                    )
+                } else {
+                    flowOf(
+                        SseEvent("""{"choices":[{"delta":{"content":"Hi"}}]}"""),
+                        SseEvent(
+                            """{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"""
+                        ),
+                        SseEvent("[DONE]")
+                    )
+                }
             )
         }
     }
@@ -485,6 +499,68 @@ class NativeAgentFactoryTest {
             agent.prompt("ping")
 
             assertEquals("https://model.test/v1/chat/completions", transport.requests.single().url)
+        }
+    }
+
+    @Test
+    fun `background tool run refreshes expired OAuth before the next request`() = runBlocking {
+        val gate = AppForegroundGate()
+        val initial = OAuthCredential("first", "initial", Long.MAX_VALUE)
+        val store = FakeCredentialStore(initial)
+        val transport = RecordingTransport(callToolFirst = true)
+        val http = object : OAuthHttpClient {
+            override suspend fun execute(request: OAuthHttpRequest): OAuthHttpResponse {
+                assertFalse(gate.foreground.value)
+                assertTrue("grant_type=refresh_token" in request.body.decodeToString())
+                val body =
+                    """{"access_token":"second","refresh_token":"rotated","expires_in":3600}"""
+                return OAuthHttpResponse(200, emptyMap(), body.toByteArray())
+            }
+        }
+        val model = Model(
+            id = "kimi",
+            name = "Kimi",
+            api = "openai-completions",
+            provider = "kimi-coding",
+            baseUrl = "https://example.invalid"
+        )
+        val provider =
+            CatalogProvider(model.provider, "Kimi", model.baseUrl, models = listOf(model))
+        val tool = object : AgentTool by FakeFactoryTool() {
+            override suspend fun execute(
+                toolCallId: String,
+                arguments: kotlinx.serialization.json.JsonObject,
+                onUpdate: AgentToolUpdateCallback
+            ): AgentToolResult {
+                gate.onAppBackgrounded()
+                store.credential.value = initial.copy(expires = 0)
+                return AgentToolResult(listOf(TextContent("done")))
+            }
+        }
+        val agent = NativeAgentFactory(
+            credentials = store,
+            catalog = ProviderCatalog(listOf(provider)),
+            transport = transport,
+            webSocketSessions = codexWebSocketSessions,
+            settingsManager = SettingsManager.inMemory(
+                settings(model.provider, model.id).copy(compaction = compactOff)
+            ),
+            authRegistry = ProductionCatalogAuthRegistry(gate) { http },
+            tools = listOf(tool)
+        ).create(session()).session
+        try {
+            withTimeout(5_000) { agent.prompt("search") }
+            assertFalse(gate.foreground.value)
+            assertEquals(1, store.modifyCalls)
+            assertEquals("rotated", (store.credential.value as OAuthCredential).refresh)
+            assertEquals(
+                listOf("Bearer first", "Bearer second"),
+                transport.requests.map {
+                    it.headers["Authorization"]
+                }
+            )
+        } finally {
+            agent.dispose()
         }
     }
 
