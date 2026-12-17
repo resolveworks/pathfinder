@@ -46,6 +46,7 @@ import works.resolve.pathfinder.ai.auth.ModelsErrorCode
 import works.resolve.pathfinder.ai.auth.NoopAuthContext
 import works.resolve.pathfinder.ai.auth.OAuthCredential
 import works.resolve.pathfinder.ai.auth.ProviderAuth
+import works.resolve.pathfinder.ai.auth.resolveApiKey
 import works.resolve.pathfinder.ai.auth.resolveProviderAuth
 import works.resolve.pathfinder.ai.mergeHeaders
 import works.resolve.pathfinder.ai.providers.CatalogProvider
@@ -368,13 +369,11 @@ class Models(
             }
         }
         val apiKey = provider.auth.apiKey ?: return null
+        val storedKey = credential as? ApiKeyCredential
         val check = apiKey.check
         if (check != null) {
             return try {
-                check(
-                    authContext,
-                    credential as? ApiKeyCredential
-                )
+                check(authContext, storedKey)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -385,13 +384,8 @@ class Models(
                 )
             }
         }
-        val resolution = resolveProviderAuth(
-            provider,
-            serverCredentialWrites,
-            authContext,
-            null,
-            clock
-        )
+        // A second read could pick up a newly stored OAuth credential and refresh it during a check.
+        val resolution = resolveApiKey(authContext, apiKey, provider.id, storedKey)
         return resolution?.let { AuthCheck(source = it.source, type = AuthType.API_KEY) }
     }
 

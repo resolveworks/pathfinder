@@ -82,13 +82,9 @@ class NativeAgentFactoryTest {
 
     private class FakeCredentialStore(initialCredential: Credential? = null) : CredentialStore {
         val credential = MutableStateFlow(initialCredential)
-        var readCalls = 0
         var modifyCalls = 0
 
-        override suspend fun read(providerId: String): Credential? {
-            readCalls++
-            return credential.value
-        }
+        override suspend fun read(providerId: String): Credential? = credential.value
 
         override suspend fun list(): List<CredentialInfo> =
             credential.value?.let { listOf(CredentialInfo(it.javaClass.simpleName, it.type)) }
@@ -322,11 +318,6 @@ class NativeAgentFactoryTest {
             assertTrue(last is works.resolve.pathfinder.ai.AssistantMessage)
             assertEquals("Hi", (last.content.single() as TextContent).text)
 
-            // Five reads, as in pi: checkAuth reads the credential and then
-            // resolves it (two each) on the restore and preflight checks, and
-            // the request resolves lazily again — so a rotated key is still
-            // observed at prompt time.
-            assertEquals(5, store.readCalls)
             val request = transport.requests.single()
             assertEquals("https://api.z.ai/api/coding/paas/v4/chat/completions", request.url)
             assertEquals("factory-test-key-2", request.bearerToken)

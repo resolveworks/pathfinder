@@ -258,7 +258,7 @@ private suspend fun resolveStoredOAuth(
     }
 }
 
-private suspend fun resolveApiKey(
+internal suspend fun resolveApiKey(
     authContext: AuthContext,
     apiKey: ApiKeyAuth,
     providerId: String,

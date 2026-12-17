@@ -249,6 +249,30 @@ class ModelsTest {
     }
 
     @Test
+    fun checkAuthDoesNotRefreshOAuthWrittenAfterTheCredentialRead() = runTest {
+        val store = InMemoryCredentialStore()
+        store.modify("prov") { OAuthCredential(access = "expired", refresh = "r", expires = 0) }
+        val credentials = object : CredentialStore by store {
+            var reads = 0
+
+            override suspend fun read(providerId: String): Credential? =
+                if (reads++ == 0) null else store.read(providerId)
+        }
+        val oauth = FakeOAuth()
+        val auth = testProviderAuth(
+            apiKey = credentialApiKeyAuth(fallback = "key").apiKey,
+            oauth = oauth
+        )
+        val registry = Models(listOf(provider(auth = auth)), credentials = credentials)
+
+        val result = registry.checkAuth("prov")
+
+        assertEquals(0, oauth.refreshCalls)
+        assertEquals(1, credentials.reads)
+        assertEquals(AuthCheck("test", AuthType.API_KEY), result)
+    }
+
+    @Test
     fun storedOAuthCheckDoesNotRefreshOrResolve() = runTest {
         val store = InMemoryCredentialStore()
         store.modify("prov") {
