@@ -43,6 +43,62 @@ class DocumentBodyReaderTest {
     fun tearDown() = server.shutdown()
 
     @Test
+    fun `negotiated Markdown is returned from the first GET without a browser or another request`() =
+        runTest {
+            val markdown = "# Title\n\n**Body**\n"
+            server.enqueue(document("text/markdown; charset=utf-8", markdown))
+
+            val result = reader().read(url())
+
+            assertEquals(PageContent.Text(url(), null, markdown, 200), result)
+            assertEquals(1, server.requestCount)
+            val request = server.takeRequest()
+            assertEquals("GET", request.method)
+            assertEquals("text/markdown, text/html;q=0.9, */*;q=0.1", request.getHeader("Accept"))
+        }
+
+    @Test
+    fun `HTML and ambiguous types defer to the browser even at a file URL`() = runTest {
+        for (type in listOf(
+            "text/html",
+            "application/xhtml+xml",
+            "application/octet-stream",
+            null
+        )) {
+            val response = MockResponse().setBody("<html>Not the rendered page</html>")
+            if (type != null) response.setHeader("Content-Type", type)
+            server.enqueue(response)
+
+            assertNull(reader().read(url("/paper.pdf")), type)
+        }
+    }
+
+    @Test
+    fun `only negotiation and access failures defer to the browser on the first GET`() = runTest {
+        for (status in listOf(401, 403, 406, 415, 503)) {
+            server.enqueue(document("text/markdown", "error").setResponseCode(status))
+            assertNull(reader().read(url()), "HTTP $status")
+        }
+        for (status in listOf(204, 205, 404, 429, 500)) {
+            server.enqueue(
+                MockResponse().setResponseCode(status).setHeader("Content-Type", "text/html")
+            )
+            val error = assertFailsWith<WebFetchException> { reader().read(url()) }
+            assertContains(error.message.orEmpty(), "HTTP $status")
+        }
+    }
+
+    @Test
+    fun `a file identified by the browser does not renegotiate or fall back again`() = runTest {
+        server.enqueue(document("text/html", "error").setResponseCode(406))
+
+        val error = assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.PDF) }
+
+        assertContains(error.message.orEmpty(), "HTTP 406")
+        assertNull(server.takeRequest().getHeader("Accept"))
+    }
+
+    @Test
     fun `GET uses the redirected URL and status and preserves charset and whitespace`() = runTest {
         val text = "  café\r\n\t# literal  \n\n"
         server.enqueue(redirectTo("/final.txt"))
@@ -52,7 +108,7 @@ class DocumentBodyReaderTest {
                 .setBody(Buffer().write(text.toByteArray(Charsets.ISO_8859_1)))
         )
 
-        val result = reader().read(url("/start"), DocumentKind.TEXT)
+        val result = reader().read(url("/start"))
 
         assertEquals(
             PageContent.Text(url("/final.txt"), null, text, 203, TextFormat.PLAIN),
@@ -126,7 +182,7 @@ class DocumentBodyReaderTest {
             )) {
                 server.enqueue(redirectTo(path))
                 server.enqueue(document(type, "# Title"))
-                val result = assertIs<PageContent.Text>(reader().read(url(), DocumentKind.TEXT))
+                val result = assertIs<PageContent.Text>(reader().read(url()))
                 assertEquals(expected, result.format, path)
                 assertEquals("# Title", result.content)
             }
@@ -138,7 +194,7 @@ class DocumentBodyReaderTest {
             val prefix = "  [\"" + "€".repeat(MAX_CONTENT_CHARS)
             server.enqueue(document("application/json", "$prefix\"]  \n"))
 
-            val result = assertIs<PageContent.Text>(reader().read(url(), DocumentKind.TEXT))
+            val result = assertIs<PageContent.Text>(reader().read(url()))
 
             assertEquals(prefix.take(MAX_CONTENT_CHARS + 1), result.content)
             assertEquals(TextFormat.PREFORMATTED, result.format)
@@ -152,7 +208,7 @@ class DocumentBodyReaderTest {
 
         assertEquals(
             PageContent.Text(url(), null, xml, 200, TextFormat.PREFORMATTED),
-            reader().read(url(), DocumentKind.TEXT)
+            reader().read(url())
         )
     }
 
@@ -167,7 +223,7 @@ class DocumentBodyReaderTest {
                 .setBody(Buffer().write(Base64.getDecoder().decode(png)))
         )
 
-        val result = assertIs<PageContent.Image>(reader().read(url(), DocumentKind.IMAGE))
+        val result = assertIs<PageContent.Image>(reader().read(url()))
 
         assertEquals(url("/final.png"), result.url)
         assertEquals(203, result.httpStatus)
@@ -181,7 +237,7 @@ class DocumentBodyReaderTest {
         server.enqueue(document("image/png", "<html>Not an image</html>"))
 
         val wrongType =
-            assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.IMAGE) }
+            assertFailsWith<WebFetchException> { reader().read(url()) }
         val wrongBody =
             assertFailsWith<WebFetchException> { reader().read(url(), DocumentKind.IMAGE) }
         assertContains(wrongType.message.orEmpty(), "image/gif")
@@ -233,7 +289,7 @@ class DocumentBodyReaderTest {
             text
         })
 
-        val result = reader.read(url(), DocumentKind.PDF)
+        val result = reader.read(url())
 
         assertEquals(
             PageContent.Text(

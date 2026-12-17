@@ -20,9 +20,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.MediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -44,105 +42,115 @@ internal class DocumentBodyReader(
         { url, file -> extractPdf(context, url, file) }
     )
 
-    suspend fun read(url: String, kind: DocumentKind): PageContent = when (kind) {
-        DocumentKind.TEXT -> {
-            val text = download(url, kind, readBody = ::readText)
-            text.toPageContent(text.payload, textFormat(text.type, text.url))
-        }
+    /**
+     * Returns null for browser navigation. If the browser already identified a file,
+     * require that kind and do not negotiate Markdown again.
+     */
+    suspend fun read(url: String, expectedKind: DocumentKind? = null): PageContent? =
+        when (val result = download(url, expectedKind)) {
+            null -> null
 
-        DocumentKind.PDF -> {
-            val pdf = download(url, kind, discard = { it.delete() }, readBody = ::spoolPdf)
-            try {
-                val text =
-                    withTimeoutOrNull(EXTRACT_TIMEOUT_MS) {
-                        extractPdf(pdf.url.toString(), pdf.payload)
-                    }
-                        ?: throw WebFetchException("Timed out extracting PDF from ${pdf.url}")
-                pdf.toPageContent(text.take(OUTPUT_LIMIT), TextFormat.PLAIN)
+            is Download.Ready -> result.page
+
+            is Download.Pdf -> try {
+                val text = withTimeoutOrNull(EXTRACT_TIMEOUT_MS) {
+                    extractPdf(result.url, result.file)
+                } ?: throw WebFetchException("Timed out extracting PDF from ${result.url}")
+                PageContent.Text(
+                    result.url,
+                    null,
+                    text.take(OUTPUT_LIMIT),
+                    result.status,
+                    TextFormat.PLAIN
+                )
             } finally {
-                pdf.payload.delete()
+                result.file.delete()
             }
         }
 
-        DocumentKind.IMAGE -> {
-            val image = download(url, kind, readBody = ::readImage)
-            PageContent.Image(image.url.toString(), image.status, image.payload)
-        }
-
-        else -> throw IllegalArgumentException("Only text, PDF, and image bodies can be read")
+    private sealed interface Download {
+        class Ready(val page: PageContent) : Download
+        class Pdf(val url: String, val status: Int, val file: File) : Download
     }
 
-    private class Download<T>(
-        val url: HttpUrl,
-        val status: Int,
-        val type: MediaType,
-        val payload: T
-    ) {
-        fun toPageContent(content: String, format: TextFormat) = PageContent.Text(
-            url = url.toString(),
-            title = null,
-            content = content,
-            httpStatus = status,
-            format = format
-        )
-    }
-
-    private suspend fun <T> download(
-        url: String,
-        kind: DocumentKind,
-        discard: (T) -> Unit = {},
-        readBody: (ResponseBody, String) -> T
-    ): Download<T> = suspendCancellableCoroutine { continuation ->
-        val target = url.toHttpUrlOrNull()
-            ?: throw WebFetchException("Document URL must be HTTP(S)")
-        val call = client.newCall(Request.Builder().url(target).get().build())
-        val timeout = client.callTimeoutMillis.toLong().takeIf { it > 0 } ?: CALL_TIMEOUT_MS
-        call.timeout().timeout(minOf(timeout, CALL_TIMEOUT_MS), MILLISECONDS)
-        // Keep the response and all blocking body reads on the callback. Cancellation
-        // must still reach the call after headers arrive, when a read may be blocked.
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                continuation.resumeWithException(fetchFailure(url, e))
+    private suspend fun download(url: String, expectedKind: DocumentKind?): Download? =
+        suspendCancellableCoroutine { continuation ->
+            val target = url.toHttpUrlOrNull()
+                ?: throw WebFetchException("Document URL must be HTTP(S)")
+            val request = Request.Builder().url(target)
+            if (expectedKind == null) {
+                request.header("Accept", "text/markdown, text/html;q=0.9, */*;q=0.1")
             }
+            val call = client.newCall(request.build())
+            val timeout = client.callTimeoutMillis.toLong().takeIf { it > 0 } ?: CALL_TIMEOUT_MS
+            call.timeout().timeout(minOf(timeout, CALL_TIMEOUT_MS), MILLISECONDS)
+            // Keep the response and all blocking body reads on the callback. Cancellation
+            // must still reach the call after headers arrive, when a read may be blocked.
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    continuation.resumeWithException(fetchFailure(url, e))
+                }
 
-            override fun onResponse(call: Call, response: Response) {
-                // OkHttp's HttpUrl guarantees HTTP(S), including after redirects.
-                val finalUrl = response.request.url.toString()
-                val status = response.code
-                var download: Download<T>? = null
-                try {
-                    response.use {
-                        if (!it.isSuccessful) {
-                            throw WebFetchException("Failed to fetch $finalUrl: HTTP $status")
-                        }
-                        val type = it.header("Content-Type")
-                        if (classifyContentType(type) != kind) {
-                            val actual = type?.takeIf { it.isNotBlank() } ?: "missing Content-Type"
-                            throw WebFetchException(
-                                "Expected $kind at $finalUrl (HTTP $status), received $actual"
-                            )
-                        }
-                        download = Download(
-                            it.request.url,
-                            status,
-                            checkNotNull(it.body.contentType()),
-                            readBody(it.body, finalUrl)
+                override fun onResponse(call: Call, response: Response) {
+                    var download: Download? = null
+                    try {
+                        response.use { download = readResponse(it, expectedKind) }
+                    } catch (e: Exception) {
+                        (download as? Download.Pdf)?.file?.delete()
+                        val source = "${response.request.url} (HTTP ${response.code})"
+                        continuation.resumeWithException(
+                            if (e is IOException) fetchFailure(source, e) else e
                         )
+                        return
                     }
-                } catch (e: Exception) {
-                    download?.let { discard(it.payload) }
-                    continuation.resumeWithException(
-                        if (e is IOException) fetchFailure("$finalUrl (HTTP $status)", e) else e
-                    )
-                    return
+                    // The caller only owns the temp file once the continuation runs.
+                    continuation.resume(download) { _, result, _ ->
+                        (result as? Download.Pdf)?.file?.delete()
+                    }
                 }
-                // The caller only owns the temp file once the continuation runs.
-                continuation.resume(checkNotNull(download)) { _, result, _ ->
-                    discard(result.payload)
-                }
+            })
+        }
+
+    private fun readResponse(response: Response, expectedKind: DocumentKind?): Download? {
+        val target = response.request.url
+        val url = target.toString()
+        val status = response.code
+        if (!response.isSuccessful) {
+            // A browser may have the right session, or the server may reject negotiation.
+            if (expectedKind == null && status in BROWSER_FALLBACK_STATUSES) return null
+            throw WebFetchException("Failed to fetch $url: HTTP $status")
+        }
+        if (status == 204 || status == 205) {
+            throw WebFetchException("No content at $url: HTTP $status")
+        }
+        val type = response.header("Content-Type")
+        val kind = classifyContentType(type)
+        if (expectedKind != null && kind != expectedKind) {
+            val actual = type?.takeIf { it.isNotBlank() } ?: "missing Content-Type"
+            throw WebFetchException(
+                "Expected $expectedKind at $url (HTTP $status), received $actual"
+            )
+        }
+        val body = response.body
+        return when (kind) {
+            DocumentKind.HTML, DocumentKind.UNKNOWN -> null
+
+            DocumentKind.TEXT -> {
+                val format = textFormat(checkNotNull(body.contentType()), target)
+                Download.Ready(PageContent.Text(url, null, readText(body, url), status, format))
             }
-        })
+
+            DocumentKind.IMAGE -> Download.Ready(
+                PageContent.Image(url, status, readImage(body, url))
+            )
+
+            DocumentKind.PDF -> Download.Pdf(url, status, spoolPdf(body, url))
+
+            DocumentKind.UNSUPPORTED -> throw WebFetchException(
+                "Unsupported content type at $url: $type"
+            )
+        }
     }
 
     private fun readText(body: ResponseBody, url: String): String {
@@ -223,6 +231,7 @@ internal class DocumentBodyReader(
     }
 
     private companion object {
+        val BROWSER_FALLBACK_STATUSES = setOf(401, 403, 406, 415, 503)
         const val CALL_TIMEOUT_MS = 30_000L
         const val EXTRACT_TIMEOUT_MS = 30_000L
         const val MAX_PDF_BYTES = 25L * 1024 * 1024

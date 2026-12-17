@@ -47,11 +47,12 @@ class WebViewPageFetcher(private val context: Context, client: OkHttpClient) : P
     private val defuddleBundle: String by lazy { readDefuddleBundle() }
 
     override suspend fun fetch(url: String): PageContent {
+        bodyReader.read(url)?.let { return it }
         val result = withTimeoutOrNull(LOAD_TIMEOUT_MS) { loadInHiddenWebView(url) }
             ?: throw WebFetchException("Timed out loading or reading $url in Android WebView")
         return when (result) {
             is BrowserRead.Rendered -> result.page
-            is BrowserRead.File -> bodyReader.read(result.url, result.kind)
+            is BrowserRead.File -> checkNotNull(bodyReader.read(result.url, result.kind))
         }
     }
 
