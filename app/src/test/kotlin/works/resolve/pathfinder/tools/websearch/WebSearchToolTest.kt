@@ -161,21 +161,31 @@ class WebSearchToolTest {
         }
 
     @Test
-    fun `no results yields chosen message`() = runBlocking<Unit> {
-        server.enqueue(MockResponse().setBody("""{"web":{"results":[]}}"""))
-        val result = tool().execute("t1", tool().prepare(args(query = "nothing")), {})
-        assertEquals("No results found for \"nothing\".", resultText(result))
-        assertFalse(result.isError)
-        assertEquals(0, (result.details as JsonObject).arr("results")?.size)
-
-        server.enqueue(MockResponse().setBody("{}"))
-        val malformed = assertFailsWith<IllegalStateException> {
-            tool().execute("t2", tool().prepare(args(query = "nothing")), {})
+    fun `Brave search with omitted web or empty results returns no matches`() = runBlocking<Unit> {
+        for (body in listOf(
+            """{"type":"search","query":{"original":"nothing"},"mixed":{"main":[]}}""",
+            """{"web":{"results":[]}}"""
+        )) {
+            server.enqueue(MockResponse().setBody(body))
+            val result = tool().execute("t1", tool().prepare(args(query = "nothing")), {})
+            assertEquals("No results found for \"nothing\".", resultText(result))
+            assertFalse(result.isError)
+            assertEquals(0, (result.details as JsonObject).arr("results")?.size)
         }
-        assertEquals(
-            "Brave search response is missing the web.results array",
-            malformed.message
-        )
+    }
+
+    @Test
+    fun `Brave rejects malformed responses rather than reporting no matches`() = runBlocking<Unit> {
+        for (body in listOf("{}", """{"type":"search","web":{}}""")) {
+            server.enqueue(MockResponse().setBody(body))
+            val malformed = assertFailsWith<IllegalStateException> {
+                tool().execute("t2", tool().prepare(args(query = "nothing")), {})
+            }
+            assertEquals(
+                "Brave search response is missing the web.results array",
+                malformed.message
+            )
+        }
     }
 
     @Test

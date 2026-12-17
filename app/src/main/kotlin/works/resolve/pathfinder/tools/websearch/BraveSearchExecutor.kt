@@ -53,6 +53,8 @@ class BraveSearchExecutor(
 
         val data = lenientJson.parseToJsonElement(response.body) as? JsonObject
             ?: throw IllegalStateException("Brave search response was not a JSON object")
+        // Brave omits the entire web section when there are no web matches.
+        if ("web" !in data && data.string("type") == "search") return emptyList()
         val results = data.obj("web")?.arr("results")
             ?: throw IllegalStateException("Brave search response is missing the web.results array")
         return results.mapIndexed { index, element ->
