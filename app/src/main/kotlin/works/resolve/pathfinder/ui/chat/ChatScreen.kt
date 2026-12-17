@@ -75,6 +75,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.keepScreenOn
@@ -259,7 +260,6 @@ fun ChatScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
-    var pendingComposerFocus by remember { mutableStateOf<String?>(null) }
 
     // Panel scroll state lives above the Chat/Tree switch so each view keeps
     // its own position across view toggles. A different transcript starts
@@ -316,6 +316,22 @@ fun ChatScreen(
     }
     val chatRoot = backStack.lastOrNull() == ChatNavKey && uiState.status == ChatStatus.Ready
     val openProviders: () -> Unit = { backStack.add(ProvidersNavKey) }
+
+    // Dismissal returns to the current chat. A drawer action can target a different
+    // session, which may finish loading before or after the drawer closes.
+    var pendingComposerFocus by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(drawerState.isOpen) {
+        if (drawerState.isOpen) {
+            pendingComposerFocus = uiState.activeSessionId.takeIf {
+                chatRoot && conversationView == ConversationView.Chat
+            }
+        }
+    }
+
+    fun closeDrawer(focusSessionId: String? = null) {
+        pendingComposerFocus = focusSessionId
+        scope.launch { drawerState.close() }
+    }
 
     // The tree is a view of the root, not a separate destination.
     BackHandler(enabled = chatRoot && conversationView == ConversationView.Tree) {
@@ -589,15 +605,15 @@ fun ChatScreen(
                 activeSessionId = uiState.activeSessionId,
                 onSessionSearchQueryChange = onSessionSearchQueryChange,
                 onNewSession = {
-                    scope.launch { drawerState.close() }
+                    closeDrawer()
                     onNewSession { sessionId -> pendingComposerFocus = sessionId }
                 },
                 onSwitchSession = { sessionId ->
-                    scope.launch { drawerState.close() }
+                    closeDrawer(focusSessionId = sessionId)
                     onSwitchSession(sessionId)
                 },
                 onOpenSettings = {
-                    scope.launch { drawerState.close() }
+                    closeDrawer()
                     backStack.add(SettingsNavKey)
                 }
             )
@@ -659,7 +675,12 @@ private fun ChatDrawerContent(
     onSwitchSession: (String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    ModalDrawerSheet(drawerState = drawerState) {
+    // Material keeps the closed sheet composed. Focus properties stop at nested
+    // focus targets, so the search action and list items need the same rule.
+    val drawerFocus = Modifier.focusProperties {
+        if (drawerState.isClosed) canFocus = false
+    }
+    ModalDrawerSheet(drawerState = drawerState, modifier = drawerFocus) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -689,7 +710,10 @@ private fun ChatDrawerContent(
             placeholder = { Text(stringResource(R.string.session_search_hint)) },
             trailingIcon = {
                 if (sessionSearchQuery.isNotEmpty()) {
-                    IconButton(onClick = { onSessionSearchQueryChange("") }) {
+                    IconButton(
+                        onClick = { onSessionSearchQueryChange("") },
+                        modifier = drawerFocus
+                    ) {
                         Icon(
                             Icons.Filled.Close,
                             contentDescription = stringResource(R.string.search_clear)
@@ -701,7 +725,13 @@ private fun ChatDrawerContent(
         val queryBlank = trimJsWhitespace(sessionSearchQuery).isEmpty()
         val listedSessions =
             if (queryBlank) sessionSummaries else sessionSearchResults
-        LazyColumn(modifier = Modifier.weight(1f)) {
+        val listState = rememberLazyListState()
+        // Reset offscreen so even the first frame of a swipe shows the top.
+        // New rows can otherwise move the keyed first visible item down while closed.
+        if (drawerState.isClosed) {
+            LaunchedEffect(listedSessions, runs) { listState.requestScrollToItem(0) }
+        }
+        LazyColumn(modifier = Modifier.weight(1f), state = listState) {
             // The one-time summary build has not landed yet: show a loading
             // affordance instead of an empty session list.
             if (queryBlank && !sessionSummariesLoaded) {
@@ -717,7 +747,14 @@ private fun ChatDrawerContent(
                 for ((id, run) in runs) {
                     if (listedSessions.none { it.id == id }) {
                         item(key = id) {
-                            SessionItem(id, run.prompt, run, activeSessionId, onSwitchSession)
+                            SessionItem(
+                                id,
+                                run.prompt,
+                                run,
+                                activeSessionId,
+                                onSwitchSession,
+                                modifier = drawerFocus
+                            )
                         }
                     }
                 }
@@ -728,7 +765,8 @@ private fun ChatDrawerContent(
                     summary.firstMessage,
                     runs[summary.id],
                     activeSessionId,
-                    onSwitchSession
+                    onSwitchSession,
+                    modifier = drawerFocus
                 )
             }
             if (!queryBlank && listedSessions.isEmpty()) {
@@ -764,7 +802,8 @@ private fun SessionItem(
     title: String,
     run: ConversationRun?,
     activeSessionId: String?,
-    onSwitchSession: (String) -> Unit
+    onSwitchSession: (String) -> Unit,
+    modifier: Modifier
 ) {
     NavigationDrawerItem(
         label = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -787,7 +826,7 @@ private fun SessionItem(
         },
         selected = id == activeSessionId,
         onClick = { if (id != activeSessionId) onSwitchSession(id) },
-        modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
+        modifier = modifier.padding(NavigationDrawerItemDefaults.ItemPadding)
     )
 }
 
