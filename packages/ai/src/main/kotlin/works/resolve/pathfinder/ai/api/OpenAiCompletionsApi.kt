@@ -31,7 +31,6 @@ import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.OpenAiCompletionsCompat
 import works.resolve.pathfinder.ai.PromptCacheKeyMode
-import works.resolve.pathfinder.ai.ProviderAuthException
 import works.resolve.pathfinder.ai.ProviderResponse
 import works.resolve.pathfinder.ai.ProviderStreamException
 import works.resolve.pathfinder.ai.SessionAffinityFormat
@@ -49,9 +48,7 @@ import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolChoice
 import works.resolve.pathfinder.ai.TranscriptContext
 import works.resolve.pathfinder.ai.Usage
-import works.resolve.pathfinder.ai.api.resolveCloudflareBaseUrl
 import works.resolve.pathfinder.ai.calculateCost
-import works.resolve.pathfinder.ai.hasHeader
 import works.resolve.pathfinder.ai.headersToRecord
 import works.resolve.pathfinder.ai.mergeHeaders
 import works.resolve.pathfinder.ai.toModelThinkingLevel
@@ -210,19 +207,7 @@ class OpenAiCompletionsApi(
             resolveTranscript(context, model.compat.supportsMidConvoSystemMessages)
         val state = StreamingState(model, startedAtMs)
         try {
-            // Header-based auth (e.g. Cloudflare's cf-aig-authorization)
-            // stands in for an apiKey.
-            val hasAuthHeader = hasHeader(options.headers, "authorization") ||
-                hasHeader(options.headers, "cf-aig-authorization")
-            val apiKey = options.apiKey
-                ?: if (hasAuthHeader) {
-                    null
-                } else {
-                    throw ProviderAuthException(
-                        "No API key for provider: ${model.provider}"
-                    )
-                }
-
+            val apiKey = getClientApiKey(model.provider, options.apiKey, options.headers)
             val grammarToolInputProperties = createGrammarToolInputProperties(
                 getDeclaredTools(normalizedContext.messages),
                 model.compat.supportsOpenAIGrammarTools
@@ -262,8 +247,7 @@ class OpenAiCompletionsApi(
                 ),
                 mapOf("Accept" to "text/event-stream")
             ).filterValues { it != null }.mapValues { it.value!! }
-            val url = resolveCloudflareBaseUrl(model.baseUrl, options.env)
-                .trimEnd('/') + "/chat/completions"
+            val url = model.baseUrl.trimEnd('/') + "/chat/completions"
             val request = TransportRequest(
                 url = url,
                 bearerToken = apiKey,

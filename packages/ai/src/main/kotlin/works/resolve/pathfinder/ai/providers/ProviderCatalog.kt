@@ -82,6 +82,19 @@ class CatalogProvider(
     /** Distinct model API ids, including APIs with no Kotlin implementation. */
     val apis: Set<String> get() = models.mapTo(mutableSetOf()) { it.api }
 
+    // Gateway's catalog can temporarily lose its Workers AI models without losing the API.
+    private val runtimeApis: Set<String> get() = when (id) {
+        "cloudflare-ai-gateway" -> setOf(
+            ChatApiRegistry.ANTHROPIC_MESSAGES,
+            ChatApiRegistry.OPENAI_COMPLETIONS,
+            ChatApiRegistry.OPENAI_RESPONSES
+        )
+
+        "cloudflare-workers-ai" -> setOf(ChatApiRegistry.OPENAI_COMPLETIONS)
+
+        else -> apis
+    }
+
     /**
      * Auth prompts still missing values: the first prompt maps to the API
      * key ([key]), later prompts to their [env] slot. Empty means the
@@ -157,7 +170,7 @@ class CatalogProvider(
         baseUrl = baseUrl,
         auth = auth,
         models = models,
-        apis = apis.mapNotNull { apiId ->
+        apis = runtimeApis.mapNotNull { apiId ->
             ChatApiRegistry.create(
                 apiId,
                 transport,
@@ -168,6 +181,9 @@ class CatalogProvider(
                 val wrapped = when {
                     id == "azure" && apiId == ChatApiRegistry.OPENAI_COMPLETIONS ->
                         AzureOpenAiCompletionsChatApi(api)
+
+                    id == "cloudflare-ai-gateway" || id == "cloudflare-workers-ai" ->
+                        cloudflareStreams(api)
 
                     else -> api
                 }

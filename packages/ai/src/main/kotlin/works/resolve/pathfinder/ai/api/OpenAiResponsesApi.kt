@@ -76,19 +76,23 @@ private fun isChatGPTSignIn(model: Model, apiKey: String?): Boolean = model.prov
     apiKey != null &&
     !apiKey.startsWith("sk-")
 
-/** Header-based auth stands in for a key ("unused" sentinel). */
 internal fun getClientApiKey(
     provider: String,
     apiKey: String?,
     headers: Map<String, String?>
-): String {
-    if (apiKey != null) return apiKey
-    if (hasHeader(headers, "authorization") ||
-        hasHeader(headers, "cf-aig-authorization")
+): String? {
+    if (apiKey == null &&
+        !hasHeader(headers, "authorization") &&
+        !hasHeader(headers, "cf-aig-authorization")
     ) {
-        return "unused"
+        throw ProviderAuthException("No API key for provider: $provider")
     }
-    throw ProviderAuthException("No API key for provider: $provider")
+    // The SDK applies null header overrides after bearer auth. OkHttp receives the
+    // bearer separately, so suppress it before nulls are removed from the headers.
+    val removed = headers.any { (name, value) ->
+        value == null && name.equals("Authorization", ignoreCase = true)
+    }
+    return if (removed) null else apiKey ?: "unused"
 }
 
 internal fun detectSessionAffinityFormat(model: Model): SessionAffinityFormat =
