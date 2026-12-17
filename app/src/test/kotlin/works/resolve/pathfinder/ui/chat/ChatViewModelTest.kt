@@ -143,6 +143,60 @@ internal class ChatViewModelTest : ChatHarnessTest() {
         }
 
     @Test
+    fun personaEditsBeforeFirstSendPreserveModelAndSelectionHistory() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            h.credentials.creds["zai"] = ApiKeyCredential("k")
+            h.seedStartupDefault("zai", "glm-4.7")
+            val vm = h.newViewModel()
+            val id = vm.awaitState { it.status == ChatStatus.Ready }.activeSessionId!!
+            vm.selectModel("zai", "glm-5.3")
+            vm.awaitState { it.selectedModel?.modelId == "glm-5.3" }
+            mainDispatcherRule.scheduler.advanceUntilIdle()
+            val selection = h.liveManager(id).getEntries()
+
+            for (edit in listOf("Short", "Short answers")) {
+                vm.setCustomPrompt(edit)
+                vm.awaitState { it.customPrompt == edit }
+                mainDispatcherRule.scheduler.advanceUntilIdle()
+            }
+            vm.exchange(h, "Question", "Answer")
+            assertEquals("glm-5.3", h.streamedModels.single().id)
+            val entries = h.stored(id)!!.getBranch()
+            assertEquals(selection, entries.filterNot { it is MessageEntry })
+            val head = entries.filterIsInstance<MessageEntry>().first().message as SystemMessage
+            assertEquals("Short answers", head.sections?.get("preamble"))
+        }
+
+    @Test
+    fun personaEditsApplyToTheNextRunNotSteering() = runTest(mainDispatcherRule.scheduler) {
+        val h = harness()
+        h.credentials.creds["zai"] = ApiKeyCredential("k")
+        val vm = h.newViewModel()
+        val id = vm.awaitState { it.status == ChatStatus.Ready }.activeSessionId!!
+        val gate = CompletableDeferred<Unit>()
+        h.scriptedStreams.add(h.gatedStream("first", gate))
+        h.scriptedStreams.add(h.gatedStream("steered", gate))
+        vm.onDraftChange("Question")
+        vm.send()
+        vm.awaitStreaming { it.streaming != null }
+        vm.setCustomPrompt("Short answers")
+        vm.awaitState { it.customPrompt == "Short answers" }
+        vm.onDraftChange("Steer")
+        vm.send()
+        vm.awaitState { it.queued.steering.isNotEmpty() }
+        gate.complete(Unit)
+        vm.awaitState { it.runs.isEmpty() }
+        suspend fun patches() = h.stored(id)!!.buildSessionContext().messages
+            .filterIsInstance<SystemMessage>().drop(1).map { it.sections }
+        assertTrue(patches().isEmpty())
+
+        vm.exchange(h, "Next", "Reply")
+        mainDispatcherRule.scheduler.advanceUntilIdle()
+        assertEquals(listOf(mapOf("preamble" to "Short answers")), patches())
+    }
+
+    @Test
     fun resetSignal_followsSuccessfulIntents_andNeverGetsStale() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()

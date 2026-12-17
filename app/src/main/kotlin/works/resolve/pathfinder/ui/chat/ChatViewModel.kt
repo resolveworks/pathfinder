@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -240,17 +239,6 @@ class ChatViewModel(
                     conversations.forEachLive { searchProviders.applyTo(it.agent) }
                 }
         }
-        // Prompt changes apply like pi's restart: rebuild the agent over the
-        // same manager so the transcript replays and the next request records
-        // a section-patch system message. The initial snapshot is already
-        // applied when the session is created.
-        viewModelScope.launch {
-            settingsStore.settings
-                .map { it.customPrompt }
-                .distinctUntilChanged()
-                .drop(1)
-                .collect { recreateAgentForPromptChange() }
-        }
     }
 
     // ---- intents ----
@@ -403,7 +391,6 @@ class ChatViewModel(
         }
     }
 
-    /** Persists the custom system prompt; not applied mid-run (see the settings collector). */
     fun setCustomPrompt(customPrompt: String) {
         viewModelScope.launch {
             try {
@@ -421,7 +408,7 @@ class ChatViewModel(
         val state = _uiState.value
         val current = conversation ?: return
         if (!state.canSend) return
-        when (conversations.send(current, state.draft.trim())) {
+        when (conversations.send(current, state.draft.trim(), state.customPrompt)) {
             ConversationRepository.SendResult.SENT -> _uiState.update { it.copy(draft = "") }
 
             ConversationRepository.SendResult.BUSY -> setError(UiString(R.string.error_busy))
@@ -616,7 +603,6 @@ class ChatViewModel(
 
     private suspend fun adopt(
         @StringRes error: Int,
-        resetNavigation: Boolean = true,
         load: suspend () -> LiveConversation?
     ): LiveConversation? {
         val incoming = try {
@@ -659,12 +645,8 @@ class ChatViewModel(
             it.copy(
                 activeSessionId = incoming.id,
                 sessionWarnings = warnings,
-                startKey = if (resetNavigation) ChatNavKey else it.startKey,
-                navigationEpoch = if (resetNavigation) {
-                    it.navigationEpoch + 1
-                } else {
-                    it.navigationEpoch
-                },
+                startKey = ChatNavKey,
+                navigationEpoch = it.navigationEpoch + 1,
                 treeRows = buildTreeRows(manager.getTree(), manager.getLeafId(), it.treeFilter),
                 draft = sessionDrafts[incoming.id].orEmpty()
             )
@@ -691,19 +673,6 @@ class ChatViewModel(
                 }
             }
         }.filter(reportedSessionWarnings::add).onEach { logger.warn(it.toString()) }
-
-    /**
-     * Rebuilds the bound session's agent for a prompt change, pi's restart
-     * equivalent. A change during a run is skipped: it lands at the next
-     * adoption (session switch or app restart), like pi's restart semantics.
-     * Binding the rebuild re-applies web_search credential gating.
-     */
-    private suspend fun recreateAgentForPromptChange() {
-        val current = conversation ?: return
-        adopt(R.string.error_config_invalid, resetNavigation = false) {
-            conversations.rebuild(current)
-        }
-    }
 
     private fun bind(incoming: LiveConversation) {
         observation?.cancel()

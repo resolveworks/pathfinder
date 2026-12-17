@@ -113,9 +113,9 @@ class AgentSession(
     /** Tools available for per-session activation. */
     private val tools: List<AgentTool> = emptyList(),
     /** Custom persona replacing the built-in preamble (pi's customPrompt). */
-    private val customPrompt: String? = null,
+    customPrompt: String? = null,
     /** Text appended as the addendum section (pi's appendSystemPrompt). */
-    private val appendSystemPrompt: String = "",
+    appendSystemPrompt: String = "",
     /** Provider stack for compaction summarization; null disables automatic compaction. */
     private val models: Models? = null,
     /**
@@ -271,8 +271,8 @@ class AgentSession(
 
     val isIdle: Boolean get() = !agentRunActive && !isCompacting
 
-    /** The session's complete prompt configuration, derived once from the constructor inputs. */
-    private val promptConfig = PromptConfig(
+    @Volatile
+    private var promptConfig = PromptConfig(
         customPrompt = customPrompt,
         appendSystemPrompt = appendSystemPrompt
     )
@@ -503,7 +503,8 @@ class AgentSession(
      * Submit one prompt: the user message is created here (persisted to the
      * session tree on its message_end), and the agent run plus post-run
      * continuation loop execute in a single job so [abort] cancels runs and
-     * backoff alike.
+     * backoff alike. The app supplies its saved [customPrompt] at submission;
+     * only a new run adopts it, never steering or follow-up messages.
      *
      * While a prompt cycle is active, pi's classification applies: with
      * [streamingBehavior] the text is queued as steering (delivered before
@@ -531,11 +532,15 @@ class AgentSession(
      *   during pre-prompt compaction cancels that compaction, then stops the run at
      *   `agent_start` (see [runPrePromptCompaction]).
      */
-    suspend fun prompt(text: String, streamingBehavior: StreamingBehavior? = null) {
+    suspend fun prompt(
+        text: String,
+        streamingBehavior: StreamingBehavior? = null,
+        customPrompt: String? = promptConfig.customPrompt
+    ) {
         val needsAuthCheck = synchronized(lock) {
             ensureAcceptingWork()
             if (isEmittingAgentSettled) {
-                deferredSettledActions.add { prompt(text, streamingBehavior) }
+                deferredSettledActions.add { prompt(text, streamingBehavior, customPrompt) }
                 return
             }
             if (manualCompactionJob != null || navigationJob != null) {
@@ -557,6 +562,7 @@ class AgentSession(
                     if (agentRunActive) {
                         false
                     } else {
+                        promptConfig = promptConfig.copy(customPrompt = customPrompt)
                         agentRunAbortRequested = false
                         agentRunActive = true
                         _isStreaming.value = true

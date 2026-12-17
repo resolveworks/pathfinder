@@ -23,13 +23,11 @@ import works.resolve.pathfinder.ai.ThinkingContent
 import works.resolve.pathfinder.codingagent.core.CreateAgentSessionResult
 import works.resolve.pathfinder.codingagent.core.SessionError
 import works.resolve.pathfinder.codingagent.core.SessionErrorCode
-import works.resolve.pathfinder.codingagent.core.SessionManager
 import works.resolve.pathfinder.codingagent.core.StreamingBehavior
 
 /** Retains the parts of the zero-replay event stream that a returning screen cannot read from AgentState. */
 @MainThread
 internal class LiveConversation(
-    val manager: SessionManager,
     val result: CreateAgentSessionResult,
     parent: CoroutineScope,
     private val onAssistantStart: (LiveConversation) -> Unit,
@@ -46,7 +44,7 @@ internal class LiveConversation(
     )
 
     val agent = result.session
-    val id = manager.getSessionId()
+    val id = agent.sessionManager.getSessionId()
     private val scope = parent + SupervisorJob(parent.coroutineContext[Job])
     private val _progress = MutableStateFlow(Progress())
     val progress = _progress.asStateFlow()
@@ -74,12 +72,12 @@ internal class LiveConversation(
         }
     }
 
-    fun send(text: String) {
+    fun send(text: String, customPrompt: String) {
         val behavior = if (agent.isStreaming.value) StreamingBehavior.STEER else null
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             pendingPrompts += coroutineContext.job
             try {
-                agent.prompt(text, behavior)
+                agent.prompt(text, behavior, customPrompt)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

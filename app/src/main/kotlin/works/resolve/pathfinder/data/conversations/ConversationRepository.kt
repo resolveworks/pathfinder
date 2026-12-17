@@ -76,19 +76,14 @@ class ConversationRepository(
         activate(openSession(file) ?: return null)
     }
 
-    /** A persona change rebuilds the agent over the same tree, never during a prompt. */
-    internal suspend fun rebuild(conversation: LiveConversation): LiveConversation? =
-        selection.withLock(owner = conversation) {
-            if (current !== conversation || !conversation.canRelease) return null
-            activate(conversation.manager)
-        }
-
     internal enum class SendResult { SENT, BUSY, START_FAILED }
 
-    internal fun send(conversation: LiveConversation, text: String): SendResult {
-        // Only a rebuild of this very agent can invalidate it during send. In particular,
-        // another conversation releasing its resources must not block a prompt here.
-        if (current !== conversation || selection.holdsLock(conversation)) return SendResult.BUSY
+    internal fun send(
+        conversation: LiveConversation,
+        text: String,
+        customPrompt: String
+    ): SendResult {
+        if (current !== conversation) return SendResult.BUSY
         if (conversation.busy) {
             // Only a live stream can accept steering. Don't enqueue a second auth preflight
             // or send into a run that lost foreground protection and is still settling.
@@ -105,7 +100,7 @@ class ConversationRepository(
             conversation.dismissFailure()
             _runs.value += conversation.id to ConversationRun(text, running = true)
         }
-        conversation.send(text)
+        conversation.send(text, customPrompt)
         return SendResult.SENT
     }
 
@@ -162,7 +157,6 @@ class ConversationRepository(
             throw e
         }
         val incoming = LiveConversation(
-            manager,
             result,
             scope,
             onAssistantStart = { refreshSummary(it, onlyIfMissing = true) },
@@ -235,7 +229,7 @@ class ConversationRepository(
     }
 
     private fun refreshSummary(conversation: LiveConversation, onlyIfMissing: Boolean) {
-        val file = conversation.manager.getSessionFile() ?: return
+        val file = conversation.agent.sessionManager.getSessionFile() ?: return
         scope.launch {
             // A late directory scan or first-message read must not overwrite a completed run.
             summaryReads.withLock {
