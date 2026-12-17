@@ -365,6 +365,99 @@ internal class ChatViewModelTest : ChatHarnessTest() {
         }
 
     @Test
+    fun recreatedScreenReattachesBetweenDeltasWithoutRestartingTheRun() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+            val conversations = h.newRepository()
+            val first = h.newViewModel(conversations = conversations)
+            val id = first.awaitState { it.status == ChatStatus.Ready }.activeSessionId!!
+            val events = Channel<AssistantMessageEvent>()
+            h.scriptedStreams.add(events.receiveAsFlow())
+            first.onDraftChange("Hello")
+            first.send()
+            events.send(AssistantMessageEvent.Start(h.assistant("")))
+            val empty = h.assistant("").copy(content = listOf(TextContent("")))
+            events.send(AssistantMessageEvent.TextStart(0, empty))
+            events.send(AssistantMessageEvent.TextDelta(0, "one"))
+            first.awaitStreaming { it.streaming?.tail?.text == "one" }
+
+            clearViewModel(first)
+            events.send(AssistantMessageEvent.TextDelta(0, " two"))
+            mainDispatcherRule.scheduler.runCurrent()
+            val second = h.newViewModel(conversations = conversations)
+            val state = second.awaitState { it.status == ChatStatus.Ready }
+            assertEquals(id, state.activeSessionId)
+            assertTrue(state.isStreaming)
+            assertEquals("one two", second.streamingState.value.streaming?.tail?.text)
+            events.send(AssistantMessageEvent.TextDelta(0, " three"))
+            second.awaitStreaming { it.streaming?.tail?.text == "one two three" }
+            events.send(AssistantMessageEvent.Done(StopReason.STOP, h.assistant("one two three")))
+            events.close()
+
+            val done = second.awaitState { !it.isStreaming && it.messages.size == 3 }
+            assertEquals("one two three", done.messages.last().singleText())
+            assertNull(second.streamingState.value.streaming)
+            assertEquals(1, h.createdManagers.size)
+            assertEquals(1, h.streamedModels.size)
+            assertEquals(3, h.stored(id)!!.getEntries().filterIsInstance<MessageEntry>().size)
+            second.closeForTest()
+        }
+
+    @Test
+    fun reattachedScreenCanSeeTheQueueAndStopTheExistingRun() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+            val conversations = h.newRepository()
+            val first = h.newViewModel(conversations = conversations)
+            first.awaitState { it.status == ChatStatus.Ready }
+            h.scriptedStreams.add(h.gatedStream("never", CompletableDeferred()))
+            first.onDraftChange("Hello")
+            first.send()
+            first.awaitStreaming { it.streaming != null }
+            first.onDraftChange("Steer")
+            first.send()
+            val queue = first.awaitState { it.queued.steering == listOf("Steer") }.queued
+            clearViewModel(first)
+
+            val second = h.newViewModel(conversations = conversations)
+            val state = second.awaitState { it.status == ChatStatus.Ready }
+            assertEquals(queue, state.queued)
+            second.stop()
+            val stopped = second.awaitState { !it.isStreaming && it.messages.size == 3 }
+            assertNotNull(stopped.messages.last().errorMessage())
+            assertEquals(1, h.streamedModels.size)
+            second.closeForTest()
+        }
+
+    @Test
+    fun runFinishesAndUpdatesSummariesWithoutAScreen() = runTest(mainDispatcherRule.scheduler) {
+        val h = harness()
+        h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+        val conversations = h.newRepository()
+        val first = h.newViewModel(conversations = conversations)
+        val id = first.awaitState { it.status == ChatStatus.Ready }.activeSessionId
+        val gate = CompletableDeferred<Unit>()
+        h.scriptedStreams.add(h.gatedStream("done", gate))
+        first.onDraftChange("Hello")
+        first.send()
+        first.awaitState { it.isStreaming && it.sessionSummaries.singleOrNull()?.messageCount == 2 }
+        clearViewModel(first)
+        gate.complete(Unit)
+        withTimeout(5_000) {
+            conversations.summaries.first { it?.singleOrNull()?.messageCount == 3 }
+        }
+        val second = h.newViewModel(conversations = conversations)
+        val state = second.awaitState { it.status == ChatStatus.Ready }
+        assertEquals(id, state.activeSessionId)
+        assertFalse(state.isStreaming)
+        assertEquals("done", state.messages.last().singleText())
+        assertEquals(1, h.createdAgents.size)
+        second.closeForTest()
+    }
+
+    @Test
     fun abort_showsTheAbortedRow_andListsTheSession() = runTest(mainDispatcherRule.scheduler) {
         val h = harness()
         val vm = h.newViewModel()

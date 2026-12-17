@@ -1,5 +1,6 @@
 package works.resolve.pathfinder.ui.chat
 
+import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mikepenz.markdown.model.State
@@ -20,7 +21,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.flow.filterNot
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -29,10 +29,8 @@ import kotlinx.coroutines.withContext
 import org.slf4j.LoggerFactory
 import works.resolve.pathfinder.LoginProcessGuard
 import works.resolve.pathfinder.R
-import works.resolve.pathfinder.agent.AgentEvent
 import works.resolve.pathfinder.agent.AgentState
 import works.resolve.pathfinder.ai.AssistantMessage
-import works.resolve.pathfinder.ai.AssistantMessageEvent
 import works.resolve.pathfinder.ai.Message
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.ModelThinkingLevel
@@ -45,34 +43,21 @@ import works.resolve.pathfinder.ai.getSupportedThinkingLevels
 import works.resolve.pathfinder.ai.providers.AuthPrompt
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
 import works.resolve.pathfinder.ai.utils.trimJsWhitespace
-import works.resolve.pathfinder.ai.utils.uuidv7
 import works.resolve.pathfinder.codingagent.core.AgentSession
 import works.resolve.pathfinder.codingagent.core.CreateAgentSessionResult
 import works.resolve.pathfinder.codingagent.core.ReadonlySessionManager
 import works.resolve.pathfinder.codingagent.core.SessionError
-import works.resolve.pathfinder.codingagent.core.SessionErrorCode
-import works.resolve.pathfinder.codingagent.core.SessionManager
 import works.resolve.pathfinder.codingagent.core.SettingsManager
-import works.resolve.pathfinder.codingagent.core.StreamingBehavior
 import works.resolve.pathfinder.codingagent.core.exportSessionToJsonl
+import works.resolve.pathfinder.data.conversations.ConversationRepository
+import works.resolve.pathfinder.data.conversations.LiveConversation
 import works.resolve.pathfinder.data.settings.SettingsRepository
-import works.resolve.pathfinder.runtime.AgentFactory
 import works.resolve.pathfinder.tools.websearch.SearchProviderService
 import works.resolve.pathfinder.tools.websearch.WebSearchTool
 
 /**
- * Chat screen controller. Owns configuration, sessions, and the active
- * [AgentSession]; projects everything into an immutable [ChatUiState] (UDF),
- * except the per-chunk streaming surfaces that live in [streamingState].
- *
- * Transcript persistence lives inside the runtime: every append (message,
- * model/thinking change, compaction, navigation) reaches the session file
- * inline at event time through the session manager, and a session file is
- * created lazily — a new chat is absent from the drawer until its first
- * user or assistant message commits (pi's selector behavior; starting at the
- * user message keeps the prompt durable if the first turn never completes).
- * Storage failures fail the run and surface as a save error while the
- * in-memory tree keeps its entries.
+ * Projects the selected conversation and configuration into [ChatUiState].
+ * Only the streaming row observes the per-chunk [streamingState].
  *
  * Navigation is state, not effects: intents that complete configuration set
  * [ChatUiState.startKey] (and bump [ChatUiState.navigationEpoch]) atomically
@@ -85,14 +70,10 @@ class ChatViewModel(
     private val settingsManager: SettingsManager,
     private val catalog: ProviderCatalog,
     private val authService: ProviderAuthService,
-    private val sessionsDir: File,
+    private val conversations: ConversationRepository,
     /** Disposable cache where pi-style exports are staged before sharing. */
     private val shareCacheDir: File,
-    /** New session ids; pi's uuidv7 (SessionManager.create's default). */
-    private val sessionIdFactory: () -> String = ::uuidv7,
-    /** Where session manager IO runs; the test harness keeps it on virtual time. */
     private val sessionIoDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val agentFactory: AgentFactory,
     /** Process-wide scope for teardown work that must outlive this ViewModel. */
     private val processScope: CoroutineScope,
     /** Resolves a provider/model pair to the effective request model; throwing input is surfaced as a safe unknown-model error. */
@@ -208,13 +189,9 @@ class ChatViewModel(
      * [ModelSettingsController.selectModel] thereafter. App-owned values (active session id,
      * show-thinking, system prompt) flow through [settingsStore].
      */
-    private var agent: AgentSession? = null
-
-    /** Mutable manager backing the bound agent; live prompt changes rebuild over the same one. */
-    private var activeManager: SessionManager? = null
-    private var agentStateJob: Job? = null
-    private var agentEventsJob: Job? = null
-    private var agentRunStateJob: Job? = null
+    private var conversation: LiveConversation? = null
+    private val agent: AgentSession? get() = conversation?.agent
+    private var observation: Job? = null
 
     /** Read view over the bound session's tree (pi's ReadonlySessionManager); null while none is bound. */
     private val activeSession: ReadonlySessionManager?
@@ -228,23 +205,10 @@ class ChatViewModel(
     private var observedAgentModel: Model? = null
 
     /** Transcript parse cache (see [TranscriptMarkdownCache]). */
-    private val transcriptMarkdown = TranscriptMarkdownCache()
+    private var transcriptMarkdown = TranscriptMarkdownCache()
 
     /**
-     * Delta fold of the streaming assistant message (null while none
-     * streams); see [StreamingMessageFold].
-     */
-    private var streamingFold: StreamingMessageFold? = null
-
-    /**
-     * Conflated signal that the streaming tail grew. The collector
-     * materializes the tail text once per main-loop pass — the per-frame
-     * ceiling — instead of once per delta; the fold's appends stay O(delta).
-     */
-    private val tailGrew = MutableStateFlow(0L)
-
-    /**
-     * Unsent input per session, synced only at [activateSession] boundaries:
+     * Unsent input per session, synced only at [adopt] boundaries:
      * the outgoing draft is stashed under its session, the incoming session's
      * draft is loaded. Divergence from pi, whose single process-global editor
      * survives session switches: drafts must stay with their conversation —
@@ -254,16 +218,16 @@ class ChatViewModel(
     private val reportedSessionWarnings = mutableSetOf<UiString>()
 
     init {
+        viewModelScope.launch { initialize() }
         viewModelScope.launch {
-            tailGrew.collect {
-                val fold = streamingFold ?: return@collect
-                _streamingState.update { state -> state.copy(streaming = fold.snapshot()) }
+            conversations.summaries.collect { summaries ->
+                if (summaries == null) return@collect
+                _uiState.update {
+                    it.copy(sessionSummaries = summaries, sessionSummariesLoaded = true)
+                }
+                sessionSearch.onSummariesChanged(summaries)
             }
         }
-        viewModelScope.launch { initialize() }
-        // The one-time summary build runs beside startup: Ready publishes
-        // without waiting on it.
-        viewModelScope.launch { buildSessionSummaries() }
         viewModelScope.launch {
             searchProviders.state
                 .map { it.activeProviderId to it.activeConfigured }
@@ -296,6 +260,7 @@ class ChatViewModel(
     }
 
     fun dismissError() {
+        conversation?.dismissFailure()
         _uiState.update { it.copy(error = null) }
     }
 
@@ -449,11 +414,18 @@ class ChatViewModel(
     }
 
     fun send() {
-        viewModelScope.launch { sendInternal() }
+        val state = _uiState.value
+        val current = conversation ?: return
+        if (!state.canSend) return
+        if (conversations.send(current, state.draft.trim())) {
+            _uiState.update { it.copy(draft = "") }
+        } else {
+            setError(UiString(R.string.error_busy))
+        }
     }
 
     fun stop() {
-        viewModelScope.launch { agent?.abort() }
+        conversation?.stop()
     }
 
     /**
@@ -548,53 +520,19 @@ class ChatViewModel(
     fun newSession(onCreated: (String) -> Unit = {}) {
         viewModelScope.launch {
             if (rejectWhileBusy()) return@launch
-            val sessionId = try {
-                // Memory-only: nothing touches disk, and the new session is
-                // absent from the drawer until its first user message commits.
-                val manager = SessionManager.create(
-                    sessionsDir,
-                    idFactory = sessionIdFactory,
-                    ioDispatcher = sessionIoDispatcher
-                )
-                val result = tryCreateAgent(manager) ?: return@launch
-                if (!activateSession(manager, result)) return@launch
-                manager.getSessionId()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                setError(UiString(R.string.error_session_create), e)
-                return@launch
-            }
-            onCreated(sessionId)
+            val created = adopt(R.string.error_session_create) { conversations.create() }
+            if (created != null) onCreated(created.id)
         }
     }
 
-    /**
-     * Switches to a session listed in the summaries (which carry its file,
-     * like pi's picker-to-resume handoff); an unlisted id surfaces a safe
-     * error.
-     */
     fun switchSession(sessionId: String) {
         viewModelScope.launch {
             if (rejectWhileBusy()) return@launch
-            try {
-                val file = _uiState.value.sessionSummaries
-                    .firstOrNull { it.id == sessionId }?.path
-                    ?: run {
-                        setError(UiString(R.string.error_session_missing))
-                        return@launch
-                    }
-                val manager = openSession(file)
-                if (manager == null) {
+            adopt(R.string.error_session_load) {
+                conversations.open(sessionId) ?: run {
                     setError(UiString(R.string.error_session_missing))
-                    return@launch
+                    null
                 }
-                val result = tryCreateAgent(manager) ?: return@launch
-                if (!activateSession(manager, result)) return@launch
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                setError(UiString(R.string.error_session_load), e)
             }
         }
     }
@@ -607,10 +545,10 @@ class ChatViewModel(
             val runtime = settingsManager.getSettings()
             refreshCredentialSurfaces()
 
-            // NeedsConfiguration means exactly "no configured provider at
-            // all"; once any provider credential resolves, the app enters
-            // the chat directly with a derived initial model.
-            if (providerCredentials.state.value.modelOptions.isEmpty()) {
+            // Removing the last credential must not hide an already running conversation.
+            if (conversations.current == null &&
+                providerCredentials.state.value.modelOptions.isEmpty()
+            ) {
                 _uiState.update {
                     it.copy(
                         status = ChatStatus.NeedsConfiguration,
@@ -633,27 +571,14 @@ class ChatViewModel(
             }
             if (!defaultAvailable && !defaultProvider.isNullOrBlank() &&
                 !defaultModelId.isNullOrBlank() &&
-                catalog.getProvider(defaultProvider!!)?.model(defaultModelId) != null
+                catalog.getProvider(defaultProvider)?.model(defaultModelId) != null
             ) {
                 setError(UiString(R.string.error_model_unavailable))
             }
 
-            val manager = resolveSession(appSettings.activeSessionId)
-            // Build the agent before committing any state: a factory failure
-            // must never leave a Ready UI or persisted active-session id.
-            val result = tryCreateAgent(manager)
-            if (result == null) {
-                _uiState.update {
-                    it.copy(
-                        status = ChatStatus.Failed,
-                        error = UiString(R.string.error_config_invalid)
-                    )
-                }
-                return
-            }
-            if (!activateSession(manager, result)) {
-                // The active-id write failed: a safe settings error is already
-                // surfaced; never report Ready with nothing bound.
+            val initial =
+                adopt(R.string.error_init) { conversations.resume(appSettings.activeSessionId) }
+            if (initial == null) {
                 _uiState.update { it.copy(status = ChatStatus.Failed) }
                 return
             }
@@ -672,116 +597,48 @@ class ChatViewModel(
         }
     }
 
-    /**
-     * One-time background build of the drawer's summary list — the only
-     * decode of every session file (Ready publishes without waiting on it,
-     * and [patchActiveSessionSummary] keeps the list current from then on).
-     * Sets [ChatUiState.sessionSummariesLoaded] even when the list is empty.
-     */
-    private suspend fun buildSessionSummaries() {
-        val summaries = SessionManager.list(sessionsDir, ioDispatcher = sessionIoDispatcher)
-        _uiState.update {
-            it.copy(sessionSummaries = summaries, sessionSummariesLoaded = true)
-        }
-        sessionSearch.onSummariesChanged(summaries)
-    }
-
-    /**
-     * pi's continueRecent: the stored active session, else the most recently
-     * modified session file, else a new one. The most-recent fallback ranks
-     * by file mtime — pi's continueRecent shape — not the message-derived
-     * `modified` the drawer rows sort by. The stored id can point at a
-     * never-flushed session (process death before any message committed)
-     * — no file matches and the flow falls through exactly as for any other
-     * missing session.
-     */
-    private suspend fun resolveSession(activeSessionId: String?): SessionManager {
-        if (activeSessionId != null) {
-            SessionManager.findSessionById(sessionsDir, activeSessionId, sessionIoDispatcher)
-                ?.let { file -> openSession(file)?.let { return it } }
-        }
-        SessionManager.findMostRecentSession(sessionsDir, sessionIoDispatcher)
-            ?.let { file -> openSession(file)?.let { return it } }
-        return SessionManager.create(
-            sessionsDir,
-            idFactory = sessionIdFactory,
-            ioDispatcher = sessionIoDispatcher
-        )
-    }
-
-    /**
-     * Opens [file], or null when it is not a session (a file the user
-     * cannot open must never block startup); [SessionErrorCode.STORAGE]
-     * failures surface.
-     */
-    private suspend fun openSession(file: File): SessionManager? = try {
-        SessionManager.open(file, idFactory = sessionIdFactory, ioDispatcher = sessionIoDispatcher)
-    } catch (e: SessionError) {
-        when (e.code) {
-            SessionErrorCode.STORAGE -> throw e
-
-            else -> {
-                logger.warn("session_open_skipped: file={}", file.name, e)
-                null
-            }
-        }
-    }
-
-    // ---- session / agent lifecycle ----
-
-    /**
-     * Makes [session] active with a prebuilt [agent]: persists the active id,
-     * binds the agent, and (unless [resetNavigation] is false) returns to the
-     * chat surface. Only called after the factory accepted the settings.
-     * Returns false when persisting the active id fails; in that case nothing
-     * is committed.
-     *
-     * Summaries are not touched here: activation changes no session file;
-     * [AgentEvent.MessageEnd] patches the active row when one changes.
-     */
-    private suspend fun activateSession(
-        manager: SessionManager,
-        result: CreateAgentSessionResult,
-        resetNavigation: Boolean = true
-    ): Boolean {
-        try {
-            settingsStore.setActiveSessionId(manager.getSessionId())
+    private suspend fun adopt(
+        @StringRes error: Int,
+        resetNavigation: Boolean = true,
+        load: suspend () -> LiveConversation?
+    ): LiveConversation? {
+        val incoming = try {
+            load() ?: return null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            setError(UiString(R.string.error_settings_save), e)
-            return false
+            val message = when (e) {
+                is ConversationRepository.Busy -> R.string.error_busy
+                is ConversationRepository.InvalidConfiguration -> R.string.error_config_invalid
+                is ConversationRepository.SelectionWriteFailed -> R.string.error_settings_save
+                else -> error
+            }
+            setError(UiString(message), e)
+            return null
         }
-        val agent = result.session
-        val conversation = agent.sessionManager
+
+        // A running conversation can advance during prefetch. Use an isolated cache and
+        // project the live snapshot again on Main when attaching the observers.
+        val cache = TranscriptMarkdownCache()
+        withContext(defaultDispatcher) { incoming.agent.projectCommittedTranscript(cache) }
+        if (conversations.current !== incoming) return null
         val outgoing = _uiState.value
         outgoing.activeSessionId?.let { id ->
             if (outgoing.draft.isBlank()) {
                 sessionDrafts.remove(id)
             } else {
-                sessionDrafts[id] =
-                    outgoing.draft
+                sessionDrafts[id] = outgoing.draft
             }
         }
-        val draft = sessionDrafts[manager.getSessionId()].orEmpty()
-        // Prefetch the incoming conversation's parses off the main thread
-        // (dropping the outgoing session's cache) before anything binds, so
-        // the first Ready frame renders fully. This suspension stays ahead
-        // of the binding, keeping the no-suspend window below intact.
-        transcriptMarkdown.clear()
-        withContext(defaultDispatcher) { agent.projectCommittedTranscript() }
-        this.agent?.dispose()
-        // Do not suspend between binding and publishing the session id:
-        // collection can start immediately, and a frame must never render
-        // incoming messages with the outgoing session's scroll state.
-        bindAgent(agent)
-        activeManager = manager
-        streamingFold = null
-        _streamingState.value = StreamingUiState()
-        val warnings = takeUnreportedSessionWarnings(result)
+        transcriptMarkdown = cache
+        val warnings = takeUnreportedSessionWarnings(incoming.result)
+        val manager = incoming.agent.sessionManager
+        // Keep binding and selection in one Main turn: a frame must never render the
+        // incoming transcript with the outgoing conversation's scroll state.
+        bind(incoming)
         _uiState.update {
             it.copy(
-                activeSessionId = manager.getSessionId(),
+                activeSessionId = incoming.id,
                 sessionWarnings = warnings,
                 startKey = if (resetNavigation) ChatNavKey else it.startKey,
                 navigationEpoch = if (resetNavigation) {
@@ -789,45 +646,12 @@ class ChatViewModel(
                 } else {
                     it.navigationEpoch
                 },
-                messages = agent.projectCommittedTranscript(),
-                treeRows = buildTreeRows(
-                    conversation.getTree(),
-                    conversation.getLeafId(),
-                    it.treeFilter
-                ),
-                queued = QueuedMessagesUi(),
-                draft = draft
+                treeRows = buildTreeRows(manager.getTree(), manager.getLeafId(), it.treeFilter),
+                draft = sessionDrafts[incoming.id].orEmpty()
             )
         }
-        return true
+        return incoming
     }
-
-    /**
-     * Resolves the session and builds an agent for it: validation happens
-     * before anything is committed. Returns null on failure (safe error set).
-     */
-    private suspend fun prepareAdoption(): Pair<SessionManager, CreateAgentSessionResult>? {
-        val manager = try {
-            resolveSession(settingsStore.currentSettings().activeSessionId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            setError(UiString(R.string.error_session_create), e)
-            return null
-        }
-        val result = tryCreateAgent(manager) ?: return null
-        return manager to result
-    }
-
-    private suspend fun tryCreateAgent(sessionManager: SessionManager): CreateAgentSessionResult? =
-        try {
-            agentFactory.create(sessionManager)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            setError(UiString(R.string.error_config_invalid), e)
-            null
-        }
 
     // Adoption marks diagnostics reported, even if a snackbar never finishes.
     // Only the pending display list is replaced when another runtime is adopted.
@@ -856,169 +680,74 @@ class ChatViewModel(
      * Binding the rebuild re-applies web_search credential gating.
      */
     private suspend fun recreateAgentForPromptChange() {
-        val current = agent ?: return
-        if (_uiState.value.isStreaming) return
-        val manager = activeManager ?: return
-        val result = tryCreateAgent(manager) ?: return
-        // A run or session switch raced the rebuild: leave the binding alone.
-        if (agent !== current || _uiState.value.isStreaming) return
-        activateSession(manager, result, resetNavigation = false)
+        val current = conversation ?: return
+        adopt(R.string.error_config_invalid, resetNavigation = false) {
+            conversations.rebuild(current)
+        }
     }
 
-    private fun bindAgent(newAgent: AgentSession) {
-        searchProviders.applyTo(newAgent)
-        agentStateJob?.cancel()
-        agentEventsJob?.cancel()
-        agentRunStateJob?.cancel()
-        agent = newAgent
+    private fun bind(incoming: LiveConversation) {
+        observation?.cancel()
+        conversation = incoming
+        searchProviders.applyTo(incoming.agent)
         observedAgentMessages = null
         observedPendingToolCalls = emptySet()
         observedAgentModel = null
-        streamingFold = null
-        agentStateJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            newAgent.state.collect { state -> onAgentState(state) }
-        }
-        // Session run-active state (pi's session isStreaming) spans the
-        // whole prompt cycle — retry backoff and inter-run compaction
-        // included, where the agent's own per-run flag reports idle — so the
-        // busy projection is driven from here rather than
-        // [AgentState.isStreaming]. StateFlow replay also lands a binding
-        // made mid-run in the busy state.
-        agentRunStateJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            newAgent.isStreaming.collect { runActive ->
-                _uiState.update { it.copy(isStreaming = runActive) }
-                if (agentRunActive && !runActive) scheduleSummaryPatch()
-                agentRunActive = runActive
+        observation = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                incoming.agent.state.collect(::onAgentState)
             }
-        }
-        // Events are zero-replay flow: the subscriber must be bound before
-        // any prompt starts. MessageUpdate is the per-chunk hot path: it
-        // feeds the streaming fold directly and touches nothing else, so
-        // every handled event stays on Main.immediate. The agent reduces
-        // state before emitting each event, and both collectors run on
-        // Main.immediate, so onAgentState and onAgentEvent observe agent
-        // emissions in FIFO order.
-        agentEventsJob = viewModelScope.launch {
-            newAgent.events.collect { event -> onAgentEvent(event) }
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                incoming.agent.isStreaming.collect { active ->
+                    _uiState.update { it.copy(isStreaming = active) }
+                }
+            }
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                observeProgress(incoming)
+            }
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                observeStreaming(incoming)
+            }
         }
     }
 
-    /** Projects session lifecycle events into transient UI surfaces. */
-    private fun onAgentEvent(event: AgentEvent) {
-        when (event) {
-            is AgentEvent.AutoRetryStart -> _uiState.update {
-                it.copy(retryStatus = AutoRetryStatus(event.attempt, event.maxAttempts))
+    private suspend fun observeProgress(incoming: LiveConversation) {
+        var revision = incoming.progress.value.treeRevision
+        incoming.progress.collect { progress ->
+            val refresh = revision != progress.treeRevision
+            revision = progress.treeRevision
+            val failure = when (progress.failure) {
+                LiveConversation.Failure.AUTH -> UiString(R.string.error_prompt_auth)
+                LiveConversation.Failure.BUSY -> UiString(R.string.error_already_streaming)
+                LiveConversation.Failure.SAVE -> UiString(R.string.error_session_save)
+                null -> null
             }
-
-            is AgentEvent.AutoRetryEnd -> _uiState.update { it.copy(retryStatus = null) }
-
-            is AgentEvent.QueueUpdate -> _uiState.update {
-                it.copy(queued = QueuedMessagesUi(event.steering, event.followUp))
-            }
-
-            is AgentEvent.CompactionStart -> _uiState.update { it.copy(isCompacting = true) }
-
-            is AgentEvent.CompactionEnd -> {
-                _uiState.update {
-                    it.copy(
-                        isCompacting = false,
-                        messages = if (event.result != null) {
-                            projectCommittedFromLiveState()
-                        } else {
-                            it.messages
-                        },
-                        treeRows = treeRows(it.treeFilter)
-                    )
-                }
-            }
-
-            // Summarization-retry events are deliberately unsurfaced.
-            is AgentEvent.SummarizationRetryScheduled,
-            is AgentEvent.SummarizationRetryAttemptStart,
-            is AgentEvent.SummarizationRetryFinished
-            -> Unit
-
-            // The streaming fold is driven by the assistant message
-            // lifecycle: the start's boundary partial seeds it, MessageUpdate
-            // feeds boundaries and deltas into it.
-            is AgentEvent.MessageStart -> {
-                val message = event.message
-                if (message is AssistantMessage) {
-                    streamingFold = StreamingMessageFold(transcriptMarkdown::parse)
-                        .apply { onBoundary(message) }
-                    publishStreamingFold()
-                    // The first user message creates the file; the assistant
-                    // start that follows is the first point the drawer can
-                    // read it while the run is still streaming.
-                    val sessionId = activeSession?.getSessionId()
-                    if (_uiState.value.sessionSummaries.none { it.id == sessionId }) {
-                        scheduleSummaryPatch(force = true)
-                    }
-                }
-            }
-
-            is AgentEvent.MessageUpdate -> when (val streamEvent = event.assistantMessageEvent) {
-                is AssistantMessageEvent.Boundary -> {
-                    streamingFold?.onBoundary(streamEvent.partial)
-                    publishStreamingFold()
-                }
-
-                is AssistantMessageEvent.TextDelta -> {
-                    streamingFold?.appendDelta(streamEvent.contentIndex, streamEvent.delta)
-                    tailGrew.update { it + 1L }
-                }
-
-                is AssistantMessageEvent.ThinkingDelta -> {
-                    streamingFold?.appendDelta(streamEvent.contentIndex, streamEvent.delta)
-                    tailGrew.update { it + 1L }
-                }
-
-                is AssistantMessageEvent.ToolCallDelta -> Unit
-
-                is AssistantMessageEvent.Start,
-                is AssistantMessageEvent.Done,
-                is AssistantMessageEvent.Error -> Unit
-            }
-
-            // Re-project on tree growth, not agent-transcript growth: an
-            // auto-retry or overflow recovery removes the error message from
-            // agent state while the append-only tree keeps it. A message may
-            // also create the session file (or land in an existing one), so
-            // the active session's drawer row is patched here —
-            // model/thinking appends do not change any observable summary
-            // field. This is also where a retained streaming row hands off to
-            // its committed row (see [onAgentState]): the two flow updates run
-            // in one synchronous Main block with no suspension between them,
-            // so Compose observes the committed row and the cleared streaming
-            // row in a single recomposition.
-            is AgentEvent.MessageEnd -> {
-                _uiState.update {
-                    it.copy(
-                        messages = projectCommittedFromLiveState(),
-                        treeRows = treeRows(it.treeFilter)
-                    )
-                }
-                // Lands the committed row and drops the streaming fold in
-                // the same synchronous Main block, so Compose observes the
-                // committed row and the cleared streaming row in a single
-                // recomposition.
-                streamingFold = null
-                _streamingState.update { it.copy(streaming = null) }
-                scheduleSummaryPatch()
-            }
-
-            // The session emits message_end before appending to the tree
-            // (pi's order), so a message_end projection may still see the
-            // branch without its newest message. By turn_end the append
-            // has settled, so rows can use their entry ids.
-            is AgentEvent.TurnEnd -> _uiState.update {
+            _uiState.update {
                 it.copy(
-                    messages = projectCommittedFromLiveState(),
-                    treeRows = treeRows(it.treeFilter)
+                    queued = QueuedMessagesUi(progress.queue.steering, progress.queue.followUp),
+                    retryStatus = progress.retry?.let { retry ->
+                        AutoRetryStatus(retry.attempt, retry.maxAttempts)
+                    },
+                    isCompacting = progress.compacting,
+                    messages = if (refresh) projectCommittedFromLiveState() else it.messages,
+                    treeRows = if (refresh) treeRows(it.treeFilter) else it.treeRows,
+                    error = failure ?: it.error
                 )
             }
+        }
+    }
 
-            else -> Unit
+    private suspend fun observeStreaming(incoming: LiveConversation) {
+        var projection: StreamingProjection? = null
+        incoming.streaming.collect { message ->
+            if (message == null) {
+                projection = null
+                _streamingState.value = StreamingUiState()
+            } else {
+                val renderer = projection ?: StreamingProjection(transcriptMarkdown::parse)
+                projection = renderer
+                _streamingState.value = StreamingUiState(renderer.render(message))
+            }
         }
     }
 
@@ -1044,12 +773,14 @@ class ChatViewModel(
     private fun projectCommittedFromLiveState(): List<TranscriptRow> =
         agent?.projectCommittedTranscript().orEmpty()
 
-    private fun AgentSession.projectCommittedTranscript(): List<TranscriptRow> {
+    private fun AgentSession.projectCommittedTranscript(
+        cache: TranscriptMarkdownCache = transcriptMarkdown
+    ): List<TranscriptRow> {
         val live = getLiveTranscript()
         return projectCommitted(
             live.messages,
             sessionManager.getBranch(),
-            transcriptMarkdown::parse,
+            cache::parse,
             live.pendingToolCalls
         )
     }
@@ -1083,12 +814,6 @@ class ChatViewModel(
         }
     }
 
-    /** Publishes the streaming fold's current projection, boundaries and deltas alike. */
-    private fun publishStreamingFold() {
-        val fold = streamingFold ?: return
-        _streamingState.update { it.copy(streaming = fold.snapshot()) }
-    }
-
     // ---- intent internals ----
 
     /** Re-projects tree rows after a session-applied model/thinking change. */
@@ -1108,8 +833,9 @@ class ChatViewModel(
         if (_uiState.value.status == ChatStatus.NeedsConfiguration &&
             providerCredentials.state.value.modelOptions.isNotEmpty()
         ) {
-            val prepared = prepareAdoption() ?: return
-            if (!activateSession(prepared.first, prepared.second)) return
+            adopt(R.string.error_session_create) {
+                conversations.resume(settingsStore.currentSettings().activeSessionId)
+            } ?: return
             _uiState.update {
                 it.copy(
                     status = ChatStatus.Ready,
@@ -1127,12 +853,10 @@ class ChatViewModel(
      * hook; the process may die first.
      */
     override fun onCleared() {
-        val outgoing = agent
         val ownerJob = viewModelScope.coroutineContext[Job]
         processScope.launch {
             // Android cancels the scope before onCleared; wait for its work to settle.
             ownerJob?.join()
-            outgoing?.dispose()
             authService.settleCredentialWrites()
         }
     }
@@ -1202,78 +926,6 @@ class ChatViewModel(
         modelSettings.projectSettings()
     }
 
-    private suspend fun sendInternal() {
-        val state = _uiState.value
-        if (state.status != ChatStatus.Ready) return
-        val text = state.draft.trim()
-        val currentAgent = agent
-        if (text.isEmpty() || currentAgent == null) return
-
-        _uiState.update { it.copy(draft = "") }
-        // Like pi's editor submit during streaming: route through prompt()
-        // with steering behavior, which enqueues for delivery before the
-        // next provider request.
-        val streamingBehavior = if (state.isStreaming) StreamingBehavior.STEER else null
-        try {
-            currentAgent.prompt(text, streamingBehavior)
-        } catch (e: CancellationException) {
-            // Abort or teardown: the agent committed its terminal state,
-            // which the manager appended inline.
-            throw e
-        } catch (e: SessionError) {
-            if (e.code == SessionErrorCode.AUTH) {
-                // Preflight rejection: nothing was persisted or sent.
-                setError(UiString(R.string.error_prompt_auth))
-            } else {
-                setError(UiString(R.string.error_session_save), e)
-            }
-        } catch (e: IllegalStateException) {
-            setError(UiString(R.string.error_already_streaming))
-        } catch (e: Exception) {
-            // The run already failed and committed its terminal state; a
-            // storage failure here is a save failure (the in-memory tree
-            // keeps its entries).
-            setError(UiString(R.string.error_session_save), e)
-        }
-    }
-
-    /** True while the bound session's prompt cycle is active; the settle transition triggers a patch. */
-    private var agentRunActive = false
-
-    /**
-     * Patches the active session's drawer row with one single-file read.
-     * MessageEnds mid-run return (the run-idle transition in [onAgentState]
-     * patches), except a [force]d patch for a session the drawer does not list
-     * yet — its first user message has already created the file. One landing
-     * when already idle patches immediately — whichever fires after the final
-     * file append reads the complete file. Overlapping reads at run
-     * boundaries race harmlessly: they read the same file, and the next
-     * trigger re-lands the row.
-     */
-    private fun scheduleSummaryPatch(force: Boolean = false) {
-        if (_uiState.value.isStreaming && !force) return
-        viewModelScope.launch { patchActiveSessionSummary() }
-    }
-
-    /**
-     * Re-reads only the active session's file and insert-or-replaces its
-     * drawer row. The sessions dir is app-private and only the active
-     * session's manager writes to it, so no other row can have changed
-     * since the one-time [buildSessionSummaries]; an unflushed session
-     * (null session file) or an unreadable file leaves the list as-is.
-     */
-    private suspend fun patchActiveSessionSummary() {
-        val file = activeSession?.getSessionFile() ?: return
-        val info = SessionManager.buildSessionInfo(file, sessionIoDispatcher) ?: return
-        _uiState.update { state ->
-            state.copy(
-                sessionSummaries = (state.sessionSummaries.filterNot { it.id == info.id } + info)
-                    .sortedByDescending { it.modified }
-            )
-        }
-        sessionSearch.onSummariesChanged(_uiState.value.sessionSummaries)
-    }
-
     /** True (and sets an error) when a session/config-changing intent arrives mid-stream. */
     private fun rejectWhileBusy(): Boolean {
         if (_uiState.value.isStreaming) {
@@ -1285,12 +937,6 @@ class ChatViewModel(
 
     // ---- helpers ----
 
-    /**
-     * Surfaces [message] as the UI error and logs message plus [cause] at
-     * the single error boundary — the only place otherwise-invisible
-     * failures become diagnosable on-device. [message] is a static UI
-     * string reference carrying no secrets.
-     */
     private fun setError(message: UiString, cause: Throwable? = null) {
         _uiState.update { it.copy(error = message) }
         logger.error(message.toString(), cause)
@@ -1313,17 +959,18 @@ class ChatViewModel(
  * the tail so opening the next thinking part doesn't add another row.
  * Earlier parts pick up any interleaved updates at the next boundary.
  */
-private class StreamingMessageFold(private val parse: (String) -> State) {
+private class StreamingProjection(private val parse: (String) -> State) {
     private var blocks: List<MarkdownBlock> = emptyList()
     private var tailIndex = -1
     private var tailStart = -1
     private var tailThinking = false
     private var thinkingPrefix = ""
-    private val tailText = StringBuilder()
+    private var boundary: AssistantMessage? = null
+    private var tailText = ""
     private var tailRevision = Any()
     private var errorMessage: String? = null
 
-    fun onBoundary(partial: AssistantMessage) {
+    private fun onBoundary(partial: AssistantMessage, text: String) {
         val content = partial.content
         val last = content.lastOrNull()
         val nextIndex = when (last) {
@@ -1348,24 +995,15 @@ private class StreamingMessageFold(private val parse: (String) -> State) {
         tailStart = nextStart
         tailThinking = last is ThinkingContent
         thinkingPrefix = if (tailThinking) joinThinkingParts(content, tailStart, tailIndex) else ""
-        tailText.clear()
-        when (last) {
-            is TextContent -> tailText.append(last.text)
-            is ThinkingContent -> tailText.append(last.thinking)
-            else -> Unit
-        }
+        tailText = text
         errorMessage = partial.errorMessage
 
         // An authoritative snapshot can replace rather than extend a tail.
         if (previous == null || !projectedTailText().startsWith(previous)) tailRevision = Any()
     }
 
-    fun appendDelta(contentIndex: Int, delta: String) {
-        if (contentIndex == tailIndex) tailText.append(delta)
-    }
-
     private fun projectedTailText(): String {
-        val text = tailText.toString()
+        val text = tailText
         if (!tailThinking) return text
         val trimmed = trimJsWhitespace(text)
         return when {
@@ -1375,7 +1013,13 @@ private class StreamingMessageFold(private val parse: (String) -> State) {
         }
     }
 
-    fun snapshot(): StreamingMessageUi {
+    fun render(message: LiveConversation.StreamingMessage): StreamingMessageUi {
+        if (message.boundary !== boundary) {
+            boundary = message.boundary
+            onBoundary(message.boundary, message.tail)
+        } else {
+            tailText = message.tail
+        }
         val text = projectedTailText()
         val visibleTail = if (tailThinking) text.isNotEmpty() else text.isNotBlank()
         return StreamingMessageUi(

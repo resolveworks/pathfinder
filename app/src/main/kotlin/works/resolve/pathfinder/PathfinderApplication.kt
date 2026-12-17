@@ -24,6 +24,7 @@ import works.resolve.pathfinder.ai.transport.OkHttpWebSocketTransport
 import works.resolve.pathfinder.codingagent.core.DEFAULT_PREAMBLE
 import works.resolve.pathfinder.codingagent.core.PromptConfig
 import works.resolve.pathfinder.codingagent.core.SettingsManager
+import works.resolve.pathfinder.data.conversations.ConversationRepository
 import works.resolve.pathfinder.data.credentials.EncryptedCredentialStore
 import works.resolve.pathfinder.data.credentials.KeystoreAeadCipher
 import works.resolve.pathfinder.data.settings.SettingsRepository
@@ -41,11 +42,6 @@ import works.resolve.pathfinder.tools.websearch.TavilySearchExecutor
 import works.resolve.pathfinder.tools.websearch.WebSearchTool
 import works.resolve.pathfinder.ui.chat.ChatViewModel
 
-/**
- * Application-level manual dependency graph: every property is a lazy,
- * process-wide singleton owned here (no DI framework). No shared mutable
- * coroutine scope — the Preferences DataStore delegate owns its own scope.
- */
 class PathfinderApplication : Application() {
 
     /**
@@ -114,9 +110,7 @@ class PathfinderApplication : Application() {
     }
 
     /**
-     * Process-wide scope for best-effort cleanup that must outlive a
-     * ViewModel. Android has no deterministic process-exit hook, so teardown
-     * only starts the work; the OS may end the process before it completes.
+     * Conversations and credential writes outlive the Activity, not the process.
      */
     val processScope: CoroutineScope by lazy {
         CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -182,6 +176,15 @@ class PathfinderApplication : Application() {
         )
     }
 
+    private val conversations by lazy {
+        ConversationRepository(
+            File(filesDir, SESSIONS_DIRECTORY),
+            settingsRepository,
+            agentFactory,
+            processScope
+        )
+    }
+
     val chatViewModelFactory = viewModelFactory {
         initializer {
             ChatViewModel(
@@ -189,9 +192,8 @@ class PathfinderApplication : Application() {
                 settingsManager = settingsManager,
                 catalog = modelCatalog,
                 authService = authService,
-                sessionsDir = File(filesDir, SESSIONS_DIRECTORY),
+                conversations = conversations,
                 shareCacheDir = File(cacheDir, EXPORTS_DIRECTORY),
-                agentFactory = agentFactory,
                 processScope = processScope,
                 searchProviderService = searchProviderService,
                 webSearchTools = webSearchTools,

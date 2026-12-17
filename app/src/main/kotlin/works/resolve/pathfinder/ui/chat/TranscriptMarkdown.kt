@@ -111,9 +111,4 @@ internal class TranscriptMarkdownCache {
     fun parse(content: String): State = parsed.getOrPut(content) {
         parseTranscriptMarkdown(content)
     }
-
-    /** Bounded by the active session's text: dropped on session switch. */
-    fun clear() {
-        parsed.clear()
-    }
 }

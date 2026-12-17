@@ -77,6 +77,7 @@ import works.resolve.pathfinder.codingagent.core.DEFAULT_PREAMBLE
 import works.resolve.pathfinder.codingagent.core.SessionManager
 import works.resolve.pathfinder.codingagent.core.SettingsManager
 import works.resolve.pathfinder.codingagent.core.createAgentSession
+import works.resolve.pathfinder.data.conversations.ConversationRepository
 import works.resolve.pathfinder.data.settings.SettingsRepository
 import works.resolve.pathfinder.runtime.AgentFactory
 import works.resolve.pathfinder.runtime.NativeAgentFactory
@@ -182,7 +183,7 @@ internal class ChatHarness(
 ) {
     val viewModels = CopyOnWriteArrayList<ChatViewModel>()
 
-    /** Process-wide teardown scope; cancelled after each test. */
+    /** Process-wide scope for conversations and cleanup; cancelled after each test. */
     val processScope = CoroutineScope(SupervisorJob() + testDispatcher)
 
     val credentials = FakeCredentialStore()
@@ -360,19 +361,28 @@ internal class ChatHarness(
         }
     }
 
+    fun newRepository() = ConversationRepository(
+        sessionsDir,
+        settings,
+        factory,
+        processScope,
+        sessionIdFactory,
+        sessionIoDispatcher
+    )
+
+    /** By default simulate a cold start. Pass the same repository to recreate just the screen. */
     fun newViewModel(
         searchExecutors: List<SearchExecutor> =
-            listOf(BraveSearchExecutor(SearchTransport(OkHttpClient())))
+            listOf(BraveSearchExecutor(SearchTransport(OkHttpClient()))),
+        conversations: ConversationRepository = newRepository()
     ): ChatViewModel = ChatViewModel(
         settingsStore = settings,
         settingsManager = settingsManager,
         catalog = works.resolve.pathfinder.ai.testing.TestCatalogs.CATALOG,
         authService = authService,
-        sessionsDir = sessionsDir,
+        conversations = conversations,
         shareCacheDir = shareCacheDir,
-        sessionIdFactory = sessionIdFactory,
         sessionIoDispatcher = sessionIoDispatcher,
-        agentFactory = factory,
         processScope = processScope,
         modelResolver = modelResolver,
         searchProviderService = searchProviders,
@@ -445,7 +455,7 @@ internal class ChatHarness(
         ioDispatcher = sessionIoDispatcher
     )
 
-    /** The live manager the ViewModel holds for [id] (includes buffered entries). */
+    /** The live manager the repository holds for [id] (includes buffered entries). */
     fun liveManager(id: String): SessionManager = createdManagers.first { it.getSessionId() == id }
 
     /** Re-reads a session from disk; null while it has never been flushed. */
