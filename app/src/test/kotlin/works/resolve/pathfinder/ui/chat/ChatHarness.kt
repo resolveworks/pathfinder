@@ -107,7 +107,7 @@ internal class FakeCredentialStore : CredentialStore {
     val creds = mutableMapOf<String, Credential>()
     var failWrites = false
     var beforeRead: (suspend () -> Unit)? = null
-    var beforeModify: (suspend () -> Unit)? = null
+    var beforeCommit: (suspend () -> Unit)? = null
     private fun check() {
         if (failWrites) throw java.io.IOException("credential store failed")
     }
@@ -124,10 +124,12 @@ internal class FakeCredentialStore : CredentialStore {
         providerId: String,
         update: suspend (Credential?) -> Credential?
     ): Credential? {
-        beforeModify?.invoke()
         check()
         val next = update(creds[providerId])
-        if (next != null) creds[providerId] = next
+        if (next != null) {
+            beforeCommit?.invoke()
+            creds[providerId] = next
+        }
         return creds[providerId]
     }
     override suspend fun delete(providerId: String) {
@@ -148,7 +150,9 @@ internal class FakeOAuthAuth(
         interaction: AuthInteraction,
         options: LoginOptions?
     ): OAuthCredential = loginFn(interaction)
-    override suspend fun refresh(credential: OAuthCredential): OAuthCredential = credential
+    var refreshFn: (OAuthCredential) -> OAuthCredential = { it }
+    override suspend fun refresh(credential: OAuthCredential): OAuthCredential =
+        refreshFn(credential)
     override suspend fun toAuth(credential: OAuthCredential): ModelAuth =
         ModelAuth(apiKey = credential.access)
 }
@@ -386,7 +390,6 @@ internal class ChatHarness(
         conversations = conversations,
         shareCacheDir = shareCacheDir,
         sessionIoDispatcher = sessionIoDispatcher,
-        processScope = processScope,
         modelResolver = modelResolver,
         searchProviderService = searchProviders,
         webSearchTools = searchExecutors.associate { executor ->
@@ -495,7 +498,6 @@ internal abstract class ChatHarnessTest {
     protected fun harness(): ChatHarness =
         ChatHarness(tmpFolder, mainDispatcherRule.testDispatcher).also { harnesses += it }
 
-    /** Invokes [ChatViewModel.onCleared] through its owner store. */
     protected fun clearViewModel(vm: ChatViewModel) {
         val store = androidx.lifecycle.ViewModelStore()
         val provider = androidx.lifecycle.ViewModelProvider(

@@ -2,7 +2,6 @@ package works.resolve.pathfinder.ai
 
 import java.util.Collections
 import java.util.WeakHashMap
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToLong
 import kotlin.time.Clock
 import kotlin.time.DurationUnit
@@ -10,7 +9,6 @@ import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -18,7 +16,6 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withContext
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
 import works.resolve.pathfinder.ai.ChatApi
@@ -134,7 +131,7 @@ class Provider(
  * written would leave only the spent token stored.
  */
 private class ServerCredentialWrites(private val delegate: CredentialStore) : CredentialStore {
-    private val pending = ConcurrentHashMap.newKeySet<CompletableDeferred<Unit>>()
+    private val pending = mutableSetOf<CompletableDeferred<Unit>>()
 
     override suspend fun read(providerId: String): Credential? = delegate.read(providerId)
 
@@ -145,11 +142,11 @@ private class ServerCredentialWrites(private val delegate: CredentialStore) : Cr
         update: suspend (current: Credential?) -> Credential?
     ): Credential? {
         val write = CompletableDeferred<Unit>()
-        pending.add(write)
+        synchronized(pending) { pending.add(write) }
         try {
             return delegate.modify(providerId, update)
         } finally {
-            pending.remove(write)
+            synchronized(pending) { pending.remove(write) }
             write.complete(Unit)
         }
     }
@@ -159,7 +156,8 @@ private class ServerCredentialWrites(private val delegate: CredentialStore) : Cr
     }
 
     suspend fun settled() {
-        pending.toList().forEach { it.await() }
+        val snapshot = synchronized(pending) { pending.toList() }
+        snapshot.forEach { it.await() }
     }
 }
 
@@ -278,11 +276,6 @@ class Models(
     /**
      * Persist a successful login. The credential itself is never logged; a
      * store failure surfaces as [ModelsError] (`auth`).
-     *
-     * Aborting before the store write starts cancels without persisting; once
-     * the write starts it runs to completion, because a login may have spent a
-     * single-use OAuth refresh token and its rotated credential must not be
-     * lost to the caller going away.
      */
     suspend fun login(
         providerId: String,
@@ -309,8 +302,9 @@ class Models(
         }
         currentCoroutineContext().ensureActive()
         try {
-            withContext(NonCancellable) {
-                serverCredentialWrites.modify(providerId) { credential }
+            serverCredentialWrites.modify(providerId) {
+                currentCoroutineContext().ensureActive()
+                credential
             }
         } catch (error: CancellationException) {
             throw error

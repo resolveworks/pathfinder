@@ -7,7 +7,6 @@ import com.mikepenz.markdown.model.State
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,13 +69,11 @@ class ChatViewModel(
     /** Shared process-wide settings manager: the only writer of runtime settings fields. */
     private val settingsManager: SettingsManager,
     private val catalog: ProviderCatalog,
-    private val authService: ProviderAuthService,
+    authService: ProviderAuthService,
     private val conversations: ConversationRepository,
     /** Disposable cache where pi-style exports are staged before sharing. */
     private val shareCacheDir: File,
     private val sessionIoDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    /** Process-wide scope for teardown work that must outlive this ViewModel. */
-    private val processScope: CoroutineScope,
     /** Resolves a provider/model pair to the effective request model; throwing input is surfaced as a safe unknown-model error. */
     private val modelResolver: (providerId: String, modelId: String) -> Model,
     /**
@@ -872,21 +869,6 @@ class ChatViewModel(
                     navigationEpoch = it.navigationEpoch + 1
                 )
             }
-        }
-    }
-
-    /**
-     * Best-effort analogue of pi's process-exit credential settle: a detached
-     * OAuth refresh may have already spent the single-use refresh token, so
-     * start waiting for its write. Android has no deterministic process-exit
-     * hook; the process may die first.
-     */
-    override fun onCleared() {
-        val ownerJob = viewModelScope.coroutineContext[Job]
-        processScope.launch {
-            // Android cancels the scope before onCleared; wait for its work to settle.
-            ownerJob?.join()
-            authService.settleCredentialWrites()
         }
     }
 

@@ -1,6 +1,9 @@
 package works.resolve.pathfinder.ai.auth
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -425,6 +428,27 @@ class ProviderAuthServiceTest {
 
     private suspend fun serviceAuthStatusType(store: CredentialStore): CredentialType? =
         (store.read("acme") as Credential).type
+
+    @Test
+    fun `cancelling login queued behind a refresh preserves the refreshed credential`() = runTest {
+        val store = InMemoryCredentialStore()
+        val auth = service(catalog(oauth = true), store, FakeOAuthAuth())
+        val refreshed = oauthCredential().copy(refresh = "rotated")
+        val release = CompletableDeferred<Unit>()
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            store.modify("acme") {
+                release.await()
+                refreshed
+            }
+        }
+        val login = launch(start = CoroutineStart.UNDISPATCHED) {
+            auth.login("acme", AuthType.OAUTH, FakeInteraction(mutableListOf()))
+        }
+        login.cancel()
+        release.complete(Unit)
+        login.join()
+        assertEquals(refreshed, store.read("acme"))
+    }
 
     @Test
     fun `cancelled prompt propagates cancellation and does not mutate`() = runTest {

@@ -9,7 +9,6 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -20,7 +19,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -69,11 +67,7 @@ import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.auth.ApiKeyCredential
-import works.resolve.pathfinder.ai.auth.AuthEvent
-import works.resolve.pathfinder.ai.auth.AuthInteraction
 import works.resolve.pathfinder.ai.auth.AuthMethodInfo
-import works.resolve.pathfinder.ai.auth.AuthPrompt as AuthInteractionPrompt
-import works.resolve.pathfinder.ai.auth.AuthType
 import works.resolve.pathfinder.ai.auth.Credential
 import works.resolve.pathfinder.ai.auth.CredentialInfo
 import works.resolve.pathfinder.ai.auth.CredentialStore
@@ -1758,44 +1752,6 @@ internal class ChatViewModelTest : ChatHarnessTest() {
                 "Answer",
                 ((blocks[1] as MarkdownBlock.Text).state as State.Success).content
             )
-            vm.closeForTest()
-        }
-
-    @Test
-    fun onCleared_dispatchesCredentialSettleWithoutBlocking() =
-        runTest(mainDispatcherRule.scheduler) {
-            val h = harness()
-            val vm = h.newViewModel()
-            vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
-
-            val modifyStarted = CompletableDeferred<Unit>()
-            val releaseModify = CompletableDeferred<Unit>()
-            h.credentials.beforeModify = {
-                modifyStarted.complete(Unit)
-                releaseModify.await()
-            }
-            val interaction = object : AuthInteraction {
-                override suspend fun prompt(prompt: AuthInteractionPrompt): String = "k"
-
-                override suspend fun notify(event: AuthEvent) = Unit
-            }
-            val login = launch {
-                h.authService.login("zai", AuthType.API_KEY, interaction)
-            }
-            modifyStarted.await()
-
-            clearViewModel(vm)
-            mainDispatcherRule.scheduler.runCurrent()
-
-            val teardown = h.processScope.coroutineContext[Job]!!
-            assertTrue(teardown.children.any { it.isActive })
-            assertFalse(releaseModify.isCompleted)
-
-            releaseModify.complete(Unit)
-            login.join()
-            mainDispatcherRule.scheduler.advanceUntilIdle()
-            assertTrue(teardown.children.none { it.isActive })
-
             vm.closeForTest()
         }
 }

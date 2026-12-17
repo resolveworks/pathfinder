@@ -1,6 +1,10 @@
 package works.resolve.pathfinder.ui.chat
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,6 +12,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import works.resolve.pathfinder.R
 import works.resolve.pathfinder.ai.auth.ApiKeyCredential
+import works.resolve.pathfinder.ai.auth.OAuthCredential
+import works.resolve.pathfinder.awaitResearchCompletion
 
 internal class BackgroundResearchTest : ChatHarnessTest() {
     private fun configuredHarness() = harness().apply {
@@ -122,6 +128,78 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
         mainDispatcherRule.scheduler.runCurrent()
         assertTrue(h.streamedModels.isEmpty())
     }
+
+    @Test
+    fun stoppingLastRunKeepsProtectionThroughBackgroundRefresh() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val rotated = OAuthCredential("new", "rotated", Long.MAX_VALUE)
+            h.credentials.creds["zai"] = OAuthCredential("old", "expired", 0)
+            h.oauthZai.refreshFn = { rotated }
+            val refresh = CompletableDeferred<Unit>()
+            val writing = CompletableDeferred<Unit>()
+            val commit = CompletableDeferred<Unit>()
+            h.credentials.beforeCommit = {
+                writing.complete(Unit)
+                commit.await()
+            }
+            h.scriptedStreams.add(
+                h.gatedStream("reply", CompletableDeferred()).onStart {
+                    refresh.await()
+                    h.switchModels.getAuth("zai")
+                }
+            )
+            val repository = h.newRepository()
+            val vm = h.newViewModel(conversations = repository)
+            vm.awaitState { it.status == ChatStatus.Ready }
+            vm.onDraftChange("Question")
+            vm.send()
+            val token = vm.awaitState { it.isStreaming }.runs.values.single().token
+            val protection = launch(start = CoroutineStart.UNDISPATCHED) {
+                repository.awaitResearchCompletion(h.authService, repository.runs.value) {}
+            }
+            clearViewModel(vm)
+            mainDispatcherRule.scheduler.runCurrent()
+            refresh.complete(Unit)
+            writing.await()
+            repository.stopRun(token)
+            repository.runs.first { it.isEmpty() }
+            mainDispatcherRule.scheduler.runCurrent()
+            assertFalse(protection.isCompleted)
+
+            commit.complete(Unit)
+            protection.join()
+            assertEquals(rotated, h.credentials.read("zai"))
+        }
+
+    @Test
+    fun newRunDuringCredentialWritePreventsShutdownEvenAfterALateStart() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            h.credentials.creds["zai"] = OAuthCredential("old", "expired", 0)
+            val repository = h.newRepository()
+            val vm = h.newViewModel(conversations = repository)
+            vm.awaitState { it.status == ChatStatus.Ready }
+            val writing = CompletableDeferred<Unit>()
+            val commit = CompletableDeferred<Unit>()
+            h.credentials.beforeCommit = {
+                writing.complete(Unit)
+                commit.await()
+            }
+            launch { h.switchModels.getAuth("zai") }
+            writing.await()
+            val protection = launch(start = CoroutineStart.UNDISPATCHED) {
+                repository.awaitResearchCompletion(h.authService, emptyMap()) {}
+            }
+            vm.onDraftChange("New question")
+            vm.send()
+            vm.awaitState { it.isStreaming }
+            commit.complete(Unit)
+            mainDispatcherRule.scheduler.runCurrent()
+            assertFalse(protection.isCompleted)
+            vm.stop()
+            protection.join()
+        }
 
     @Test
     fun timeoutStopsAllRunsAndReleasesProtection() = runTest(mainDispatcherRule.scheduler) {

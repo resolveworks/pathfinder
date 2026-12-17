@@ -110,7 +110,7 @@ class PathfinderApplication : Application() {
     }
 
     /**
-     * Conversations and credential writes outlive the Activity, not the process.
+     * Conversations outlive the Activity, not the process.
      */
     val processScope: CoroutineScope by lazy {
         CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -195,7 +195,6 @@ class PathfinderApplication : Application() {
                 authService = authService,
                 conversations = conversations,
                 shareCacheDir = File(cacheDir, EXPORTS_DIRECTORY),
-                processScope = processScope,
                 searchProviderService = searchProviderService,
                 webSearchTools = webSearchTools,
                 modelResolver = agentFactory::resolveModel,

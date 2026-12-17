@@ -14,20 +14,23 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.slf4j.LoggerFactory
+import works.resolve.pathfinder.ai.auth.ProviderAuthService
+import works.resolve.pathfinder.data.conversations.ConversationRepository
 import works.resolve.pathfinder.data.conversations.ConversationRun
 
 /** Foreground protection only. The repository owns the runs, including their terminal writes. */
 class ResearchService : Service() {
-    private val conversations get() = (application as PathfinderApplication).conversations
+    private val app get() = application as PathfinderApplication
+    private val conversations get() = app.conversations
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
     private val scope = CoroutineScope(Dispatchers.Main.immediate)
     private var observer: Job? = null
@@ -50,7 +53,7 @@ class ResearchService : Service() {
         val token = intent?.identifier
         if (token != null) {
             conversations.stopRun(token)
-            if (observer == null) stopSelfResult(startId)
+            if (observer?.isActive != true) stopSelfResult(startId)
             return START_NOT_STICKY
         }
 
@@ -73,25 +76,15 @@ class ResearchService : Service() {
         }
         logger.info("Research foreground service started")
         observer?.cancel()
-        if (active.isEmpty()) {
+        updateChildren(active)
+        observer = scope.launch {
+            conversations.awaitResearchCompletion(app.authService, active, ::onRunsChanged)
             finish()
-        } else {
-            updateChildren(active)
-            observer = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                conversations.runs.map { runs -> runs.filterValues { it.running } }
-                    .distinctUntilChanged()
-                    .drop(1)
-                    .collect(::onRunsChanged)
-            }
         }
         return START_NOT_STICKY
     }
 
     private fun onRunsChanged(active: Map<String, ConversationRun>) {
-        if (active.isEmpty()) {
-            finish()
-            return
-        }
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
         ) {
@@ -164,13 +157,12 @@ class ResearchService : Service() {
 
     private fun interrupt() {
         logger.error("Research foreground service unavailable or timed out")
+        observer?.cancel()
         finish()
         conversations.interruptResearch()
     }
 
     private fun finish() {
-        observer?.cancel()
-        observer = null
         updateChildren(emptyMap())
         stopSelfResult(latestStart)
     }
@@ -198,4 +190,24 @@ class ResearchService : Service() {
             false
         }
     }
+}
+
+/** A cancelled prompt can leave a rotated refresh token waiting to be saved. */
+internal suspend fun ConversationRepository.awaitResearchCompletion(
+    auth: ProviderAuthService,
+    initial: Map<String, ConversationRun>,
+    onChange: (Map<String, ConversationRun>) -> Unit
+) {
+    runs.map { entries -> entries.filterValues { it.running } }
+        .distinctUntilChanged()
+        .dropWhile { it.isNotEmpty() && it == initial }
+        .first { active ->
+            if (active.isNotEmpty()) {
+                onChange(active)
+                false
+            } else {
+                auth.settleCredentialWrites()
+                runs.value.values.none { it.running }
+            }
+        }
 }
