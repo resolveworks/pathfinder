@@ -446,9 +446,9 @@ internal class ChatViewModelTest : ChatHarnessTest() {
             val done = second.awaitState { !it.isStreaming && it.messages.size == 3 }
             assertEquals("one two three", done.messages.last().singleText())
             assertNull(second.streamingState.value.streaming)
-            assertEquals(1, h.createdManagers.size)
             assertEquals(1, h.streamedModels.size)
-            assertEquals(3, h.stored(id)!!.getEntries().filterIsInstance<MessageEntry>().size)
+            val saved = h.stored(id)!!.getEntries().filterIsInstance<MessageEntry>()
+            assertEquals(done.messages.map { it.message() }, saved.map { it.message })
             second.closeForTest()
         }
 
@@ -501,7 +501,7 @@ internal class ChatViewModelTest : ChatHarnessTest() {
         assertEquals(id, state.activeSessionId)
         assertFalse(state.isStreaming)
         assertEquals("done", state.messages.last().singleText())
-        assertEquals(1, h.createdAgents.size)
+        assertEquals(1, h.streamedModels.size)
         second.closeForTest()
     }
 
@@ -531,54 +531,6 @@ internal class ChatViewModelTest : ChatHarnessTest() {
             it.sessionSummaries.firstOrNull { s -> s.id == sessionId }?.messageCount ==
                 3
         }
-
-        vm.closeForTest()
-    }
-
-    /**
-     * VM wiring only — trigger thresholds, summarization, and entry
-     * persistence are AgentCompactionTest's: CompactionStart/End drive the
-     * transient status, and a compaction entry in the tree projects as a
-     * marker row on the next transcript projection.
-     */
-
-    @Test
-    fun compactionEvents_projectStatus_andMarkerRow() = runTest(mainDispatcherRule.scheduler) {
-        val h = harness()
-        val vm = h.newViewModel()
-        vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
-        vm.configure(apiKey = "k")
-        vm.awaitState { it.status == ChatStatus.Ready }
-
-        vm.exchange(h, "Hello", "world")
-        val session = h.createdAgents.single()
-
-        session.agent.processEvent(
-            AgentEvent.CompactionStart(AgentEvent.CompactionReason.THRESHOLD)
-        )
-        vm.awaitState { it.isCompacting }
-
-        h.liveManager(vm.uiState.value.activeSessionId!!).appendCompaction(
-            summary = "SUMMARY",
-            firstKeptEntryId = session.sessionManager.getLeafId()!!,
-            tokensBefore = 190_010,
-            usage = null
-        )
-        session.agent.processEvent(
-            AgentEvent.CompactionEnd(
-                AgentEvent.CompactionReason.THRESHOLD,
-                aborted = false,
-                willRetry = false
-            )
-        )
-        vm.awaitState { !it.isCompacting }
-
-        // The marker joins the transcript on the next projection (in
-        // production the post-compaction transcript rebuild triggers it).
-        val followUp = h.assistant("after")
-        session.agent.processEvent(AgentEvent.MessageStart(followUp))
-        session.agent.processEvent(AgentEvent.MessageEnd(followUp))
-        vm.awaitState { it.messages.any { m -> m is TranscriptRow.Compacted } }
 
         vm.closeForTest()
     }

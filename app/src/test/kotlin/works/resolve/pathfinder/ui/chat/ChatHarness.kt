@@ -68,7 +68,9 @@ import works.resolve.pathfinder.ai.auth.OAuthAuth
 import works.resolve.pathfinder.ai.auth.OAuthCredential
 import works.resolve.pathfinder.ai.auth.ProviderAuthService
 import works.resolve.pathfinder.ai.auth.oauth.AppForegroundGate
+import works.resolve.pathfinder.ai.headersToRecord
 import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
+import works.resolve.pathfinder.ai.transport.SseEvent
 import works.resolve.pathfinder.ai.transport.TransportRequest
 import works.resolve.pathfinder.ai.transport.TransportResponse
 import works.resolve.pathfinder.ai.utils.getCurrentTools
@@ -274,24 +276,21 @@ internal class ChatHarness(
     var rejectAll = false
     val createdAgents = mutableListOf<AgentSession>()
 
-    // The harness's write handle into the live sessions: AgentSession keeps
-    // its mutable manager private (a ReadonlySessionManager view only), so
-    // the exact instances the factory received are recorded here.
-    val createdManagers = mutableListOf<SessionManager>()
-
     val streamedModels = CopyOnWriteArrayList<Model>()
     val streamedTools = CopyOnWriteArrayList<List<Tool>>()
 
-    /**
-     * Boundary fake: must never be reached — agent streams are scripted
-     * at the [factory] seam, so only [Models.checkAuth] resolution runs
-     * against the stack built over this transport.
-     */
-    val transport = object : HttpStreamingTransport {
+    // Summarization goes through Models, not the agent's scripted StreamFn.
+    var summaryEvents: Flow<SseEvent>? = null
+    private val transport = object : HttpStreamingTransport {
         override suspend fun post(
             request: TransportRequest,
             onHeaders: (suspend (ProviderResponse) -> Unit)?
-        ): TransportResponse = error("network transport reached: scripted streams must bypass it")
+        ): TransportResponse {
+            val events = checkNotNull(summaryEvents) { "Unexpected provider request" }
+            val headers = mapOf("content-type" to listOf("text/event-stream"))
+            onHeaders?.invoke(ProviderResponse(200, headersToRecord(headers)))
+            return TransportResponse(200, headers, events)
+        }
     }
 
     /**
@@ -361,10 +360,7 @@ internal class ChatHarness(
                 script.map { ev -> ev.restamp(requestedModel) }
             },
             modelScope = nativeFactory.resolvePickerScope()
-        ).also { result ->
-            createdAgents += result.session
-            createdManagers += sessionManager
-        }
+        ).also { createdAgents += it.session }
     }
 
     fun newRepository(startResearch: () -> Boolean = { true }) = ConversationRepository(
@@ -461,8 +457,9 @@ internal class ChatHarness(
         ioDispatcher = sessionIoDispatcher
     )
 
-    /** The live manager the repository holds for [id] (includes buffered entries). */
-    fun liveManager(id: String): SessionManager = createdManagers.first { it.getSessionId() == id }
+    /** Includes buffered entries that are not yet available through [stored]. */
+    fun liveManager(id: String) =
+        createdAgents.last { it.sessionManager.getSessionId() == id }.sessionManager
 
     /** Re-reads a session from disk; null while it has never been flushed. */
     suspend fun stored(id: String): SessionManager? =

@@ -36,7 +36,7 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
     }
 
     @Test
-    fun oneServiceAndIndependentNotificationStops() = runTest(mainDispatcherRule.scheduler) {
+    fun overlappingRunsShareAStartButNotStopTokens() = runTest(mainDispatcherRule.scheduler) {
         val h = configuredHarness()
         var starts = 0
         val repository = h.newRepository {
@@ -82,7 +82,7 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
     }
 
     @Test
-    fun notificationOpensTheLiveWriterBeforeScreenInitialization() =
+    fun openingByTokenBeforeInitializationReattachesWithoutResubmitting() =
         runTest(mainDispatcherRule.scheduler) {
             val h = configuredHarness()
             val repository = h.newRepository()
@@ -104,14 +104,13 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
                     it.isStreaming
             }
             returned.awaitStreaming { it.streaming != null }
-            assertEquals(2, h.createdManagers.size)
             assertEquals(1, h.streamedModels.size)
             returned.stop()
             returned.awaitState { it.runs.isEmpty() }
         }
 
     @Test
-    fun notificationStopDuringAuthPreventsALateRequest() = runTest(mainDispatcherRule.scheduler) {
+    fun stoppingByTokenDuringAuthPreventsALateRequest() = runTest(mainDispatcherRule.scheduler) {
         val h = configuredHarness()
         val repository = h.newRepository()
         val vm = h.newViewModel(conversations = repository)
@@ -130,7 +129,7 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
     }
 
     @Test
-    fun stoppingLastRunKeepsProtectionThroughBackgroundRefresh() =
+    fun researchCompletionWaitsForCredentialCommitAfterStop() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             val rotated = OAuthCredential("new", "rotated", Long.MAX_VALUE)
@@ -173,7 +172,7 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
         }
 
     @Test
-    fun newRunDuringCredentialWritePreventsShutdownEvenAfterALateStart() =
+    fun researchCompletionWaitsForRunsStartedDuringCredentialWrite() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             h.credentials.creds["zai"] = OAuthCredential("old", "expired", 0)
@@ -202,7 +201,7 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
         }
 
     @Test
-    fun timeoutStopsAllRunsAndReleasesProtection() = runTest(mainDispatcherRule.scheduler) {
+    fun interruptionFailsBothRunsAndRetryStartsAgain() = runTest(mainDispatcherRule.scheduler) {
         val h = configuredHarness()
         var starts = 0
         val repository = h.newRepository {

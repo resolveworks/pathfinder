@@ -15,7 +15,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import works.resolve.pathfinder.R
-import works.resolve.pathfinder.agent.AgentEvent
 import works.resolve.pathfinder.agent.AgentTool
 import works.resolve.pathfinder.agent.AgentToolResult
 import works.resolve.pathfinder.agent.AgentToolUpdateCallback
@@ -25,8 +24,11 @@ import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.ToolCall
+import works.resolve.pathfinder.ai.ToolResultMessage
+import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.auth.ApiKeyCredential
-import works.resolve.pathfinder.codingagent.core.MessageEntry
+import works.resolve.pathfinder.ai.transport.SseEvent
+import works.resolve.pathfinder.codingagent.core.CompactionEntry
 
 internal class ConcurrentConversationsTest : ChatHarnessTest() {
     private suspend fun ChatHarness.configuredChat(): ChatViewModel {
@@ -104,14 +106,16 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
             events.close()
             val done = vm.awaitState { it.runs.isEmpty() && it.messages.size == 3 }
             assertEquals(listOf(TextContent(full)), done.lastAssistant.content)
-            assertEquals(listOf(a, b), h.createdManagers.map { it.getSessionId() })
             assertEquals(listOf("zai", "zai"), h.streamedModels.map { it.provider })
-            assertEquals(3, h.stored(a)!!.getEntries().filterIsInstance<MessageEntry>().size)
+            val history = h.stored(a)!!
+            assertEquals(history.getEntries(), history.getBranch())
+            val displayed = done.messages.map { (it as TranscriptRow.Chat).message }
+            assertEquals(displayed, history.buildSessionContext().messages)
             vm.closeForTest()
         }
 
     @Test
-    fun toolFinishesOffscreenAndItsReleasedSessionReopensFromHistory() =
+    fun toolFinishesOffscreenAndItsSavedResultMatchesTheReopenedChat() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             val vm = h.configuredChat()
@@ -157,18 +161,19 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
             val row = reopened.messages.filterIsInstance<TranscriptRow.Tool>().single()
             assertEquals(listOf(TextContent("A result")), row.result?.content)
             assertEquals(listOf(TextContent("finished A")), reopened.lastAssistant.content)
-            assertEquals(listOf(a, b, a), h.createdManagers.map { it.getSessionId() })
+            val saved = h.stored(a)!!.buildSessionContext().messages
+            assertEquals(row.result, saved.filterIsInstance<ToolResultMessage>().single())
+            assertEquals(reopened.lastAssistant, saved.last())
             gate.complete(Unit)
             vm.awaitState { it.runs.isEmpty() }
             vm.closeForTest()
         }
 
     @Test
-    fun retryAndCompactionStayOnTheirConversation() = runTest(mainDispatcherRule.scheduler) {
+    fun retryRecoversWhileAnotherChatStreams() = runTest(mainDispatcherRule.scheduler) {
         val h = harness()
         val vm = h.configuredChat()
         val a = vm.uiState.value.activeSessionId!!
-        val session = h.createdAgents.single()
         h.scriptedStreams.add(h.errorStream(h.assistant("", StopReason.ERROR, "terminated")))
         vm.submit("A")
         val retry = vm.awaitState { it.retryStatus != null }.retryStatus
@@ -178,31 +183,49 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
         vm.submit("B")
         vm.awaitStreaming { it.streaming != null }
         assertEquals(retry, vm.select(a).retryStatus)
-        val gate = CompletableDeferred<Unit>()
-        h.scriptedStreams.add(h.gatedStream("recovered", gate))
-        vm.awaitStreaming { it.streaming != null }
-        session.agent.processEvent(
-            AgentEvent.CompactionStart(AgentEvent.CompactionReason.THRESHOLD)
-        )
-        vm.awaitState { it.isCompacting }
-        assertFalse(vm.select(b).isCompacting)
+        h.scriptedStreams.add(h.gatedStream("recovered", CompletableDeferred(Unit)))
+        val done = vm.awaitState { it.retryStatus == null && it.runs.keys == setOf(b) }
+        assertEquals(listOf(TextContent("recovered")), done.lastAssistant.content)
+        assertTrue(vm.select(b).isStreaming)
         vm.stop()
-        vm.awaitState { !it.isStreaming }
-        assertTrue(vm.select(a).isCompacting)
-        session.agent.processEvent(
-            AgentEvent.CompactionEnd(
-                AgentEvent.CompactionReason.THRESHOLD,
-                aborted = false,
-                willRetry = false
-            )
-        )
-        gate.complete(Unit)
-        vm.awaitState { !it.isCompacting && it.retryStatus == null && it.runs.isEmpty() }
-        vm.closeForTest()
+        vm.awaitState { it.runs.isEmpty() }
     }
 
     @Test
-    fun failedSelectionDoesNotDisposeOrDuplicateAnUnlistedRun() =
+    fun anotherChatCanFinishWhileTheFirstIsCompacting() = runTest(mainDispatcherRule.scheduler) {
+        val h = harness()
+        val vm = h.configuredChat()
+        val a = vm.uiState.value.activeSessionId!!
+        vm.exchange(h, "First question", "First answer")
+        val events = Channel<SseEvent>()
+        h.summaryEvents = events.receiveAsFlow()
+        // Keep the latest turn large enough to leave the first exchange for summarization.
+        val window = h.streamedModels.single().contextWindow
+        val usage = Usage(input = window, totalTokens = window)
+        val reply = h.assistant("Second answer").copy(usage = usage)
+        h.scriptedStreams.add(flowOf(AssistantMessageEvent.Done(StopReason.STOP, reply)))
+        vm.submit("x".repeat(100_000))
+        vm.awaitState { it.isCompacting }
+        events.send(SseEvent("""{"choices":[{"delta":{"content":"First turn summary"}}]}"""))
+
+        vm.createChat()
+        assertFalse(vm.uiState.value.isCompacting)
+        vm.exchange(h, "B", "B answer")
+        val other = vm.awaitState { it.runs.keys == setOf(a) }
+        assertEquals(listOf(TextContent("B answer")), other.lastAssistant.content)
+        assertFalse(other.isCompacting)
+        assertTrue(vm.select(a).isCompacting)
+        events.send(SseEvent("""{"choices":[{"delta":{},"finish_reason":"stop"}]}"""))
+        events.send(SseEvent("[DONE]"))
+        events.close()
+        val done = vm.awaitState { !it.isCompacting && it.runs.isEmpty() }
+        assertTrue(done.messages.any { it is TranscriptRow.Compacted })
+        val summary = h.stored(a)!!.getBranch().filterIsInstance<CompactionEntry>().single()
+        assertTrue("First turn summary" in summary.summary)
+    }
+
+    @Test
+    fun failedSelectionPreservesTheOriginalUnlistedStream() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             val vm = h.configuredChat()
@@ -222,9 +245,11 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
             val returned = vm.select(a)
             assertNull(returned.error)
             assertTrue(returned.isStreaming)
-            assertEquals(2, h.createdManagers.size)
-            vm.stop()
-            vm.awaitState { it.runs.isEmpty() }
+            events.send(AssistantMessageEvent.Done(StopReason.STOP, h.assistant("Original reply")))
+            events.close()
+            val done = vm.awaitState { it.runs.isEmpty() }
+            assertEquals(listOf(TextContent("Original reply")), done.lastAssistant.content)
+            assertEquals(1, h.streamedModels.size)
             vm.closeForTest()
         }
 
@@ -323,14 +348,14 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
             val gate = CompletableDeferred<Unit>()
             h.scriptedStreams.add(h.gatedStream("finish", gate))
             vm.submit("A")
-            vm.awaitState { it.sessionSummaries.any { row -> row.id == a } }
+            val listed = vm.awaitState { it.sessionSummaries.any { row -> row.id == a } }
             val b = vm.createChat()
             h.scriptedStreams.add(h.gatedStream("B", CompletableDeferred()))
             vm.submit("B")
             vm.awaitStreaming { it.streaming != null }
 
             // Prevent the final append to A without affecting the other session file.
-            assertTrue(h.liveManager(a).getSessionFile()!!.delete())
+            assertTrue(listed.sessionSummaries.single { it.id == a }.path.delete())
             gate.complete(Unit)
             val failed = vm.awaitState { it.runs[a]?.running == false }
             assertEquals(b, failed.activeSessionId)
