@@ -652,7 +652,7 @@ private fun ProviderDestination(
         title = provider?.name ?: stringResource(R.string.providers_title),
         onBack = onBack,
         actions = {
-            if (provider?.configured == true) {
+            if (provider?.canRemove == true) {
                 ProviderLeaveAction(provider, onRemove = { onRemove(provider.id) })
             }
         }

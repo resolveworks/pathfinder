@@ -174,12 +174,11 @@ internal class SearchProviderViewModelTest : ChatHarnessTest() {
 
             // Search credentials never satisfy LLM first-run configuration.
             assertEquals(ChatStatus.NeedsConfiguration, vm.uiState.value.status)
-            assertTrue(
-                vm.uiState.value.searchProviderOptions.single {
-                    it.id ==
-                        SearchProviderService.BRAVE_PROVIDER_ID
-                }.configured
-            )
+            val brave = vm.uiState.value.searchProviderOptions.single {
+                it.id == SearchProviderService.BRAVE_PROVIDER_ID
+            }
+            assertTrue(brave.configured)
+            assertTrue(brave.canRemove)
 
             vm.configure(apiKey = "k")
             vm.awaitState { it.status == ChatStatus.Ready }

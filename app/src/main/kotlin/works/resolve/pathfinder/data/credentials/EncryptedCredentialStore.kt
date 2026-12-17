@@ -2,6 +2,8 @@ package works.resolve.pathfinder.data.credentials
 
 import android.content.Context
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -55,12 +57,13 @@ class EncryptedCredentialStore(
     private suspend fun writeRaw(providerId: String, encoded: String) =
         withContext(Dispatchers.IO) {
             val file = fileFor(providerId)
-            file.parentFile?.mkdirs()
-            val tmp = File(file.parentFile, "${file.name}.tmp")
-            tmp.writeBytes(encrypt(encoded.toByteArray(Charsets.UTF_8)))
-            if (!tmp.renameTo(file)) {
-                file.delete()
-                check(tmp.renameTo(file)) { "Could not persist credential" }
+            Files.createDirectories(dir.toPath())
+            val tmp = File(dir, "${file.name}.tmp")
+            try {
+                tmp.writeBytes(encrypt(encoded.toByteArray(Charsets.UTF_8)))
+                Files.move(tmp.toPath(), file.toPath(), ATOMIC_MOVE)
+            } finally {
+                tmp.delete()
             }
         }
 
@@ -108,7 +111,7 @@ class EncryptedCredentialStore(
     }
 
     override suspend fun delete(providerId: String): Unit = lockFor(providerId).withLock {
-        withContext(Dispatchers.IO) { fileFor(providerId).delete() }
+        withContext(Dispatchers.IO) { Files.deleteIfExists(fileFor(providerId).toPath()) }
     }
 
     private companion object {

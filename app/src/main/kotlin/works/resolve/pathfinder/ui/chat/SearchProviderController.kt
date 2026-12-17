@@ -111,10 +111,12 @@ internal class SearchProviderController(
             val activeProviderId = service.activeProviderId()
             val options = service.providers
                 .map { provider ->
+                    val configured = service.isConfigured(provider.id)
                     ProviderOption(
                         id = provider.id,
                         name = provider.name,
-                        configured = service.isConfigured(provider.id)
+                        configured = configured,
+                        canRemove = configured
                     )
                 }
                 .sortedBy { it.name }

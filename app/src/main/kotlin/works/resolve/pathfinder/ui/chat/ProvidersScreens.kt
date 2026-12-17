@@ -237,7 +237,7 @@ internal fun ProviderAuthContent(
 }
 
 /**
- * The provider's page: with a stored credential, the signed-in state (its
+ * The provider's page: with usable configuration, the signed-in state (its
  * model-scope curator — the leave action, pi's /logout, lives in the top
  * bar as [ProviderLeaveAction]); otherwise the provider's login methods
  * (pi's /login method selection) — an API-key method opens the credential

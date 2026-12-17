@@ -1,6 +1,7 @@
 package works.resolve.pathfinder.data.credentials
 
 import java.io.File
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -117,6 +118,21 @@ class EncryptedCredentialStoreTest {
     }
 
     @Test
+    fun `a failed replacement does not delete the destination and retry`() = runTest {
+        val dir = createTempDirectory()
+        val store = newStore(dir)
+        val destination = File(dir, "openai.bin")
+        assertFailsWith<IOException> {
+            store.modify("openai") {
+                // A directory cannot be atomically replaced by a file.
+                assertTrue(destination.mkdir())
+                ApiKeyCredential("sk")
+            }
+        }
+        assertTrue(destination.isDirectory)
+    }
+
+    @Test
     fun `delete removes the persisted entry`() = runTest {
         val dir = createTempDirectory()
         val store = newStore(dir)
@@ -124,6 +140,17 @@ class EncryptedCredentialStoreTest {
         store.delete("openai")
         assertNull(store.read("openai"))
         assertTrue(!File(dir, "openai.bin").exists())
+        store.delete("openai")
+    }
+
+    @Test
+    fun `delete reports storage failures`() = runTest {
+        val dir = createTempDirectory()
+        val store = newStore(dir)
+        val destination = File(dir, "openai.bin")
+        assertTrue(destination.mkdir())
+        File(destination, "child").createNewFile()
+        assertFailsWith<IOException> { store.delete("openai") }
     }
 
     @Test

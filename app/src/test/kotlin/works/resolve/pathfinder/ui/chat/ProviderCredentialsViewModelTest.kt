@@ -562,14 +562,17 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
             val state = vm.awaitState { it.status == ChatStatus.Ready }
             assertTrue(state.providerOptions.first { it.id == "zai" }.configured)
             assertEquals(AuthType.OAUTH, state.providerOptions.first { it.id == "zai" }.authType)
-            assertFalse(state.providerOptions.first { it.id == "cloudflare-ai-gateway" }.configured)
-            assertEquals(
-                AuthType.OAUTH,
-                state.providerOptions.first { it.id == "cloudflare-ai-gateway" }.authType
-            )
+            val unavailable = state.providerOptions.first { it.id == "cloudflare-ai-gateway" }
+            assertFalse(unavailable.configured)
+            assertTrue(unavailable.canRemove)
+            assertEquals(AuthType.OAUTH, unavailable.authType)
             assertTrue(state.modelOptions.all { it.providerId == "zai" })
             assertTrue(state.modelOptions.isNotEmpty())
             assertFalse(state.toString().contains("access-token-9"))
+
+            vm.removeProviderCredential(unavailable.id)
+            vm.awaitState { !it.providerOptions.first { o -> o.id == unavailable.id }.canRemove }
+            assertNull(h.credentials.creds[unavailable.id])
 
             vm.removeProviderCredential("zai")
             vm.awaitState { !it.providerOptions.first { o -> o.id == "zai" }.configured }

@@ -123,10 +123,12 @@ enum class ChatStatus {
 data class ProviderOption(
     val id: String,
     val name: String,
-    /** True iff a credential with a non-blank key is stored for this provider. */
+    /** Whether the provider has usable configuration. */
     val configured: Boolean,
-    /** Kind of the stored credential; null iff [configured] is false. */
-    val authType: AuthType? = null
+    /** Stored model credential, even when incomplete or missing its OAuth handler. */
+    val authType: AuthType? = null,
+    /** Search settings (including the SearXNG URL) have no model credential type. */
+    val canRemove: Boolean = authType != null
 )
 
 /** Display labels only: runtime models can carry request headers that must not enter UI state. */
