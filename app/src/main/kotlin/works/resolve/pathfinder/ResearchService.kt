@@ -1,6 +1,5 @@
 package works.resolve.pathfinder
 
-import android.Manifest
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
@@ -9,7 +8,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -47,6 +45,17 @@ class ResearchService : Service() {
                 NotificationManager.IMPORTANCE_LOW
             )
         )
+        // Android drops notifications posted before permission is granted. Refresh the
+        // current runs when returning from the permission dialog or notification settings.
+        if (!notifications.areNotificationsEnabled()) {
+            scope.launch {
+                app.appForegroundGate.foreground.first { resumed ->
+                    resumed && notifications.areNotificationsEnabled()
+                }
+                val active = conversations.runs.value.filterValues { it.running }
+                if (active.isNotEmpty()) onRunsChanged(active)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -84,9 +93,7 @@ class ResearchService : Service() {
     }
 
     private fun onRunsChanged(active: Map<String, ConversationRun>) {
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
+        if (notifications.areNotificationsEnabled()) {
             notifications.notify(FOREGROUND_ID, foregroundNotification(active))
         }
         updateChildren(active)
@@ -107,11 +114,7 @@ class ResearchService : Service() {
         val grouped = if (active.size > 1) active else emptyMap()
         for (id in children - grouped.keys) notifications.cancel(id, CHILD_ID)
         children = grouped.keys
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
+        if (!notifications.areNotificationsEnabled()) return
         for ((id, run) in grouped) {
             notifications.notify(
                 id,

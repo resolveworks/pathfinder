@@ -1,5 +1,7 @@
 package works.resolve.pathfinder.ui.chat
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import works.resolve.pathfinder.R
@@ -46,6 +49,7 @@ internal fun SettingsContent(
     onOpenSystemPrompt: () -> Unit,
     onToggleShowThinking: (Boolean) -> Unit
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -94,6 +98,20 @@ internal fun SettingsContent(
             },
             modifier = Modifier.clickable(onClick = onOpenSearchProviders)
         )
+        ListItem(
+            onClick = {
+                context.startActivity(
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                )
+            },
+            supportingContent = { Text(stringResource(R.string.settings_notifications_hint)) },
+            trailingContent = {
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
+            }
+        ) {
+            Text(stringResource(R.string.settings_notifications))
+        }
         ListItem(
             headlineContent = { Text(stringResource(R.string.settings_show_thinking)) },
             supportingContent = { Text(stringResource(R.string.settings_show_thinking_hint)) },

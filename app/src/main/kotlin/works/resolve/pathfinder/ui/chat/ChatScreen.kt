@@ -39,6 +39,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -62,7 +63,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -71,13 +71,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.keepScreenOn
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -94,6 +95,7 @@ import androidx.navigation3.ui.NavDisplay
 import com.mikepenz.markdown.model.parseMarkdown
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import works.resolve.pathfinder.BuildConfig
 import works.resolve.pathfinder.R
@@ -115,13 +117,17 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val activity = LocalActivity.current
-    var requestedFor by rememberSaveable { mutableStateOf<String?>(null) }
-    // Post the first foreground notification after the permission decision. Denying it
-    // hides the drawer controls but does not prevent foreground service execution.
     val notifications =
-        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-            if (requestedFor == viewModel.uiState.value.activeSessionId) viewModel.send()
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    LaunchedEffect(viewModel) {
+        snapshotFlow { uiState.researching }.first { it }
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        if (context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED &&
+            activity?.shouldShowRequestPermissionRationale(permission) == false
+        ) {
+            notifications.launch(permission)
         }
+    }
     LaunchedEffect(viewModel) {
         viewModel.shareRequests.collect { file ->
             val uri = FileProvider.getUriForFile(
@@ -136,14 +142,6 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
             }
             context.startActivity(Intent.createChooser(send, null))
         }
-    }
-    // Keep the screen awake while a response streams; cleared on dispose so
-    // the flag never outlives the composable.
-    val view = LocalView.current
-    val researching = uiState.runs.values.any { it.running }
-    DisposableEffect(researching) {
-        view.keepScreenOn = researching
-        onDispose { view.keepScreenOn = false }
     }
     var conversationView by key(uiState.activeSessionId, uiState.navigationEpoch) {
         rememberSaveable { mutableStateOf(ConversationView.Chat) }
@@ -160,18 +158,7 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
         onConversationViewChange = { conversationView = it },
         onShareSession = viewModel::shareSession,
         onDraftChange = viewModel::onDraftChange,
-        onSend = {
-            val permission = Manifest.permission.POST_NOTIFICATIONS
-            if (requestedFor == null &&
-                context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED &&
-                activity?.shouldShowRequestPermissionRationale(permission) == false
-            ) {
-                requestedFor = uiState.activeSessionId
-                notifications.launch(permission)
-            } else {
-                viewModel.send()
-            }
-        },
+        onSend = viewModel::send,
         onStop = viewModel::stop,
         onSelectModel = viewModel::selectModel,
         onSetStartupDefault = viewModel::saveStartupDefault,
@@ -200,7 +187,7 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
         onTreeFilterChange = viewModel::setTreeFilter,
         onDismissError = viewModel::dismissError,
         onDismissSessionWarning = viewModel::dismissSessionWarning,
-        modifier = modifier
+        modifier = if (uiState.researching) modifier.keepScreenOn() else modifier
     )
 }
 
@@ -592,6 +579,7 @@ fun ChatScreen(
         gesturesEnabled = uiState.status == ChatStatus.Ready,
         drawerContent = {
             ChatDrawerContent(
+                drawerState = drawerState,
                 sessionSummaries = uiState.sessionSummaries,
                 runs = uiState.runs,
                 sessionSearchResults = uiState.sessionSearchResults,
@@ -654,6 +642,7 @@ private fun ProviderDestination(
 
 @Composable
 private fun ChatDrawerContent(
+    drawerState: DrawerState,
     sessionSummaries: List<SessionInfo>,
     runs: Map<String, ConversationRun>,
     sessionSearchResults: List<SessionInfo>,
@@ -665,7 +654,7 @@ private fun ChatDrawerContent(
     onSwitchSession: (String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    ModalDrawerSheet {
+    ModalDrawerSheet(drawerState = drawerState) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()

@@ -253,6 +253,8 @@ data class ChatUiState(
         return runs[activeSessionId]?.token
     }
 
+    val researching: Boolean get() = runs.values.any { it.running }
+
     val canSend: Boolean
         get() = status == ChatStatus.Ready && draft.isNotBlank()
 
