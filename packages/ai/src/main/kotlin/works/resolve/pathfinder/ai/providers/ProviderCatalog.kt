@@ -24,7 +24,6 @@ import works.resolve.pathfinder.ai.OpenAiCompletionsCompat
 import works.resolve.pathfinder.ai.OpenAiResponsesCompat
 import works.resolve.pathfinder.ai.PromptCacheKeyMode
 import works.resolve.pathfinder.ai.Provider
-import works.resolve.pathfinder.ai.ResolvedAuth
 import works.resolve.pathfinder.ai.SessionAffinityFormat
 import works.resolve.pathfinder.ai.ThinkingFormat
 import works.resolve.pathfinder.ai.ThinkingLevelMap
@@ -135,17 +134,6 @@ class CatalogProvider(
                 "Authorization" to null,
                 "x-api-key" to null
             )
-        )
-    }
-
-    /** [toModelAuth] projected onto the models-layer [ResolvedAuth] shape. */
-    fun toResolvedAuth(key: String, env: Map<String, String>): ResolvedAuth {
-        val auth = toModelAuth(key, env)
-        return ResolvedAuth(
-            apiKey = auth.apiKey,
-            env = env,
-            headers = auth.headers,
-            baseUrl = auth.baseUrl
         )
     }
 

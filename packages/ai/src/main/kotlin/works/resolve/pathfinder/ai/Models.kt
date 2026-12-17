@@ -56,8 +56,6 @@ import works.resolve.pathfinder.ai.utils.ClientIdentity
 import works.resolve.pathfinder.ai.utils.getOpenCodeSessionHeaders
 import works.resolve.pathfinder.ai.utils.mergeClientIdentity
 import works.resolve.pathfinder.ai.utils.normalizeContext
-import works.resolve.pathfinder.ai.utils.optionsToString
-import works.resolve.pathfinder.ai.utils.redactedSecret
 import works.resolve.pathfinder.telemetry.HistogramOptions
 import works.resolve.pathfinder.telemetry.InstrumentOptions
 import works.resolve.pathfinder.telemetry.NOOP_TELEMETRY_CONTEXT
@@ -68,34 +66,6 @@ import works.resolve.pathfinder.telemetry.TelemetryError
 import works.resolve.pathfinder.telemetry.TelemetryMetrics
 import works.resolve.pathfinder.telemetry.TelemetrySpan
 import works.resolve.pathfinder.telemetry.attr
-
-/**
- * A resolved provider credential: the API key (or, for header-auth providers,
- * resolved auth headers), plus provider env values (e.g. Cloudflare
- * account/gateway ids) substituted into base-URL placeholders at request
- * time. Pure AI-layer type; it never exposes how the app stores credentials.
- */
-class ResolvedAuth(
-    /** Bearer API key; null when auth is carried entirely by [headers]. */
-    val apiKey: String? = null,
-    val env: Map<String, String> = emptyMap(),
-    /** Resolved auth headers: a null value removes the header when merged. */
-    val headers: Map<String, String?> = emptyMap(),
-    /**
-     * Credential-specific request base URL overriding the model's (e.g.
-     * GitHub Copilot's per-account proxy endpoint); null keeps the model's
-     * own. Not secret.
-     */
-    val baseUrl: String? = null
-) {
-    override fun toString(): String = optionsToString(
-        "ResolvedAuth",
-        "apiKey" to redactedSecret(apiKey),
-        "env" to env.keys,
-        "headers" to headers.keys,
-        "baseUrl" to baseUrl
-    )
-}
 
 /**
  * Provider identity, auth semantics, and model catalog; [apis] maps each

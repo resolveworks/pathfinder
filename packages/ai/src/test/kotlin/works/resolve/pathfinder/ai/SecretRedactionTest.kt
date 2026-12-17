@@ -5,7 +5,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import works.resolve.pathfinder.ai.ResolvedAuth
 import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.StreamOptions
 import works.resolve.pathfinder.ai.ThinkingLevel
@@ -13,6 +12,8 @@ import works.resolve.pathfinder.ai.api.AzureOpenAiResponsesOptions
 import works.resolve.pathfinder.ai.api.OpenAiCompletionsOptions
 import works.resolve.pathfinder.ai.api.OpenAiResponsesOptions
 import works.resolve.pathfinder.ai.auth.AuthResolutionOverrides
+import works.resolve.pathfinder.ai.auth.AuthResult
+import works.resolve.pathfinder.ai.auth.ModelAuth
 import works.resolve.pathfinder.ai.transport.TransportRequest
 
 class SecretRedactionTest {
@@ -164,24 +165,24 @@ class SecretRedactionTest {
     }
 
     @Test
-    fun `ResolvedAuth toString omits api key and header values`() {
-        val auth = ResolvedAuth(
-            apiKey = secret,
-            env = mapOf("CLOUDFLARE_ACCOUNT_ID" to "acct"),
-            headers = mapOf(
-                "cf-aig-authorization" to "Bearer $secret",
-                "Authorization" to null
-            )
-        )
-        val rendered = auth.toString()
-        assertFalse(rendered.contains(secret))
-        assertTrue(rendered.contains("<redacted>"))
-        assertTrue(rendered.contains("cf-aig-authorization"))
-        assertFalse(rendered.contains("Bearer"))
+    fun `AuthResult toString redacts values but keeps header and env names`() {
+        val keyed = AuthResult(ModelAuth(apiKey = secret)).toString()
+        assertFalse(keyed.contains(secret))
+        assertTrue(keyed.contains("apiKey=<redacted>"))
 
-        val noKey = ResolvedAuth(headers = mapOf("cf-aig-authorization" to "Bearer x")).toString()
-        assertFalse(noKey.contains("redacted"))
-        assertTrue(noKey.contains("apiKey=null"))
+        val headerAuth = AuthResult(
+            auth = ModelAuth(
+                headers = mapOf("cf-aig-authorization" to "Bearer $secret", "Authorization" to null)
+            ),
+            env = mapOf("CLOUDFLARE_ACCOUNT_ID" to "synthetic-account-id")
+        ).toString()
+        assertFalse(headerAuth.contains(secret))
+        assertFalse(headerAuth.contains("Bearer"))
+        assertFalse(headerAuth.contains("synthetic-account-id"))
+        assertTrue(headerAuth.contains("cf-aig-authorization"))
+        assertTrue(headerAuth.contains("CLOUDFLARE_ACCOUNT_ID"))
+        assertTrue(headerAuth.contains("apiKey=null"))
+        assertFalse(headerAuth.contains("<redacted>"))
     }
 
     @Test

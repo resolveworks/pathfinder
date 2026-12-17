@@ -7,8 +7,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assume.assumeTrue
 import works.resolve.pathfinder.ai.CacheControlFormat
@@ -23,7 +25,10 @@ import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.ThinkingFormat
 import works.resolve.pathfinder.ai.ThinkingLevelMap
 import works.resolve.pathfinder.ai.api.ChatApiRegistry
+import works.resolve.pathfinder.ai.auth.ApiKeyCredential
 import works.resolve.pathfinder.ai.auth.CatalogProviderAuth
+import works.resolve.pathfinder.ai.auth.InMemoryCredentialStore
+import works.resolve.pathfinder.ai.auth.ModelAuth
 import works.resolve.pathfinder.ai.getSupportedThinkingLevels
 import works.resolve.pathfinder.ai.testing.FakeTransport
 import works.resolve.pathfinder.ai.testing.TestCatalogs
@@ -70,45 +75,31 @@ class ProviderCatalogTest {
     }
 
     @Test
-    fun `toResolvedAuth maps credentials to normal api keys or resolved headers`() {
-        val cf = ProviderCatalog.parse(
-            """
-            {
-              "providers": [
-                {
-                  "id": "cf",
-                  "name": "Cloudflare",
-                  "baseUrl": "https://gateway.test/v1",
-                  "bearerHeaderName": "cf-aig-authorization",
-                  "models": []
-                }
-              ]
-            }
-            """
-        ).getProvider("cf")!!
+    fun `catalog credentials resolve to normal api keys or gateway headers`() = runTest {
+        val gateway = TestCatalogs.CLOUDFLARE
+        val plain = TestCatalogs.ZAI
+        val env = mapOf("CLOUDFLARE_ACCOUNT_ID" to "acct", "CLOUDFLARE_GATEWAY_ID" to "gw")
+        val credentials = InMemoryCredentialStore()
+        credentials.modify(gateway.id) { ApiKeyCredential(key = "cf-key", env = env) }
+        credentials.modify(plain.id) { ApiKeyCredential(key = "sk-key") }
+        val providers = listOf(gateway, plain).map { entry ->
+            entry.toRuntimeProvider(FakeTransport(), CatalogProviderAuth(entry))
+        }
+        val models = Models(providers, credentials = credentials)
 
-        val cfAuth = cf.toResolvedAuth("cf-key", mapOf("CLOUDFLARE_ACCOUNT_ID" to "acct"))
-        assertNull(cfAuth.apiKey)
+        val gatewayAuth = assertNotNull(models.getAuth(gateway.id))
         assertEquals(
-            mapOf(
-                "cf-aig-authorization" to "Bearer cf-key",
-                "Authorization" to null,
-                "x-api-key" to null
+            ModelAuth(
+                headers = mapOf(
+                    "cf-aig-authorization" to "Bearer cf-key",
+                    "Authorization" to null,
+                    "x-api-key" to null
+                )
             ),
-            cfAuth.headers
+            gatewayAuth.auth
         )
-        assertEquals(mapOf("CLOUDFLARE_ACCOUNT_ID" to "acct"), cfAuth.env)
-
-        val plain = ProviderCatalog.parse(
-            """
-            {
-              "providers": [{"id": "zai", "name": "ZAI", "baseUrl": "https://z.test", "models": []}]
-            }
-            """
-        ).getProvider("zai")!!
-        val plainAuth = plain.toResolvedAuth("sk-key", emptyMap())
-        assertEquals("sk-key", plainAuth.apiKey)
-        assertEquals(emptyMap(), plainAuth.headers)
+        assertEquals(env, gatewayAuth.env)
+        assertEquals(ModelAuth(apiKey = "sk-key"), models.getAuth(plain.id)?.auth)
     }
 
     @Test
