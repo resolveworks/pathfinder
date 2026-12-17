@@ -38,7 +38,6 @@ import works.resolve.pathfinder.ai.auth.AuthType
 import works.resolve.pathfinder.ai.auth.Credential
 import works.resolve.pathfinder.ai.auth.CredentialInfo
 import works.resolve.pathfinder.ai.auth.CredentialStore
-import works.resolve.pathfinder.ai.auth.CredentialType
 import works.resolve.pathfinder.ai.auth.InMemoryCredentialStore
 import works.resolve.pathfinder.ai.auth.LoginOptions
 import works.resolve.pathfinder.ai.auth.ModelsError
@@ -46,6 +45,7 @@ import works.resolve.pathfinder.ai.auth.ModelsErrorCode
 import works.resolve.pathfinder.ai.auth.NoopAuthContext
 import works.resolve.pathfinder.ai.auth.OAuthCredential
 import works.resolve.pathfinder.ai.auth.ProviderAuth
+import works.resolve.pathfinder.ai.auth.ProviderAvailability
 import works.resolve.pathfinder.ai.auth.resolveApiKey
 import works.resolve.pathfinder.ai.auth.resolveProviderAuth
 import works.resolve.pathfinder.ai.mergeHeaders
@@ -225,19 +225,27 @@ class Models(
         false
     }
 
-    /** Stored credential type as persisted, independent of whether it resolves. */
-    suspend fun storedCredentialType(providerId: String): CredentialType? =
-        readCredential(providerId)?.type
-
     /** pi ModelRuntime.isUsingOAuth, derived from the stored/resolved credential type. */
     suspend fun isUsingOAuth(providerId: String): Boolean =
         checkAuth(providerId)?.type == AuthType.OAUTH
 
     /** pi's `getAvailable`: configured providers' models after their credential filter. */
-    suspend fun getAvailable(providerId: String? = null): List<Model> =
-        authenticatedProviders(providerId).flatMap { (provider, credential) ->
+    suspend fun getAvailable(providerId: String? = null): List<Model> {
+        val providers = if (providerId == null) getProviders() else listOfNotNull(byId[providerId])
+        return providers.flatMap { getProviderAvailability(it).availableModels }
+    }
+
+    /** Keep the stored type, auth check and account-specific filter on the same credential. */
+    internal suspend fun getProviderAvailability(provider: Provider): ProviderAvailability {
+        val credential = readCredential(provider.id)
+        val configured = checkProviderAuth(provider, credential) != null
+        val available = if (configured) {
             provider.filterModels?.invoke(provider.models, credential) ?: provider.models
+        } else {
+            emptyList()
         }
+        return ProviderAvailability(credential?.type, configured, available)
+    }
 
     /** Await in-flight credential writes, including a detached OAuth refresh. */
     suspend fun settleCredentialWrites() {
@@ -254,8 +262,7 @@ class Models(
         interaction: works.resolve.pathfinder.ai.auth.AuthInteraction,
         options: LoginOptions? = null
     ): Credential {
-        val provider = byId[providerId]
-            ?: throw ModelsError(ModelsErrorCode.PROVIDER, "Unknown provider: $providerId")
+        val provider = requireProvider(providerId)
         val unsupported = ModelsError(
             ModelsErrorCode.AUTH,
             "${provider.name} does not support ${type.wire} login"
@@ -309,26 +316,8 @@ class Models(
             a != null && b != null && a.id == b.id && a.provider == b.provider
     }
 
-    private fun requireProvider(model: Model): Provider = byId[model.provider]
-        ?: throw ModelsError(ModelsErrorCode.PROVIDER, "Unknown provider: ${model.provider}")
-
-    private suspend fun authenticatedProviders(
-        providerId: String?
-    ): List<Pair<Provider, Credential?>> {
-        val providers = if (providerId != null) {
-            listOfNotNull(byId[providerId])
-        } else {
-            getProviders()
-        }
-        return providers.mapNotNull { provider ->
-            val credential = readCredential(provider.id)
-            if (checkProviderAuth(provider, credential) == null) {
-                null
-            } else {
-                provider to credential
-            }
-        }
-    }
+    internal fun requireProvider(providerId: String): Provider = byId[providerId]
+        ?: throw ModelsError(ModelsErrorCode.PROVIDER, "Unknown provider: $providerId")
 
     private suspend fun checkProviderAuth(provider: Provider, credential: Credential?): AuthCheck? {
         if (credential is OAuthCredential) {
@@ -381,7 +370,7 @@ class Models(
         transcript: TranscriptContext,
         options: SimpleStreamOptions
     ): Flow<AssistantMessageEvent> {
-        val provider = requireProvider(model)
+        val provider = requireProvider(model.provider)
         // Resolve the credential inside setup so stored-credential lookups can
         // suspend without making stream() a suspend call. An explicit request
         // key/env passes through the provider's auth shaping without reading

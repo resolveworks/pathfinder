@@ -2,8 +2,6 @@ package works.resolve.pathfinder.ai.auth
 
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.Models
-import works.resolve.pathfinder.ai.providers.CatalogProvider
-import works.resolve.pathfinder.ai.providers.ProviderCatalog
 
 /** One selectable auth method for a provider; never carries secret material. */
 data class AuthMethodInfo(val type: AuthType, val label: String, val isSubscription: Boolean) {
@@ -11,31 +9,22 @@ data class AuthMethodInfo(val type: AuthType, val label: String, val isSubscript
         "AuthMethodInfo(type=$type, label=$label, isSubscription=$isSubscription)"
 }
 
-/** Stored-credential status for a provider; never exposes credential values. */
-data class AuthStatus(val providerId: String, val storedType: CredentialType?) {
-    override fun toString(): String = "AuthStatus(providerId=$providerId, storedType=$storedType)"
-}
+/** A stored credential may be unusable; a configured account may expose no models. */
+class ProviderAvailability(
+    val storedType: CredentialType?,
+    val configured: Boolean,
+    val availableModels: List<Model>
+)
 
-/**
- * App-facing provider-auth facade over [Models]. [authMethods] is the
- * UI-only projection of the generated catalog (where pi renders a terminal
- * menu); every credential operation delegates to the models runtime, so
- * login/logout and resolution share one credential store and one auth
- * semantics. Cancellation always propagates unwrapped.
- */
-class ProviderAuthService(private val catalog: ProviderCatalog, private val models: Models) {
-    private fun requireProvider(providerId: String): CatalogProvider =
-        catalog.getProvider(providerId)
-            ?: throw ModelsError(ModelsErrorCode.PROVIDER, "Unknown provider: $providerId")
-
+/** App-facing projection of the auth methods and credentials used by [Models]. */
+class ProviderAuthService(private val models: Models) {
     fun authMethods(providerId: String): List<AuthMethodInfo> {
-        val provider = requireProvider(providerId)
+        val auth = models.requireProvider(providerId).auth
         val methods = mutableListOf<AuthMethodInfo>()
-        if (provider.auth.prompts.isNotEmpty()) {
-            methods +=
-                AuthMethodInfo(AuthType.API_KEY, apiKeyLabel(provider), isSubscription = false)
+        auth.apiKey?.let { apiKey ->
+            methods += AuthMethodInfo(AuthType.API_KEY, apiKey.name, isSubscription = false)
         }
-        models.getProvider(providerId)?.auth?.oauth?.let { oauth ->
+        auth.oauth?.let { oauth ->
             methods += AuthMethodInfo(
                 AuthType.OAUTH,
                 oauth.loginLabel ?: oauth.name,
@@ -45,37 +34,20 @@ class ProviderAuthService(private val catalog: ProviderCatalog, private val mode
         return methods
     }
 
-    /** Stored credential type, independent of whether it currently resolves. */
-    suspend fun authStatus(providerId: String): AuthStatus {
-        requireProvider(providerId)
-        return AuthStatus(providerId, models.storedCredentialType(providerId))
-    }
-
-    /** Present stored credential, without resolving or refreshing it. */
-    suspend fun isConfigured(providerId: String): Boolean {
-        requireProvider(providerId)
-        return models.hasConfiguredAuth(providerId)
-    }
-
-    /** The provider's authenticated, credential-filtered models (pi's getAvailable). */
-    suspend fun availableModels(providerId: String): List<Model> {
-        requireProvider(providerId)
-        return models.getAvailable(providerId)
-    }
+    suspend fun availability(providerId: String): ProviderAvailability =
+        models.getProviderAvailability(models.requireProvider(providerId))
 
     suspend fun login(
         providerId: String,
         type: AuthType,
         interaction: AuthInteraction,
         options: LoginOptions? = null
-    ): AuthStatus {
-        requireProvider(providerId)
-        val credential = models.login(providerId, type, interaction, options)
-        return AuthStatus(providerId, credential.type)
+    ) {
+        models.login(providerId, type, interaction, options)
     }
 
     suspend fun logout(providerId: String) {
-        requireProvider(providerId)
+        models.requireProvider(providerId)
         models.logout(providerId)
     }
 
@@ -83,7 +55,4 @@ class ProviderAuthService(private val catalog: ProviderCatalog, private val mode
     suspend fun settleCredentialWrites() {
         models.settleCredentialWrites()
     }
-
-    private fun apiKeyLabel(provider: CatalogProvider): String =
-        provider.auth.label ?: "${provider.name} API key"
 }

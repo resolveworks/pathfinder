@@ -149,7 +149,7 @@ class ProviderAuthServiceTest {
         val registry = MapCatalogAuthRegistry(
             if (oauth != null) mapOf("acme" to oauth) else emptyMap()
         )
-        return ProviderAuthService(catalog, models(catalog, store, registry))
+        return ProviderAuthService(models(catalog, store, registry))
     }
 
     private fun models(
@@ -201,7 +201,6 @@ class ProviderAuthServiceTest {
             )
         )
         val methods = ProviderAuthService(
-            ProviderCatalog(listOf(provider)),
             models(
                 ProviderCatalog(listOf(provider)),
                 registry = ProductionCatalogAuthRegistry()
@@ -231,7 +230,6 @@ class ProviderAuthServiceTest {
             models = emptyList()
         )
         val methods = ProviderAuthService(
-            ProviderCatalog(listOf(provider)),
             models(
                 ProviderCatalog(listOf(provider)),
                 registry = ProductionCatalogAuthRegistry()
@@ -281,7 +279,7 @@ class ProviderAuthServiceTest {
         val service = service(catalog())
         val operations: List<suspend () -> Unit> = listOf(
             { service.authMethods("nope") },
-            { service.authStatus("nope") },
+            { service.availability("nope") },
             { service.login("nope", AuthType.API_KEY, FakeInteraction(mutableListOf())) },
             { service.logout("nope") }
         )
@@ -299,8 +297,7 @@ class ProviderAuthServiceTest {
     @Test
     fun `api key login prompts in catalog order with secret and text prompts`() = runTest {
         val interaction = FakeInteraction(mutableListOf("sk-test", "account-42"))
-        val status = service(catalog()).login("acme", AuthType.API_KEY, interaction)
-        assertEquals(AuthStatus("acme", CredentialType.API_KEY), status)
+        service(catalog()).login("acme", AuthType.API_KEY, interaction)
         assertEquals(
             listOf(
                 AuthPrompt.Secret("Enter Acme API key"),
@@ -330,49 +327,42 @@ class ProviderAuthServiceTest {
         val store = InMemoryCredentialStore()
         val interaction = FakeInteraction(mutableListOf("", "account-42"))
 
-        val status = service(catalog(), store).login("acme", AuthType.API_KEY, interaction)
+        service(catalog(), store).login("acme", AuthType.API_KEY, interaction)
 
-        assertEquals(AuthStatus("acme", CredentialType.API_KEY), status)
         val credential = store.read("acme") as ApiKeyCredential
         assertEquals("", credential.key)
         assertEquals(mapOf("ACME_ACCOUNT_ID" to "account-42"), credential.env)
         // pi's prompts accept blank values; the empty credential is stored
         // but does not resolve as configured.
-        assertFalse(service(catalog(), store).isConfigured("acme"))
-        assertEquals(
-            CredentialType.API_KEY,
-            service(catalog(), store).authStatus("acme").storedType
-        )
+        val status = service(catalog(), store).availability("acme")
+        assertFalse(status.configured)
+        assertEquals(CredentialType.API_KEY, status.storedType)
     }
 
     @Test
     fun `blank later prompt value is stored like pi`() = runTest {
         val store = InMemoryCredentialStore()
 
-        val status = service(catalog(), store).login(
+        service(catalog(), store).login(
             "acme",
             AuthType.API_KEY,
             FakeInteraction(mutableListOf("sk-test", ""))
         )
 
-        assertEquals(AuthStatus("acme", CredentialType.API_KEY), status)
         val credential = store.read("acme") as ApiKeyCredential
         assertEquals("sk-test", credential.key)
         assertEquals(mapOf("ACME_ACCOUNT_ID" to ""), credential.env)
-        assertFalse(service(catalog(), store).isConfigured("acme"))
-        assertEquals(
-            CredentialType.API_KEY,
-            service(catalog(), store).authStatus("acme").storedType
-        )
+        val status = service(catalog(), store).availability("acme")
+        assertFalse(status.configured)
+        assertEquals(CredentialType.API_KEY, status.storedType)
     }
 
     @Test
     fun `oauth login persists the returned credential without touching prompts`() = runTest {
         val store = InMemoryCredentialStore()
         val interaction = FakeInteraction(mutableListOf())
-        val status = service(catalog(apiKey = false, oauth = true), store, FakeOAuthAuth())
+        service(catalog(apiKey = false, oauth = true), store, FakeOAuthAuth())
             .login("acme", AuthType.OAUTH, interaction)
-        assertEquals(AuthStatus("acme", CredentialType.OAUTH), status)
         assertEquals(oauthCredential(), store.read("acme"))
         assertTrue(interaction.prompts.isEmpty())
     }
@@ -382,11 +372,11 @@ class ProviderAuthServiceTest {
         val store = InMemoryCredentialStore()
         val service = service(catalog(apiKey = true, oauth = true), store, FakeOAuthAuth())
         service.login("acme", AuthType.OAUTH, FakeInteraction(mutableListOf()))
-        assertEquals(CredentialType.OAUTH, service.authStatus("acme").storedType)
+        assertEquals(CredentialType.OAUTH, service.availability("acme").storedType)
         service.login("acme", AuthType.API_KEY, FakeInteraction(mutableListOf("sk-new", "acct")))
-        assertEquals(CredentialType.API_KEY, service.authStatus("acme").storedType)
+        assertEquals(CredentialType.API_KEY, service.availability("acme").storedType)
         service.login("acme", AuthType.OAUTH, FakeInteraction(mutableListOf()))
-        assertEquals(CredentialType.OAUTH, service.authStatus("acme").storedType)
+        assertEquals(CredentialType.OAUTH, service.availability("acme").storedType)
     }
 
     @Test
@@ -507,7 +497,7 @@ class ProviderAuthServiceTest {
         }
         val readStore = FailingStore(failRead = true)
         try {
-            service(catalog(), readStore).authStatus("acme")
+            service(catalog(), readStore).availability("acme")
             fail("expected ModelsError")
         } catch (error: ModelsError) {
             assertEquals(ModelsErrorCode.AUTH, error.code)
@@ -519,9 +509,9 @@ class ProviderAuthServiceTest {
         val store = InMemoryCredentialStore()
         val service = service(catalog(), store)
         service.login("acme", AuthType.API_KEY, FakeInteraction(mutableListOf("sk", "acct")))
-        assertEquals(CredentialType.API_KEY, service.authStatus("acme").storedType)
+        assertEquals(CredentialType.API_KEY, service.availability("acme").storedType)
         service.logout("acme")
-        assertEquals(null, service.authStatus("acme").storedType)
+        assertEquals(null, service.availability("acme").storedType)
         assertEquals(null, store.read("acme"))
     }
 
@@ -537,28 +527,31 @@ class ProviderAuthServiceTest {
         val oauth = FakeOAuthAuth()
         val service = service(catalog(apiKey = false, oauth = true), store, oauth)
 
-        assertEquals(CredentialType.OAUTH, service.authStatus("acme").storedType)
-        assertTrue(service.isConfigured("acme"))
+        val status = service.availability("acme")
+        assertEquals(CredentialType.OAUTH, status.storedType)
+        assertTrue(status.configured)
         assertEquals(0, oauth.refreshCalls)
     }
 
     /** pi models.ts checkAuth analogue: unconfigured resolves false. */
     @Test
-    fun `isConfigured reflects stored credential presence and completeness`() = runTest {
+    fun `availability reflects stored credential presence and completeness`() = runTest {
         val store = InMemoryCredentialStore()
         val service = service(catalog(), store)
 
-        assertTrue(!service.isConfigured("acme"))
+        assertFalse(service.availability("acme").configured)
 
         store.modify("acme") {
             ApiKeyCredential(key = "sk", env = mapOf("ACME_ACCOUNT_ID" to "acct"))
         }
-        assertTrue(service.isConfigured("acme"))
+        assertTrue(service.availability("acme").configured)
 
         // An incomplete credential is stored but does not resolve.
         store.modify("acme") { ApiKeyCredential(key = "sk") }
-        assertFalse(service.isConfigured("acme"))
-        assertEquals(CredentialType.API_KEY, service.authStatus("acme").storedType)
+        val incomplete = service.availability("acme")
+        assertFalse(incomplete.configured)
+        assertEquals(CredentialType.API_KEY, incomplete.storedType)
+        assertTrue(incomplete.availableModels.isEmpty())
 
         // A stored OAuth credential counts configured only with a handler;
         // its stored type is independent of resolvability.
@@ -566,25 +559,20 @@ class ProviderAuthServiceTest {
             OAuthCredential(access = "a", refresh = "r", expires = Long.MAX_VALUE)
         }
         val noFlow = service(catalog(apiKey = false, oauth = true), store)
-        assertFalse(noFlow.isConfigured("acme"))
-        assertEquals(CredentialType.OAUTH, noFlow.authStatus("acme").storedType)
+        val unsupported = noFlow.availability("acme")
+        assertFalse(unsupported.configured)
+        assertEquals(CredentialType.OAUTH, unsupported.storedType)
         assertTrue(
             service(
                 catalog(apiKey = false, oauth = true),
                 store,
                 FakeOAuthAuth()
-            ).isConfigured("acme")
+            ).availability("acme").configured
         )
     }
 
-    /**
-     * pi models.ts getAvailable analogue: the stored credential filters the
-     * provider's static models through its `filterModels` hook
-     * (`provider.filterModels?.(models, credential) ?? models`), which only
-     * GitHub Copilot defines.
-     */
     @Test
-    fun `availableModels filters the catalog through the stored credential`() = runTest {
+    fun `logout after a read cannot split Copilot status from its account models`() = runTest {
         val store = InMemoryCredentialStore()
         store.modify("github-copilot") {
             OAuthCredential(
@@ -596,22 +584,23 @@ class ProviderAuthServiceTest {
                 )
             )
         }
+        val credentials = object : CredentialStore by store {
+            override suspend fun read(providerId: String): Credential? =
+                store.read(providerId).also { store.delete(providerId) }
+        }
         val registry = MapCatalogAuthRegistry(mapOf("github-copilot" to FakeOAuthAuth()))
-        val service =
-            ProviderAuthService(copilotCatalog(), models(copilotCatalog(), store, registry))
+        val catalog = copilotCatalog()
+        val service = ProviderAuthService(models(catalog, credentials, registry))
 
-        assertEquals(listOf("gpt-4.1"), service.availableModels("github-copilot").map { it.id })
-    }
+        val status = service.availability("github-copilot")
+        assertTrue(status.configured)
+        assertEquals(CredentialType.OAUTH, status.storedType)
+        assertEquals(listOf("gpt-4.1"), status.availableModels.map { it.id })
 
-    @Test
-    fun `availableModels is empty without a configured credential`() = runTest {
-        val service =
-            ProviderAuthService(
-                copilotCatalog(),
-                models(copilotCatalog())
-            )
-
-        assertEquals(emptyList<Model>(), service.availableModels("github-copilot"))
+        val next = service.availability("github-copilot")
+        assertFalse(next.configured)
+        assertEquals(null, next.storedType)
+        assertTrue(next.availableModels.isEmpty())
     }
 
     private fun copilotCatalog(): ProviderCatalog {
@@ -653,11 +642,10 @@ class ProviderAuthServiceTest {
     fun `no credential values leak through status methods or toString`() = runTest {
         val service = service(catalog(apiKey = true, oauth = true), oauth = FakeOAuthAuth())
         service.login("acme", AuthType.OAUTH, FakeInteraction(mutableListOf()))
-        val status = service.authStatus("acme")
+        val status = service.availability("acme")
         val methods = service.authMethods("acme")
         val surfaces = buildString {
             append(status.toString()).append(' ')
-            append(status.providerId).append(' ')
             append(status.storedType.toString()).append(' ')
             methods.forEach { append(it.toString()).append(' ') }
         }
@@ -691,17 +679,14 @@ class ProviderAuthServiceTest {
             )
         )
         val store = InMemoryCredentialStore()
-        val status = service(
+        service(
             singlePrompt,
             store
         ).login("acme", AuthType.API_KEY, FakeInteraction(mutableListOf("")))
 
-        assertEquals(AuthStatus("acme", CredentialType.API_KEY), status)
         assertEquals("", (store.read("acme") as ApiKeyCredential).key)
-        assertFalse(service(singlePrompt, store).isConfigured("acme"))
-        assertEquals(
-            CredentialType.API_KEY,
-            service(singlePrompt, store).authStatus("acme").storedType
-        )
+        val status = service(singlePrompt, store).availability("acme")
+        assertFalse(status.configured)
+        assertEquals(CredentialType.API_KEY, status.storedType)
     }
 }

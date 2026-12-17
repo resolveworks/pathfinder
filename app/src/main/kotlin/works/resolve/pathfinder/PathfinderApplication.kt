@@ -106,7 +106,7 @@ class PathfinderApplication : Application() {
 
     /** App-facing facade over the runtime models stack's auth operations. */
     val authService: ProviderAuthService by lazy {
-        ProviderAuthService(catalog = modelCatalog, models = agentFactory.models)
+        ProviderAuthService(agentFactory.models)
     }
 
     /**

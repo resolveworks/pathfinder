@@ -65,11 +65,8 @@ suspend fun createAgentSession(
     settingsManager: SettingsManager,
     models: Models,
     /**
-     * pi's ModelRuntime.hasConfiguredAuth seam: cheap configured-provider
-     * presence, consulted on the session-restore path where pi does not
-     * re-run auth resolution (which can refresh OAuth tokens). The app wires
-     * its credential-presence projection (ProviderAuthService.isConfigured);
-     * tests wire fakes.
+     * Session restoration checks configured auth without resolving request
+     * credentials, which could refresh OAuth tokens.
      */
     hasConfiguredAuth: suspend (providerId: String) -> Boolean,
     streamFn: StreamFn,

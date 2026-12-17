@@ -155,29 +155,22 @@ internal class ProviderCredentialsController(
      * the bound agent's state, the same source the next prompt uses.
      */
     suspend fun refresh() {
-        val providerOptions: List<ProviderOption>
-        val available: List<Model>
-        try {
-            providerOptions = catalog.providers
-                .map { provider ->
-                    val configured = authService.isConfigured(provider.id)
-                    // The stored kind is independent of resolvability: it
-                    // labels the sign-out action ("Log out" vs "Forget
-                    // provider") even for an incomplete or unhandled credential.
-                    val authType = authService.authStatus(provider.id).storedType
-                    ProviderOption(
-                        id = provider.id,
-                        name = provider.name,
-                        configured = configured,
-                        authType = when (authType) {
-                            CredentialType.API_KEY -> AuthType.API_KEY
-                            CredentialType.OAUTH -> AuthType.OAUTH
-                            null -> null
-                        }
-                    )
-                }
-            available = providerOptions.filter { it.configured }
-                .flatMap { authService.availableModels(it.id) }
+        val available = mutableListOf<Model>()
+        val providerOptions = try {
+            catalog.providers.map { provider ->
+                val status = authService.availability(provider.id)
+                available += status.availableModels
+                ProviderOption(
+                    id = provider.id,
+                    name = provider.name,
+                    configured = status.configured,
+                    authType = when (status.storedType) {
+                        CredentialType.API_KEY -> AuthType.API_KEY
+                        CredentialType.OAUTH -> AuthType.OAUTH
+                        null -> null
+                    }
+                )
+            }
         } catch (e: ModelsError) {
             onError(UiString(R.string.error_provider_status), e)
             return

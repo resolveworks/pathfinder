@@ -309,10 +309,7 @@ internal class ChatHarness(
         credentials = credentials
     )
 
-    val authService = ProviderAuthService(
-        catalog = works.resolve.pathfinder.ai.testing.TestCatalogs.CATALOG,
-        models = switchModels
-    )
+    val authService = ProviderAuthService(switchModels)
 
     private val nativeFactory = NativeAgentFactory(
         credentials = credentials,

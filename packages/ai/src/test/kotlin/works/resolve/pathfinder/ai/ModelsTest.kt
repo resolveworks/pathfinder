@@ -29,7 +29,6 @@ import works.resolve.pathfinder.ai.auth.CatalogProviderAuth
 import works.resolve.pathfinder.ai.auth.Credential
 import works.resolve.pathfinder.ai.auth.CredentialInfo
 import works.resolve.pathfinder.ai.auth.CredentialStore
-import works.resolve.pathfinder.ai.auth.CredentialType
 import works.resolve.pathfinder.ai.auth.InMemoryCredentialStore
 import works.resolve.pathfinder.ai.auth.ModelAuth
 import works.resolve.pathfinder.ai.auth.ModelsError
@@ -245,7 +244,7 @@ class ModelsTest {
 
         assertNull(registry.checkAuth("prov"))
         assertFalse(registry.hasConfiguredAuth("prov"))
-        assertEquals(CredentialType.API_KEY, registry.storedCredentialType("prov"))
+        assertEquals(ApiKeyCredential("sk"), store.read("prov"))
     }
 
     @Test

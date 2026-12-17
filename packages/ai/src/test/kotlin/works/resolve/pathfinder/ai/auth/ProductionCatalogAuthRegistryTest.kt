@@ -91,7 +91,6 @@ class ProductionCatalogAuthRegistryTest {
         val copilotEntry = catalog.getProvider("github-copilot")!!
         val service =
             ProviderAuthService(
-                catalog,
                 Models(
                     listOf(
                         works.resolve.pathfinder.ai.Provider(

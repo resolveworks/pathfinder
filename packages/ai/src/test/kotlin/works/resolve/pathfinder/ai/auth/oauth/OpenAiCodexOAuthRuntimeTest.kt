@@ -143,7 +143,6 @@ class OpenAiCodexOAuthRuntimeTest {
         )
         val provider = catalog.getProvider("openai-codex")!!
         val authService = works.resolve.pathfinder.ai.auth.ProviderAuthService(
-            catalog,
             Models(
                 listOf(
                     works.resolve.pathfinder.ai.Provider(
