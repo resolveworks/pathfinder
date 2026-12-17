@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -73,9 +75,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -770,8 +775,21 @@ private fun SessionItem(
     NavigationDrawerItem(
         label = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         badge = run?.let {
-            val label = if (it.running) R.string.session_running else R.string.session_failed
-            { Text(stringResource(label)) }
+            {
+                if (it.running) {
+                    val running = stringResource(R.string.session_running)
+                    Badge(
+                        modifier = Modifier.semantics { stateDescription = running },
+                        containerColor = if (isSystemInDarkTheme()) {
+                            Color(0xFF66BB6A)
+                        } else {
+                            Color(0xFF2E7D32)
+                        }
+                    )
+                } else {
+                    Text(stringResource(R.string.session_failed))
+                }
+            }
         },
         selected = id == activeSessionId,
         onClick = { if (id != activeSessionId) onSwitchSession(id) },

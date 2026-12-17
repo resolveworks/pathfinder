@@ -12,7 +12,8 @@ data class PromptConfig(val customPrompt: String? = null, val appendSystemPrompt
 
 const val DEFAULT_PREAMBLE =
     "You are an expert research assistant operating inside pathfinder, a research agent harness. " +
-        "You help users by searching the web, fetching pages, and synthesizing information."
+        "You help users by searching the web, fetching pages, and synthesizing information. " +
+        "Format your responses for a narrow mobile screen."
 
 private fun buildRules(activeTools: List<AgentTool>): String {
     val rules = mutableListOf<String>()

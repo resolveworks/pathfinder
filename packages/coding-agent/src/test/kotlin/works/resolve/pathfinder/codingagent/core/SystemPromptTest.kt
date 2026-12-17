@@ -30,14 +30,16 @@ class SystemPromptTest {
         ) = AgentToolResult(content = listOf(TextContent("ok")))
     }
 
+    private val defaultPreamble =
+        "You are an expert research assistant operating inside pathfinder, " +
+            "a research agent harness. You help users by searching the web, " +
+            "fetching pages, and synthesizing information. " +
+            "Format your responses for a narrow mobile screen."
+
     @Test
     fun `empty active tools still yield the preamble`() {
-        val persona =
-            "You are an expert research assistant operating inside pathfinder, " +
-                "a research agent harness. You help users by searching the web, " +
-                "fetching pages, and synthesizing information."
         assertEquals(
-            persona + "\n\n" +
+            defaultPreamble + "\n\n" +
                 "<tools>\n" +
                 "(none)\n" +
                 "</tools>\n" +
@@ -54,10 +56,7 @@ class SystemPromptTest {
     fun `tools without snippets render none and only always-on guidelines`() {
         val prompt = buildSystemPrompt(listOf(FakeTool("web_search")))
         assertEquals(
-            "You are an expert research assistant operating inside pathfinder, " +
-                "a research agent harness. " +
-                "You help users by searching the web, fetching pages, " +
-                "and synthesizing information.\n\n" +
+            defaultPreamble + "\n\n" +
                 "<tools>\n" +
                 "(none)\n" +
                 "</tools>\n" +
@@ -79,10 +78,7 @@ class SystemPromptTest {
             )
         )
         assertEquals(
-            "You are an expert research assistant operating inside pathfinder, " +
-                "a research agent harness. " +
-                "You help users by searching the web, fetching pages, " +
-                "and synthesizing information.\n\n" +
+            defaultPreamble + "\n\n" +
                 "<tools>\n" +
                 "- web_search: Search the web\n" +
                 "</tools>\n" +
@@ -112,10 +108,7 @@ class SystemPromptTest {
             )
         )
         assertEquals(
-            "You are an expert research assistant operating inside pathfinder, " +
-                "a research agent harness. " +
-                "You help users by searching the web, fetching pages, " +
-                "and synthesizing information.\n\n" +
+            defaultPreamble + "\n\n" +
                 "<tools>\n" +
                 "- web_search: Search the web\n" +
                 "- web_fetch: Fetch a URL\n" +
@@ -139,10 +132,7 @@ class SystemPromptTest {
             )
         )
         assertEquals(
-            "You are an expert research assistant operating inside pathfinder, " +
-                "a research agent harness. " +
-                "You help users by searching the web, fetching pages, " +
-                "and synthesizing information.\n\n" +
+            defaultPreamble + "\n\n" +
                 "<tools>\n" +
                 "(none)\n" +
                 "</tools>\n" +
@@ -164,10 +154,7 @@ class SystemPromptTest {
             )
         )
         assertEquals(
-            "You are an expert research assistant operating inside pathfinder, " +
-                "a research agent harness. " +
-                "You help users by searching the web, fetching pages, " +
-                "and synthesizing information.\n\n" +
+            defaultPreamble + "\n\n" +
                 "<tools>\n" +
                 "- web_search:    \n" +
                 "- web_fetch: Fetch a URL\n" +
@@ -187,10 +174,7 @@ class SystemPromptTest {
             listOf(FakeTool("web_search", promptSnippet = "Search\n  the   web\r\nfor facts  "))
         )
         assertEquals(
-            "You are an expert research assistant operating inside pathfinder, " +
-                "a research agent harness. " +
-                "You help users by searching the web, fetching pages, " +
-                "and synthesizing information.\n\n" +
+            defaultPreamble + "\n\n" +
                 "<tools>\n" +
                 "- web_search: Search\n  the   web\r\nfor facts  \n" +
                 "</tools>\n" +
@@ -230,10 +214,7 @@ class SystemPromptTest {
             PromptConfig(appendSystemPrompt = "Prefer primary sources.")
         )
         assertEquals(
-            "You are an expert research assistant operating inside pathfinder, " +
-                "a research agent harness. " +
-                "You help users by searching the web, fetching pages, " +
-                "and synthesizing information.\n\n" +
+            defaultPreamble + "\n\n" +
                 "<tools>\n" +
                 "(none)\n" +
                 "</tools>\n" +
