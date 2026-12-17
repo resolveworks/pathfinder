@@ -243,7 +243,7 @@ class CreateAgentSessionTest {
                 )
             )
         }.exceptionOrNull()
-        assertTrue(error is IllegalStateException)
+        assertTrue(error is NoModelsAvailableException)
         assertEquals("No models available.", error!!.message)
     }
 

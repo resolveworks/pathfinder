@@ -229,6 +229,92 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
         }
 
     @Test
+    fun credentialReadFailureClearsOnRetryWithoutDismissingTheSnackbar() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val vm = h.configuredChat()
+            h.credentials.failWrites = true
+            vm.submit("First")
+            val rejected = vm.awaitState { it.error != null }
+            assertEquals(R.string.error_prompt_auth, rejected.error?.res)
+            assertTrue(h.streamedModels.isEmpty())
+            assertTrue(rejected.messages.isEmpty())
+
+            h.credentials.failWrites = false
+            vm.submit("Retry")
+            val retry = vm.awaitState { it.isStreaming }
+            assertNull(retry.error)
+            vm.stop()
+            vm.awaitState { it.runs.isEmpty() }
+        }
+
+    @Test
+    fun dismissingAScreenErrorDoesNotDiscardTheConversationFailure() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val vm = h.configuredChat()
+            h.credentials.failWrites = true
+            vm.submit("Question")
+            val failure = vm.awaitState { it.error != null }.error
+            h.credentials.failWrites = false
+            vm.switchSession("missing")
+            vm.awaitState { it.error?.res == R.string.error_session_missing }
+            vm.dismissError()
+            mainDispatcherRule.scheduler.runCurrent()
+            assertEquals(failure, vm.uiState.value.error)
+            vm.dismissError()
+            vm.awaitState { it.error == null && it.runs.isEmpty() }
+        }
+
+    @Test
+    fun failedAuthDuringSessionCreationKeepsTheCurrentChat() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val vm = h.configuredChat()
+            val id = vm.uiState.value.activeSessionId
+            h.credentials.failWrites = true
+            vm.newSession()
+            val failed = vm.awaitState { it.error != null }
+            assertEquals(R.string.error_provider_status, failed.error?.res)
+            assertEquals(id, failed.activeSessionId)
+            assertEquals(id, h.settings.currentSettings().activeSessionId)
+        }
+
+    @Test
+    fun failedRetryHasItsOwnSnackbarEvenWhenTheMessageIsUnchanged() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val vm = h.configuredChat()
+            h.credentials.failWrites = true
+            vm.submit("First")
+            val first = vm.awaitState { it.error != null && it.runs.isNotEmpty() }
+            vm.submit("Retry")
+            vm.awaitState { it.error == first.error && it.runs != first.runs }
+            vm.dismissError(first)
+            mainDispatcherRule.scheduler.runCurrent()
+            assertEquals(first.error, vm.uiState.value.error)
+        }
+
+    @Test
+    fun lateSnackbarDismissalCannotClearAnotherChatsIdenticalError() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val vm = h.configuredChat()
+            h.credentials.failWrites = true
+            vm.submit("A")
+            val first = vm.awaitState { it.error != null }
+            h.credentials.failWrites = false
+            val b = vm.createChat()
+            h.credentials.failWrites = true
+            vm.submit("B")
+            vm.awaitState { it.error == first.error && it.runs[b]?.running == false }
+            vm.dismissError(first)
+            mainDispatcherRule.scheduler.runCurrent()
+            assertEquals(first.error, vm.uiState.value.error)
+            assertTrue(b in vm.uiState.value.runs)
+        }
+
+    @Test
     fun offscreenSaveErrorStaysOnItsConversationUntilDismissed() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()

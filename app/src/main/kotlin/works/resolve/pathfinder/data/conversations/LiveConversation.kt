@@ -1,7 +1,6 @@
 package works.resolve.pathfinder.data.conversations
 
 import androidx.annotation.MainThread
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -20,7 +19,10 @@ import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ThinkingContent
+import works.resolve.pathfinder.ai.auth.ModelsError
+import works.resolve.pathfinder.ai.auth.ModelsErrorCode
 import works.resolve.pathfinder.codingagent.core.CreateAgentSessionResult
+import works.resolve.pathfinder.codingagent.core.SessionBusyException
 import works.resolve.pathfinder.codingagent.core.SessionError
 import works.resolve.pathfinder.codingagent.core.SessionErrorCode
 import works.resolve.pathfinder.codingagent.core.StreamingBehavior
@@ -78,21 +80,27 @@ internal class LiveConversation(
             pendingPrompts += coroutineContext.job
             try {
                 agent.prompt(text, behavior, customPrompt)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                val failure = when {
-                    e is SessionError && e.code == SessionErrorCode.AUTH -> Failure.AUTH
-                    e is IllegalStateException -> Failure.BUSY
-                    else -> Failure.SAVE
+            } catch (e: SessionBusyException) {
+                fail(Failure.BUSY)
+            } catch (e: ModelsError) {
+                if (e.code != ModelsErrorCode.AUTH && e.code != ModelsErrorCode.OAUTH) throw e
+                fail(Failure.AUTH)
+            } catch (e: SessionError) {
+                when (e.code) {
+                    SessionErrorCode.AUTH -> fail(Failure.AUTH)
+                    SessionErrorCode.STORAGE -> fail(Failure.SAVE)
+                    else -> throw e
                 }
-                logger.error("prompt_failed: {}", failure)
-                _progress.update { it.copy(failure = failure) }
             } finally {
                 pendingPrompts -= coroutineContext.job
                 if (!busy) onSettled(this@LiveConversation)
             }
         }
+    }
+
+    private fun fail(failure: Failure) {
+        logger.error("prompt_failed: {}", failure)
+        _progress.update { it.copy(failure = failure) }
     }
 
     fun dismissFailure() {

@@ -79,6 +79,9 @@ data class ScopedModel(val model: Model, val thinkingLevel: ModelThinkingLevel? 
 /** pi's PromptOptions.streamingBehavior: how prompt() queues while a run is active. */
 enum class StreamingBehavior { STEER, FOLLOW_UP }
 
+/** An expected admission refusal, not an internal state invariant failure. */
+class SessionBusyException(message: String) : IllegalStateException(message)
+
 /** Snapshot of the session's pending-message queues (pi's queue_update payload / clearQueue return). */
 data class QueuedMessages(
     val steering: List<String> = emptyList(),
@@ -529,7 +532,7 @@ class AgentSession(
      * deferred and run once the settlement finishes (pi's
      * _deferredSettledActions).
      *
-     * @throws IllegalStateException when manual compaction or tree navigation
+     * @throws SessionBusyException when manual compaction or tree navigation
      *   is running, or a prompt cycle is active and
      *   [streamingBehavior] was not specified.
      * @throws CancellationException when the session is retiring, the
@@ -550,7 +553,7 @@ class AgentSession(
                 return
             }
             if (manualCompactionJob != null || navigationJob != null) {
-                throw IllegalStateException(COMPACTION_IN_PROGRESS)
+                throw SessionBusyException(COMPACTION_IN_PROGRESS)
             }
             if (agentRunActive) {
                 false
@@ -587,7 +590,7 @@ class AgentSession(
 
                 StreamingBehavior.STEER -> queueSteer(text)
 
-                null -> throw IllegalStateException(
+                null -> throw SessionBusyException(
                     "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
                 )
             }
@@ -1082,7 +1085,7 @@ class AgentSession(
      * ([NavigationOutcome.RE_EDIT]), including when the prompt is the
      * current leaf. A non-user target already at the leaf is a no-op.
      *
-     * @throws IllegalStateException when a prompt cycle, prompt preflight,
+     * @throws SessionBusyException when a prompt cycle, prompt preflight,
      *   compaction, or another navigation is running.
      * @throws IllegalArgumentException when [targetId] does not exist.
      */
@@ -1091,12 +1094,12 @@ class AgentSession(
         val controller = synchronized(lock) {
             ensureAcceptingWork()
             if (agentRunActive || promptPreflightCount > 0) {
-                throw IllegalStateException(
+                throw SessionBusyException(
                     "Wait for the current response to finish before navigating the session tree."
                 )
             }
             if (isCompacting) {
-                throw IllegalStateException(
+                throw SessionBusyException(
                     "Wait for the current compaction or tree navigation to finish before " +
                         "navigating the session tree."
                 )

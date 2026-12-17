@@ -415,7 +415,7 @@ class AgentSessionPromptTest {
                 val submitted = second.await()
                 if (streamingBehavior == null) {
                     val error = submitted.exceptionOrNull()
-                    assertTrue(error is IllegalStateException)
+                    assertTrue(error is SessionBusyException)
                     assertEquals(
                         "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
                         error?.message

@@ -1,13 +1,11 @@
 package works.resolve.pathfinder.ui.chat
 
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import org.slf4j.LoggerFactory
 import works.resolve.pathfinder.R
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.auth.AuthEvent
@@ -24,9 +22,9 @@ import works.resolve.pathfinder.ai.providers.ProviderCatalog
 /**
  * LLM-provider credential ownership: the API-key form save/remove and the
  * credential-derived provider/model surfaces. Runs in [scope]; user-facing
- * failures surface through [onError] as static, secret-free strings,
- * absorbed degradations only log. OAuth/account logins live in
- * [ProviderLoginController]; [isLoginBusy] keeps a key save from racing one.
+ * failures surface through [onError] as static, secret-free strings.
+ * [ProviderLoginController] owns interactive login; [isLoginBusy] keeps a
+ * key save from racing one.
  */
 internal class ProviderCredentialsController(
     private val scope: CoroutineScope,
@@ -103,9 +101,7 @@ internal class ProviderCredentialsController(
             }
             try {
                 authService.login(providerId, AuthType.API_KEY, FormAuthInteraction(answers))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
+            } catch (e: ModelsError) {
                 onError(UiString(R.string.error_credential_save), e)
                 return@launch
             }
@@ -118,9 +114,7 @@ internal class ProviderCredentialsController(
         scope.launch {
             try {
                 authService.logout(providerId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
+            } catch (e: ModelsError) {
                 onError(UiString(R.string.error_credential_save), e)
                 return@launch
             }
@@ -134,8 +128,10 @@ internal class ProviderCredentialsController(
      * the bound agent's state, the same source the next prompt uses.
      */
     suspend fun refresh() {
-        val providerOptions = try {
-            catalog.providers
+        val providerOptions: List<ProviderOption>
+        val available: List<Model>
+        try {
+            providerOptions = catalog.providers
                 .map { provider ->
                     val configured = authService.isConfigured(provider.id)
                     // The stored kind is independent of resolvability: it
@@ -153,31 +149,12 @@ internal class ProviderCredentialsController(
                         }
                     )
                 }
-                .sortedBy { it.name }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            logger.warn("provider_status", e)
-            onError(UiString(R.string.error_credential_save), e)
+            available = providerOptions.filter { it.configured }
+                .flatMap { authService.availableModels(it.id) }
+        } catch (e: ModelsError) {
+            onError(UiString(R.string.error_provider_status), e)
             return
         }
-        val configuredIds = providerOptions.filter { it.configured }.map { it.id }.toSet()
-        // Only models from configured providers, limited to each provider's
-        // credential-filtered set; kept as real Model instances (the scope
-        // resolution snapshot) and projected into picker options.
-        val available = catalog.providers
-            .filter { it.id in configuredIds }
-            .flatMap { provider ->
-                try {
-                    authService.availableModels(provider.id)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    logger.warn("available_models", e)
-                    onError(UiString(R.string.error_credential_save), e)
-                    return
-                }
-            }
         availableModels = available
         val providerNames = catalog.providers.associate { it.id to it.name }
         val modelOptions = available
@@ -192,7 +169,7 @@ internal class ProviderCredentialsController(
             .sortedWith(compareBy({ it.providerName }, { it.name }))
         _state.update {
             it.copy(
-                providerOptions = providerOptions,
+                providerOptions = providerOptions.sortedBy { it.name },
                 modelOptions = modelOptions
             )
         }
@@ -235,8 +212,4 @@ internal class ProviderCredentialsController(
             }
         )
     )
-
-    private companion object {
-        private val logger = LoggerFactory.getLogger(ProviderCredentialsController::class.java)
-    }
 }

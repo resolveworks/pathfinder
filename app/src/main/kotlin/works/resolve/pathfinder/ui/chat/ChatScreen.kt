@@ -249,7 +249,7 @@ fun ChatScreen(
     onCustomPromptChange: (String) -> Unit,
     onNavigateTreeEntry: (entryId: String) -> Unit,
     onTreeFilterChange: (TreeFilter) -> Unit,
-    onDismissError: () -> Unit,
+    onDismissError: (ChatUiState) -> Unit,
     onDismissSessionWarning: (UiString) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -273,10 +273,10 @@ fun ChatScreen(
 
     // Resolve during composition: stringResource cannot run inside the effect.
     val errorText = uiState.error?.asText()
-    LaunchedEffect(uiState.activeSessionId, uiState.error) {
+    LaunchedEffect(uiState.activeSessionId, uiState.error, uiState.errorRunToken) {
         if (errorText != null) {
             snackbarHostState.showSnackbar(errorText)
-            onDismissError()
+            onDismissError(uiState)
         }
     }
 

@@ -1228,7 +1228,7 @@ internal class ChatViewModelTest : ChatHarnessTest() {
             val vm = h.newViewModel()
             val state = vm.awaitState { it.status != ChatStatus.Loading }
             assertEquals(ChatStatus.Failed, state.status)
-            assertNotNull(state.error)
+            assertEquals(R.string.error_config_invalid, state.error?.res)
             assertNull(state.activeSessionId)
             assertNull(h.settings.currentSettings().activeSessionId)
             vm.closeForTest()

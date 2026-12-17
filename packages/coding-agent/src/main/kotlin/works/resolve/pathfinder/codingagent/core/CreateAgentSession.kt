@@ -29,6 +29,8 @@ data class ModelFallback(
     val usedModelId: String? = null
 )
 
+class NoModelsAvailableException : IllegalStateException(formatNoModelsAvailableMessage())
+
 /** Result of [createAgentSession]. */
 data class CreateAgentSessionResult(
     val session: AgentSession,
@@ -141,7 +143,7 @@ suspend fun createAgentSession(
         // sdk.ts: the resolution below re-derives it from the session fold
         // and settings.
         if (model == null) {
-            throw IllegalStateException(formatNoModelsAvailableMessage())
+            throw NoModelsAvailableException()
         }
         modelFallback = modelFallback?.copy(
             usedProvider = model.provider,

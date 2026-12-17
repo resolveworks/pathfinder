@@ -693,7 +693,8 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
             h.seedStartupDefault("zai", testModel.id)
             h.credentials.failWrites = true
             val vm = h.newViewModel()
-            vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
+            val state = vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
+            assertEquals(R.string.error_provider_status, state.error?.res)
 
             vm.closeForTest()
         }

@@ -8,6 +8,5 @@ enum class SessionErrorCode {
     AUTH
 }
 
-/** The session layer's single exception type, carrying the typed [code]. */
 class SessionError(val code: SessionErrorCode, message: String, cause: Throwable? = null) :
     Exception(message, cause)

@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mikepenz.markdown.model.State
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
@@ -36,6 +37,8 @@ import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.TextContent
 import works.resolve.pathfinder.ai.ThinkingContent
 import works.resolve.pathfinder.ai.auth.AuthMethodInfo
+import works.resolve.pathfinder.ai.auth.ModelsError
+import works.resolve.pathfinder.ai.auth.ModelsErrorCode
 import works.resolve.pathfinder.ai.auth.ProviderAuthService
 import works.resolve.pathfinder.ai.auth.oauth.AppForegroundGate
 import works.resolve.pathfinder.ai.getSupportedThinkingLevels
@@ -44,8 +47,11 @@ import works.resolve.pathfinder.ai.providers.ProviderCatalog
 import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 import works.resolve.pathfinder.codingagent.core.AgentSession
 import works.resolve.pathfinder.codingagent.core.CreateAgentSessionResult
+import works.resolve.pathfinder.codingagent.core.NoModelsAvailableException
 import works.resolve.pathfinder.codingagent.core.ReadonlySessionManager
+import works.resolve.pathfinder.codingagent.core.SessionBusyException
 import works.resolve.pathfinder.codingagent.core.SessionError
+import works.resolve.pathfinder.codingagent.core.SessionErrorCode
 import works.resolve.pathfinder.codingagent.core.SettingsManager
 import works.resolve.pathfinder.codingagent.core.exportSessionToJsonl
 import works.resolve.pathfinder.data.conversations.ConversationRepository
@@ -251,9 +257,18 @@ class ChatViewModel(
         _uiState.update { it.copy(sessionWarnings = it.sessionWarnings - warning) }
     }
 
-    fun dismissError() {
-        conversation?.let(conversations::dismissFailure)
-        _uiState.update { it.copy(error = null) }
+    fun dismissError(shown: ChatUiState = uiState.value) {
+        val current = _uiState.value
+        if (shown.activeSessionId != current.activeSessionId || shown.error != current.error ||
+            shown.errorRunToken != current.errorRunToken
+        ) {
+            return
+        }
+        if (shown.screenError != null) {
+            _uiState.update { it.copy(screenError = null) }
+        } else {
+            conversation?.let(conversations::dismissFailure)
+        }
     }
 
     /**
@@ -434,15 +449,9 @@ class ChatViewModel(
     fun navigateToTreeEntry(id: String) {
         viewModelScope.launch {
             val session = agent ?: return@launch
-            if (session.isStreaming.value) {
-                setError(UiString(R.string.error_busy))
-                return@launch
-            }
             val result = try {
                 session.navigateTree(id)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: IllegalStateException) {
+            } catch (e: SessionBusyException) {
                 setError(UiString(R.string.error_busy))
                 return@launch
             } catch (e: IllegalArgumentException) {
@@ -593,9 +602,7 @@ class ChatViewModel(
                     customPrompt = appSettings.customPrompt
                 )
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
+        } catch (e: IOException) {
             setError(UiString(R.string.error_init), e)
             _uiState.update { it.copy(status = ChatStatus.Failed) }
         }
@@ -607,13 +614,21 @@ class ChatViewModel(
     ): LiveConversation? {
         val incoming = try {
             load() ?: return null
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
-            val message = when (e) {
-                is ConversationRepository.InvalidConfiguration -> R.string.error_config_invalid
-                is ConversationRepository.SelectionWriteFailed -> R.string.error_settings_save
-                else -> error
+            val message = when {
+                e is NoModelsAvailableException -> R.string.error_config_invalid
+
+                e is ConversationRepository.SelectionWriteFailed -> R.string.error_settings_save
+
+                e is IOException -> error
+
+                e is SessionError && e.code == SessionErrorCode.STORAGE -> error
+
+                e is ModelsError &&
+                    (e.code == ModelsErrorCode.AUTH || e.code == ModelsErrorCode.OAUTH) ->
+                    R.string.error_provider_status
+
+                else -> throw e
             }
             setError(UiString(message), e)
             return null
@@ -638,7 +653,7 @@ class ChatViewModel(
         // Keep binding and selection in one Main turn: a frame must never render the
         // incoming transcript with the outgoing conversation's scroll state.
         if (outgoing.activeSessionId != null && outgoing.activeSessionId != incoming.id) {
-            _uiState.update { it.copy(error = null) }
+            _uiState.update { it.copy(screenError = null) }
         }
         bind(incoming)
         _uiState.update {
@@ -711,7 +726,7 @@ class ChatViewModel(
 
                 LiveConversation.Failure.AUTH -> UiString(R.string.error_prompt_auth)
 
-                LiveConversation.Failure.BUSY -> UiString(R.string.error_already_streaming)
+                LiveConversation.Failure.BUSY -> UiString(R.string.error_busy)
 
                 LiveConversation.Failure.SAVE -> UiString(R.string.error_session_save)
 
@@ -726,7 +741,7 @@ class ChatViewModel(
                     isCompacting = progress.compacting,
                     messages = if (refresh) projectCommittedFromLiveState() else it.messages,
                     treeRows = if (refresh) treeRows(it.treeFilter) else it.treeRows,
-                    error = failure ?: it.error
+                    conversationError = failure
                 )
             }
         }
@@ -909,13 +924,18 @@ class ChatViewModel(
     // ---- helpers ----
 
     private fun setError(message: UiString, cause: Throwable? = null) {
-        _uiState.update { it.copy(error = message) }
-        logger.error(message.toString(), cause)
+        _uiState.update { it.copy(screenError = message) }
+        // Credential and provider exception messages may contain external input.
+        if (cause == null) {
+            logger.error(message.toString())
+        } else {
+            logger.error("{}: {}", message, cause.javaClass.simpleName)
+        }
     }
 
     /** Non-failing notice on the same snackbar surface as [setError]. */
     private fun setWarning(message: UiString) {
-        _uiState.update { it.copy(error = message) }
+        _uiState.update { it.copy(screenError = message) }
         logger.warn(message.toString())
     }
 

@@ -74,6 +74,7 @@ import works.resolve.pathfinder.ai.transport.TransportResponse
 import works.resolve.pathfinder.ai.utils.getCurrentTools
 import works.resolve.pathfinder.codingagent.core.AgentSession
 import works.resolve.pathfinder.codingagent.core.DEFAULT_PREAMBLE
+import works.resolve.pathfinder.codingagent.core.NoModelsAvailableException
 import works.resolve.pathfinder.codingagent.core.SessionManager
 import works.resolve.pathfinder.codingagent.core.SettingsManager
 import works.resolve.pathfinder.codingagent.core.createAgentSession
@@ -333,8 +334,7 @@ internal class ChatHarness(
     }
 
     val factory = AgentFactory { sessionManager ->
-        check(!rejectAll) { "factory unavailable" }
-        require(settingsManager.getDefaultModel() !in rejectedModelIds) { "model rejected" }
+        if (rejectAll) throw NoModelsAvailableException()
         val appSettings = settings.currentSettings()
         createAgentSession(
             manager = sessionManager,

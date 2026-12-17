@@ -1,6 +1,7 @@
 package works.resolve.pathfinder
 
 import android.Manifest
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -60,17 +61,15 @@ class ResearchService : Service() {
         // Even a prompt that failed before Android delivered the start must meet the
         // foreground deadline. Never reconstruct or resubmit work from the intent.
         val active = conversations.runs.value.filterValues { it.running }
+        val notification = foregroundNotification(active)
         try {
             ServiceCompat.startForeground(
                 this,
                 FOREGROUND_ID,
-                foregroundNotification(active),
+                notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             )
-        } catch (_: IllegalStateException) {
-            interrupt()
-            return START_NOT_STICKY
-        } catch (_: SecurityException) {
+        } catch (_: ForegroundServiceStartNotAllowedException) {
             interrupt()
             return START_NOT_STICKY
         }
@@ -184,9 +183,7 @@ class ResearchService : Service() {
 
         fun start(context: Context): Boolean = try {
             context.startForegroundService(Intent(context, ResearchService::class.java)) != null
-        } catch (_: IllegalStateException) {
-            false
-        } catch (_: SecurityException) {
+        } catch (_: ForegroundServiceStartNotAllowedException) {
             false
         }
     }

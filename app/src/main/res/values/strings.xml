@@ -120,6 +120,7 @@
     <string name="error_model_unavailable">That model is no longer available for this account — pick another model</string>
     <string name="error_model_restore_using">Could not restore model %1$s. Using %2$s</string>
     <string name="error_model_switch">Could not switch to that model — check the provider sign-in</string>
+    <string name="error_provider_status">Could not check the provider sign-in</string>
     <string name="error_prompt_auth">Could not send — check the provider sign-in</string>
     <string name="error_thinking_switch">Could not switch the thinking level</string>
     <string name="error_unknown_provider">Unknown provider</string>
@@ -134,7 +135,6 @@
     <string name="error_busy">Wait for the response to finish first</string>
     <string name="error_auth_in_progress">A sign-in is already in progress</string>
     <string name="error_auth_login">Could not complete sign-in</string>
-    <string name="error_already_streaming">A response is already streaming</string>
     <string name="error_already_at_point">Already at this point</string>
     <string name="error_entry_missing">Message not found</string>
     <string name="error_missing_credentials">Sign-in values are still needed: %1$s</string>

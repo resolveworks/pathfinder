@@ -241,13 +241,18 @@ data class ChatUiState(
     /** The in-flight provider login flow, or null (see [ProviderAuthFlow]). */
     val authFlow: ProviderAuthFlow? = null,
     val sessionWarnings: List<UiString> = emptyList(),
-    /**
-     * Transient ViewModel-sourced failure shown as a snackbar. Agent-run
-     * errors are never mirrored here: they render as transcript rows (pi's
-     * contract) and persist with the session.
-     */
-    val error: UiString? = null
+    val screenError: UiString? = null,
+    val conversationError: UiString? = null
 ) {
+    /** Provider response errors stay in the transcript. Only transient failures use a snackbar. */
+    val error: UiString? get() = screenError ?: conversationError
+
+    // Two consecutive attempts can fail with exactly the same message.
+    val errorRunToken: String? get() {
+        if (screenError != null || conversationError == null) return null
+        return runs[activeSessionId]?.token
+    }
+
     val canSend: Boolean
         get() = status == ChatStatus.Ready && draft.isNotBlank()
 

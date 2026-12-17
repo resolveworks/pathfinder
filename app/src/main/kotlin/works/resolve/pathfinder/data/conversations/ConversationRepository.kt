@@ -2,7 +2,7 @@ package works.resolve.pathfinder.data.conversations
 
 import androidx.annotation.MainThread
 import java.io.File
-import kotlinx.coroutines.CancellationException
+import java.io.IOException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -129,27 +129,18 @@ class ConversationRepository(
 
     internal fun forEachLive(action: (LiveConversation) -> Unit) = live.values.forEach(action)
 
-    internal class InvalidConfiguration(cause: Exception) : Exception(cause)
-    internal class SelectionWriteFailed(cause: Exception) : Exception(cause)
+    internal class SelectionWriteFailed(cause: IOException) : Exception(cause)
 
     private suspend fun persistSelection(id: String) {
         try {
             settings.setActiveSessionId(id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
+        } catch (e: IOException) {
             throw SelectionWriteFailed(e)
         }
     }
 
     private suspend fun activate(manager: SessionManager): LiveConversation {
-        val result = try {
-            factory.create(manager)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            throw InvalidConfiguration(e)
-        }
+        val result = factory.create(manager)
         try {
             persistSelection(manager.getSessionId())
         } catch (e: Exception) {
@@ -193,13 +184,7 @@ class ConversationRepository(
     private suspend fun releaseIfIdle(conversation: LiveConversation) {
         if (conversation === current || !conversation.canRelease) return
         if (!live.remove(conversation.id, conversation)) return
-        try {
-            conversation.dispose()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            logger.warn("session_cleanup_failed")
-        }
+        conversation.dispose()
     }
 
     private suspend fun newManager() = SessionManager.create(
@@ -223,7 +208,7 @@ class ConversationRepository(
     private suspend fun openSession(file: File): SessionManager? = try {
         SessionManager.open(file, idFactory = idFactory, ioDispatcher = ioDispatcher)
     } catch (e: SessionError) {
-        if (e.code == SessionErrorCode.STORAGE) throw e
+        if (e.code != SessionErrorCode.INVALID_ENTRY) throw e
         logger.warn("session_open_skipped: file={}", file.name, e)
         null
     }
