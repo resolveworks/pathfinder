@@ -88,7 +88,7 @@ class ChatViewModel(
      */
     private val appForegroundGate: AppForegroundGate,
     /** Keeps the process in the foreground-service state for an OAuth login's browser leg. */
-    private val loginProcessGuard: LoginProcessGuard,
+    loginProcessGuard: LoginProcessGuard,
     private val searchProviderService: SearchProviderService,
     webSearchTools: Map<String, WebSearchTool>,
     /** The built-in persona; shown by the editor while no custom prompt is stored. */
@@ -114,20 +114,12 @@ class ChatViewModel(
 
     val shareRequests: SharedFlow<File> = _shareRequests.asSharedFlow()
 
-    private val loginController = ProviderLoginController(
-        scope = viewModelScope,
-        authService = authService,
-        getDeviceId = settingsStore::deviceId,
-        loginProcessGuard = loginProcessGuard,
-        onLoginSucceeded = { onCredentialStored() },
-        onLoginFailed = { setError(UiString(R.string.error_auth_login)) }
-    )
-
-    private val providerCredentials = ProviderCredentialsController(
+    internal val providerCredentials = ProviderCredentialsController(
         viewModelScope,
         catalog,
         authService,
-        loginController::busy,
+        settingsStore::deviceId,
+        loginProcessGuard,
         ::onCredentialStored,
         ::onProviderAvailabilityChanged,
         ::setError
@@ -157,24 +149,17 @@ class ChatViewModel(
 
     val uiState: StateFlow<ChatUiState> =
         combine(
-            combine(
-                _uiState,
-                loginController.flow,
-                searchProviders.state,
-                sessionSearch.state
-            ) { base, authFlow, searchProviders, sessionSearch ->
-                base.copy(
-                    authFlow = authFlow,
-                    searchProviderOptions = searchProviders.options,
-                    activeSearchProviderId = searchProviders.activeProviderId,
-                    sessionSearchQuery = sessionSearch.query,
-                    sessionSearchResults = sessionSearch.results
-                )
-            },
+            _uiState,
+            searchProviders.state,
+            sessionSearch.state,
             providerCredentials.state,
             modelSettings.state
-        ) { base, credentials, modelSettings ->
+        ) { base, searchProviders, sessionSearch, credentials, modelSettings ->
             base.copy(
+                searchProviderOptions = searchProviders.options,
+                activeSearchProviderId = searchProviders.activeProviderId,
+                sessionSearchQuery = sessionSearch.query,
+                sessionSearchResults = sessionSearch.results,
                 providerOptions = credentials.providerOptions,
                 modelOptions = credentials.modelOptions,
                 defaultModel = modelSettings.defaultModel,
@@ -866,44 +851,6 @@ class ChatViewModel(
 
     /** Forwarded from MainActivity.onPause. */
     fun onAppBackgrounded() = appForegroundGate.onAppBackgrounded()
-
-    // ---- interactive provider login (OAuth/account flows) ----
-
-    /**
-     * Starts the selected method's login flow in [loginController] (one
-     * login at a time). API-key credentials are never started here — they
-     * go through the all-fields form ([saveProviderCredential]). Returns
-     * false (with an error set) when rejected, so callers gate navigation
-     * on it.
-     */
-    fun beginProviderAuthLogin(providerId: String, method: AuthMethodInfo): Boolean {
-        if (isAuthProviderBusy()) {
-            setError(UiString(R.string.error_auth_in_progress))
-            return false
-        }
-        if (providerCredentials.providerAuthMethods(providerId).none { it.type == method.type }) {
-            setError(UiString(R.string.error_unknown_provider))
-            return false
-        }
-        loginController.begin(providerId, method)
-        return true
-    }
-
-    /**
-     * Answers the pending login prompt. The answer crosses straight into
-     * the suspended login coroutine; it is never stored in UI state, saved,
-     * or logged. A no-op when no prompt is pending.
-     */
-    fun submitAuthPrompt(answer: String) = loginController.submitPrompt(answer)
-
-    /**
-     * Cancels the in-flight login: the login coroutine and any pending
-     * prompt are cancelled, no credential is mutated. A no-op when no flow
-     * is active.
-     */
-    fun cancelProviderAuthLogin() = loginController.cancel()
-
-    private fun isAuthProviderBusy(): Boolean = loginController.busy
 
     /**
      * Search status first: a provider read failure must not leave it

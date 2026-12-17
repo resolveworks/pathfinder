@@ -3,6 +3,7 @@ package works.resolve.pathfinder.ui.chat
 import androidx.compose.runtime.Immutable
 import androidx.navigation3.runtime.NavKey
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import works.resolve.pathfinder.ai.Message
 import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.StopReason
@@ -89,9 +90,12 @@ data class ProviderAuthNavKey(val providerId: String) : NavKey
 @Serializable
 data class ProviderApiKeyNavKey(val providerId: String) : NavKey
 
-/** A provider's in-flight login; on the back stack only while its flow runs. */
+/** Rotation retains the entry ViewModel. Restoring a key alone must not restart OAuth. */
 @Serializable
-data class ProviderLoginNavKey(val providerId: String) : NavKey
+data class ProviderLoginNavKey(
+    val providerId: String,
+    @Transient val method: AuthMethodInfo? = null
+) : NavKey
 
 data class AutoRetryStatus(val attempt: Int, val maxAttempts: Int)
 
@@ -136,14 +140,11 @@ data class ModelOption(
 }
 
 /**
- * An in-flight provider login: the chosen method, the ordered [AuthEvent]s
- * shown so far, and the pending prompt, if any. Contains only non-secret
+ * An in-flight login's ordered [AuthEvent]s and pending prompt. Contains only non-secret
  * event metadata; access/refresh tokens and manual codes never enter this
  * state.
  */
 data class ProviderAuthFlow(
-    val providerId: String,
-    val method: AuthMethodInfo,
     val events: List<AuthEvent> = emptyList(),
     val pendingPrompt: AuthPrompt? = null
 )
@@ -238,8 +239,6 @@ data class ChatUiState(
     val treeRows: List<TreeRow> = emptyList(),
     /** In-memory tree-panel filter (never persisted). */
     val treeFilter: TreeFilter = TreeFilter.DEFAULT,
-    /** The in-flight provider login flow, or null (see [ProviderAuthFlow]). */
-    val authFlow: ProviderAuthFlow? = null,
     val sessionWarnings: List<UiString> = emptyList(),
     val screenError: UiString? = null,
     val conversationError: UiString? = null

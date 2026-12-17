@@ -37,8 +37,7 @@ import works.resolve.pathfinder.ai.utils.urlQueryParamsOrNull
  *   code wins outright, manual input goes through [parseAuthorizationInput],
  *   the state check, and the exchange, and when the server wins the
  *   manual-prompt coroutine is cancelled — pi abandons the pending promise,
- *   while here that cancellation is what clears the UI sheet
- *   (`UiAuthInteraction.prompt` clears pending state in `finally`). A bind
+ *   while here cancellation clears the pending prompt in the UI. A bind
  *   failure degrades to the manual-only flow. If Android kills the app
  *   process while the browser is foregrounded, the login dies and must be
  *   retried.

@@ -486,10 +486,7 @@ private fun AuthMethodSelectorContent(
  * prompts keep their upstream shapes and ordering, but the phone UI
  * presents only the current action (browser button, device code, or live
  * prompt). Terminal-oriented raw URLs, progress transcripts, and the raced
- * manual-code fallback are intentionally not rendered. System back pops
- * the destination and cancels the login; the flow ending on its own pops
- * it from the ChatScreen side — either way a flow never outlives its
- * screen.
+ * manual-code fallback are intentionally not rendered.
  */
 @Composable
 internal fun ProviderLoginScreen(flow: ProviderAuthFlow, onSubmit: (answer: String) -> Unit) {

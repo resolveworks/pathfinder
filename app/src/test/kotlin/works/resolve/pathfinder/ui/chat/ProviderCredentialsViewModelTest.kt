@@ -1,7 +1,11 @@
 package works.resolve.pathfinder.ui.chat
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -25,6 +29,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -573,6 +578,21 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
             vm.closeForTest()
         }
 
+    private fun ChatViewModel.loginKey() = ProviderLoginNavKey(
+        "zai",
+        providerAuthMethods("zai").first { it.type == AuthType.OAUTH }
+    )
+
+    private fun ChatViewModel.openLogin(
+        store: ViewModelStore = ViewModelStore(),
+        key: ProviderLoginNavKey = loginKey()
+    ): ProviderLoginViewModel {
+        val factory = viewModelFactory {
+            initializer { ProviderLoginViewModel(key, providerCredentials) }
+        }
+        return ViewModelProvider.create(store, factory)[ProviderLoginViewModel::class]
+    }
+
     @Test
     fun accountLogin_eventAndPromptProgression_successConfiguresProvider() =
         runTest(mainDispatcherRule.scheduler) {
@@ -580,7 +600,6 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
             val vm = h.newViewModel()
             vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
 
-            val oauthMethod = vm.providerAuthMethods("zai").first { it.type == AuthType.OAUTH }
             var chosen: String? = null
             h.oauthZai.loginFn = { interaction ->
                 interaction.notify(AuthEvent.Info("Choose an account"))
@@ -611,35 +630,34 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
                 OAuthCredential("access-token-1", "refresh-token-1", Long.MAX_VALUE)
             }
 
-            vm.beginProviderAuthLogin("zai", oauthMethod)
+            val login = vm.openLogin()
 
             // The Select prompt carries ids/labels/descriptions — never values.
-            val selectPending = vm.uiState
-                .first { it.authFlow?.pendingPrompt is AuthInteractionPrompt.Select }
-                .authFlow!!.pendingPrompt as AuthInteractionPrompt.Select
+            val selectPending = login.uiState.first {
+                it?.pendingPrompt is AuthInteractionPrompt.Select
+            }!!.pendingPrompt as AuthInteractionPrompt.Select
             assertEquals(listOf("personal", "work"), selectPending.options.map { it.id })
             assertEquals(listOf("Personal", "Work"), selectPending.options.map { it.label })
             assertEquals("Company account", selectPending.options[1].description)
 
-            vm.submitAuthPrompt("work")
+            login.submitPrompt("work")
             assertEquals("work", chosen)
 
-            vm.awaitState { it.authFlow?.pendingPrompt is AuthInteractionPrompt.ManualCode }
-            val events = vm.uiState.value.authFlow!!.events
+            val events = login.uiState.first {
+                it?.pendingPrompt is AuthInteractionPrompt.ManualCode
+            }!!.events
             assertTrue(events[0] is AuthEvent.Info)
             assertEquals("https://auth.test/authorize", (events[1] as AuthEvent.AuthUrl).url)
             assertEquals("ABCD-1234", (events[2] as AuthEvent.DeviceCode).userCode)
             assertTrue(events[3] is AuthEvent.Progress)
 
-            vm.submitAuthPrompt("654321")
+            login.submitPrompt("654321")
 
             // Success: the flow clears, the provider flips to configured (the
             // credential form's signal to close), and no token material ever
             // entered the state.
-            val done = vm.awaitState {
-                it.authFlow == null &&
-                    it.providerOptions.first { o -> o.id == "zai" }.configured
-            }
+            login.uiState.first { it == null }
+            val done = vm.awaitState { it.status == ChatStatus.Ready }
             assertTrue(done.providerOptions.first { it.id == "zai" }.configured)
             assertEquals(AuthType.OAUTH, done.providerOptions.first { it.id == "zai" }.authType)
             assertTrue(done.modelOptions.any { it.providerId == "zai" })
@@ -658,11 +676,11 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
             val h = harness()
             val vm = h.newViewModel()
             vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
-            val oauthMethod = vm.providerAuthMethods("zai").first { it.type == AuthType.OAUTH }
 
             h.oauthZai.loginFn = { throw IllegalStateException("token exchange failed (400)") }
-            vm.beginProviderAuthLogin("zai", oauthMethod)
-            val failed = vm.awaitState { it.authFlow == null && it.error != null }
+            val login = vm.openLogin()
+            login.uiState.first { it == null }
+            val failed = vm.awaitState { it.error != null }
             assertEquals(UiString(R.string.error_auth_login), failed.error)
 
             vm.closeForTest()
@@ -705,24 +723,24 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
             val h = harness()
             val vm = h.newViewModel()
             vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
-            val oauthMethod = vm.providerAuthMethods("zai").first { it.type == AuthType.OAUTH }
 
             h.oauthZai.loginFn = { interaction ->
                 interaction.prompt(AuthInteractionPrompt.Secret("Paste token"))
                 OAuthCredential("never-stored", "never-stored", Long.MAX_VALUE)
             }
-            vm.beginProviderAuthLogin("zai", oauthMethod)
-            vm.awaitState { it.authFlow?.pendingPrompt is AuthInteractionPrompt.Secret }
-            vm.cancelProviderAuthLogin()
-            vm.awaitState { it.authFlow == null }
+            val entry = ViewModelStore()
+            val login = vm.openLogin(entry)
+            login.uiState.first { it?.pendingPrompt is AuthInteractionPrompt.Secret }
+            entry.clear()
+            login.uiState.first { it == null }
             assertFalse(vm.uiState.value.providerOptions.first { o -> o.id == "zai" }.configured)
             assertNull(h.credentials.creds["zai"])
             assertNull(vm.uiState.value.error)
 
             h.oauthZai.loginFn =
                 { throw IllegalStateException("token endpoint returned access-token-2") }
-            vm.beginProviderAuthLogin("zai", oauthMethod)
-            vm.awaitState { it.authFlow == null && it.error != null }
+            vm.openLogin().uiState.first { it == null }
+            vm.awaitState { it.error != null }
             assertEquals(UiString(R.string.error_auth_login), vm.uiState.value.error)
             assertFalse(vm.uiState.value.toString().contains("access-token-2"))
             assertNull(h.credentials.creds["zai"])
@@ -731,14 +749,84 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
 
             h.oauthZai.loginFn =
                 { OAuthCredential("access-token-3", "refresh-token-3", Long.MAX_VALUE) }
-            vm.beginProviderAuthLogin("zai", oauthMethod)
-            vm.awaitState {
-                it.authFlow == null &&
-                    it.providerOptions.first { o -> o.id == "zai" }.configured
-            }
+            vm.openLogin().uiState.first { it == null }
+            vm.awaitState { it.providerOptions.first { o -> o.id == "zai" }.configured }
             assertFalse(vm.uiState.value.toString().contains("access-token-3"))
 
             vm.closeForTest()
+        }
+
+    @Test
+    fun removingTheLoginEntryCancelsOnlySignInAndAllowsAnotherAttempt() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+            val vm = h.newViewModel()
+            val id = vm.awaitState { it.status == ChatStatus.Ready }.activeSessionId!!
+            val release = CompletableDeferred<Unit>()
+            h.scriptedStreams.add(h.gatedStream("Answer", release))
+            vm.onDraftChange("Question")
+            vm.send()
+            val run = vm.awaitState { it.isStreaming }.runs.getValue(id)
+            vm.newSession()
+            vm.awaitState { it.activeSessionId != id }
+
+            val key =
+                ProviderLoginNavKey("oauth-only", vm.providerAuthMethods("oauth-only").single())
+            h.oauthOnly.loginFn = { interaction ->
+                interaction.prompt(AuthInteractionPrompt.Text("Account"))
+                OAuthCredential("access", "refresh", Long.MAX_VALUE)
+            }
+            val entry = ViewModelStore()
+            val login = vm.openLogin(entry, key)
+            login.uiState.first { it?.pendingPrompt != null }
+            vm.openRun(run.token)
+            vm.awaitState { it.activeSessionId == id }
+            // Navigation 3 clears the removed destination's store, not the activity's.
+            entry.clear()
+            login.uiState.first { it == null }
+            assertNull(h.credentials.creds["oauth-only"])
+            assertEquals(run, vm.uiState.value.runs[id])
+
+            val retry = vm.openLogin(key = key)
+            retry.uiState.first { it?.pendingPrompt != null }
+            retry.submitPrompt("work")
+            vm.awaitState { it.providerOptions.any { o -> o.id == "oauth-only" && o.configured } }
+            release.complete(Unit)
+            val done = vm.awaitState { it.runs.isEmpty() }
+            val answer = (done.messages.last() as TranscriptRow.Chat).message as AssistantMessage
+            assertEquals(listOf(TextContent("Answer")), answer.content)
+            assertNull(done.error)
+            assertEquals(1, h.streamedModels.size)
+        }
+
+    @Test
+    fun restoredLoginEntryCanContinueButNeverRestartsAnOAuthExchange() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val vm = h.newViewModel()
+            vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
+            val entry = ViewModelStore()
+            val key = vm.loginKey()
+            val restored = Json.decodeFromString<ProviderLoginNavKey>(Json.encodeToString(key))
+            val prompt = AuthInteractionPrompt.Text("Account")
+            h.oauthZai.loginFn = { interaction ->
+                assertEquals("work", interaction.prompt(prompt))
+                OAuthCredential("access", "refresh", Long.MAX_VALUE)
+            }
+            vm.openLogin(entry, key).uiState.first { it?.pendingPrompt == prompt }
+            vm.onAppBackgrounded()
+            vm.onAppForegrounded()
+            val resumed = vm.openLogin(entry, restored)
+            assertEquals(prompt, resumed.uiState.value?.pendingPrompt)
+            resumed.submitPrompt("work")
+            resumed.uiState.first { it == null }
+            entry.clear()
+            vm.awaitState { it.status == ChatStatus.Ready }
+
+            // A restored stack without a retained entry has no interaction to resume.
+            h.oauthZai.loginFn = { throw AssertionError("Restarted a restored login") }
+            assertNull(vm.openLogin(key = restored).uiState.value)
         }
 
     @Test
@@ -746,27 +834,24 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
         val h = harness()
         val vm = h.newViewModel()
         vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
-        val oauthMethod = vm.providerAuthMethods("zai").first { it.type == AuthType.OAUTH }
-
-        val promptGate = CompletableDeferred<Unit>()
         h.oauthZai.loginFn = { interaction ->
             interaction.prompt(AuthInteractionPrompt.Text("Enter anything"))
-                .also { promptGate.complete(Unit) }
             OAuthCredential("never-stored", "never-stored", Long.MAX_VALUE)
         }
-        vm.beginProviderAuthLogin("zai", oauthMethod)
-        vm.awaitState { it.authFlow?.pendingPrompt != null }
+        val entry = ViewModelStore()
+        val login = vm.openLogin(entry)
+        login.uiState.first { it?.pendingPrompt != null }
 
-        vm.beginProviderAuthLogin("zai", oauthMethod)
-        vm.awaitState { it.error != null }
+        vm.openLogin().uiState.first { it == null }
+        vm.awaitState { it.error?.res == R.string.error_auth_in_progress }
         vm.dismissError()
         vm.saveProviderCredential("zai", "k", emptyMap())
-        vm.awaitState { it.error != null }
+        vm.awaitState { it.error?.res == R.string.error_auth_in_progress }
         assertNull(h.credentials.creds["zai"])
         vm.dismissError()
 
-        vm.cancelProviderAuthLogin()
-        vm.awaitState { it.authFlow == null }
+        entry.clear()
+        login.uiState.first { it == null }
         vm.saveProviderCredential("zai", "k", emptyMap())
         vm.awaitState { it.status == ChatStatus.Ready }
         assertEquals("k", (h.credentials.creds["zai"] as ApiKeyCredential).key)

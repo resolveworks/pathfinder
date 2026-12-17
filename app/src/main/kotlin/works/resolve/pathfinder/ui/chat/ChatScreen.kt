@@ -88,9 +88,12 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
+import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
 import androidx.navigation3.ui.NavDisplay
 import com.mikepenz.markdown.model.parseMarkdown
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -169,9 +172,9 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
         onRemoveProviderCredential = viewModel::removeProviderCredential,
         authPrompts = viewModel::providerAuthPrompts,
         authMethods = viewModel::providerAuthMethods,
-        onBeginProviderAuthLogin = viewModel::beginProviderAuthLogin,
-        onSubmitAuthPrompt = viewModel::submitAuthPrompt,
-        onCancelProviderAuthLogin = viewModel::cancelProviderAuthLogin,
+        loginContent = { key, onFinished ->
+            ProviderLoginRoute(key, viewModel.providerCredentials, onFinished)
+        },
         onRefreshProviderStatus = viewModel::refreshProviderStatus,
         onSaveSearchProviderCredential = viewModel::saveSearchProviderCredential,
         onRemoveSearchProviderCredential = viewModel::removeSearchProviderCredential,
@@ -189,6 +192,21 @@ fun ChatRoute(viewModel: ChatViewModel, modifier: Modifier = Modifier) {
         onDismissSessionWarning = viewModel::dismissSessionWarning,
         modifier = if (uiState.researching) modifier.keepScreenOn() else modifier
     )
+}
+
+@Composable
+private fun ProviderLoginRoute(
+    key: ProviderLoginNavKey,
+    credentials: ProviderCredentialsController,
+    onFinished: () -> Unit
+) {
+    val login = viewModel { ProviderLoginViewModel(key, credentials) }
+    val flow = login.uiState.collectAsStateWithLifecycle().value
+    if (flow == null) {
+        LaunchedEffect(Unit) { onFinished() }
+    } else {
+        ProviderLoginScreen(flow = flow, onSubmit = login::submitPrompt)
+    }
 }
 
 /**
@@ -220,9 +238,7 @@ fun ChatScreen(
     onRemoveProviderCredential: (providerId: String) -> Unit,
     authPrompts: (providerId: String) -> List<CatalogAuthPrompt>,
     authMethods: (providerId: String) -> List<AuthMethodInfo>,
-    onBeginProviderAuthLogin: (providerId: String, method: AuthMethodInfo) -> Boolean,
-    onSubmitAuthPrompt: (answer: String) -> Unit,
-    onCancelProviderAuthLogin: () -> Unit,
+    loginContent: @Composable (ProviderLoginNavKey, onFinished: () -> Unit) -> Unit,
     onRefreshProviderStatus: () -> Unit,
     onSaveSearchProviderCredential: (providerId: String, apiKeyInput: String) -> Unit,
     onRemoveSearchProviderCredential: (providerId: String) -> Unit,
@@ -276,16 +292,6 @@ fun ChatScreen(
         }
     }
 
-    // A login destination is pushed where its flow begins and popped by
-    // regular back (which cancels the flow); this only removes an entry
-    // whose flow has ended on its own — success, failure, or one that died
-    // with the process before a restore.
-    LaunchedEffect(uiState.authFlow?.providerId) {
-        if (uiState.authFlow == null && backStack.lastOrNull() is ProviderLoginNavKey) {
-            backStack.removeAt(backStack.lastIndex)
-        }
-    }
-
     // The tree opens positioned on the current leaf (pi's tree opens with
     // the cursor on it) once per session; later opens restore the panel's
     // own scroll position.
@@ -306,11 +312,6 @@ fun ChatScreen(
     }
 
     val popBackStack: () -> Unit = {
-        // Popping the login destination cancels its flow: a login must
-        // never outlive the screen it belongs to.
-        if (backStack.lastOrNull() is ProviderLoginNavKey) {
-            onCancelProviderAuthLogin()
-        }
         if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
     }
     val chatRoot = backStack.lastOrNull() == ChatNavKey && uiState.status == ChatStatus.Ready
@@ -527,8 +528,8 @@ fun ChatScreen(
                         backStack.add(ProviderApiKeyNavKey(key.providerId))
                     },
                     onBeginLogin = { method ->
-                        if (onBeginProviderAuthLogin(key.providerId, method)) {
-                            backStack.add(ProviderLoginNavKey(key.providerId))
+                        if (backStack.lastOrNull() == key) {
+                            backStack.add(ProviderLoginNavKey(key.providerId, method))
                         }
                     }
                 )
@@ -555,15 +556,15 @@ fun ChatScreen(
                 )
             }
         }
-        entry<ProviderLoginNavKey> { key ->
+        // The transient method is not part of the entry's identity across rotation.
+        entry<ProviderLoginNavKey>(clazzContentKey = { "login:${it.providerId}" }) { key ->
             ProviderDestination(
                 provider = uiState.providerOptions.find { it.id == key.providerId },
                 onBack = popBackStack,
                 onRemove = onRemoveProviderCredential
             ) {
-                val flow = uiState.authFlow
-                if (flow != null && flow.providerId == key.providerId) {
-                    ProviderLoginScreen(flow = flow, onSubmit = onSubmitAuthPrompt)
+                loginContent(key) {
+                    if (backStack.lastOrNull() == key) popBackStack()
                 }
             }
         }
@@ -609,6 +610,10 @@ fun ChatScreen(
                 NavDisplay(
                     backStack = backStack,
                     onBack = popBackStack,
+                    entryDecorators = listOf(
+                        rememberSaveableStateHolderNavEntryDecorator(),
+                        rememberViewModelStoreNavEntryDecorator()
+                    ),
                     entryProvider = destinations
                 )
             }
@@ -958,6 +963,7 @@ private fun PreviewChatScreen(
     extraKeys: List<NavKey> = emptyList(),
     conversationView: ConversationView = ConversationView.Chat,
     streaming: StreamingUiState = StreamingUiState(),
+    login: ProviderAuthFlow? = null,
     authPrompts: (String) -> List<CatalogAuthPrompt> = { emptyList() },
     authMethods: (String) -> List<AuthMethodInfo> = { emptyList() },
     searchAuthPrompts: (String) -> List<CatalogAuthPrompt> = { emptyList() }
@@ -982,9 +988,9 @@ private fun PreviewChatScreen(
             onRemoveProviderCredential = { },
             authPrompts = authPrompts,
             authMethods = authMethods,
-            onBeginProviderAuthLogin = { _, _ -> false },
-            onSubmitAuthPrompt = { },
-            onCancelProviderAuthLogin = { },
+            loginContent = { _, _ ->
+                if (login != null) ProviderLoginScreen(login, onSubmit = {})
+            },
             onRefreshProviderStatus = {},
             onSaveSearchProviderCredential = { _, _ -> },
             onRemoveSearchProviderCredential = { _ -> },
@@ -1198,22 +1204,20 @@ private fun ChatScreenAuthFlowPreview() {
             status = ChatStatus.Ready,
             providerOptions = PREVIEW_PROVIDER_OPTIONS,
             modelOptions = PREVIEW_MODEL_OPTIONS,
-            selectedModel = PREVIEW_SELECTED_MODEL,
-            authFlow = ProviderAuthFlow(
-                providerId = "zai",
-                method = PREVIEW_AUTH_METHODS.first(),
-                events = listOf(
-                    AuthEvent.Info("Open the link and sign in", emptyList()),
-                    AuthEvent.AuthUrl(
-                        "https://auth.example.invalid/authorize",
-                        "Approve the request"
-                    ),
-                    AuthEvent.DeviceCode("ABCD-1234", "https://verify.example.invalid/device"),
-                    AuthEvent.Progress("Waiting for approval")
+            selectedModel = PREVIEW_SELECTED_MODEL
+        ),
+        login = ProviderAuthFlow(
+            events = listOf(
+                AuthEvent.Info("Open the link and sign in", emptyList()),
+                AuthEvent.AuthUrl(
+                    "https://auth.example.invalid/authorize",
+                    "Approve the request"
                 ),
-                pendingPrompt = AuthPrompt.ManualCode(
-                    message = "Enter the code shown in the browser"
-                )
+                AuthEvent.DeviceCode("ABCD-1234", "https://verify.example.invalid/device"),
+                AuthEvent.Progress("Waiting for approval")
+            ),
+            pendingPrompt = AuthPrompt.ManualCode(
+                message = "Enter the code shown in the browser"
             )
         ),
         extraKeys = listOf(

@@ -1,11 +1,13 @@
 package works.resolve.pathfinder.ui.chat
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import works.resolve.pathfinder.LoginProcessGuard
 import works.resolve.pathfinder.R
 import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.auth.AuthEvent
@@ -14,29 +16,29 @@ import works.resolve.pathfinder.ai.auth.AuthMethodInfo
 import works.resolve.pathfinder.ai.auth.AuthPrompt as AuthInteractionPrompt
 import works.resolve.pathfinder.ai.auth.AuthType
 import works.resolve.pathfinder.ai.auth.CredentialType
+import works.resolve.pathfinder.ai.auth.LoginOptions
 import works.resolve.pathfinder.ai.auth.ModelsError
 import works.resolve.pathfinder.ai.auth.ProviderAuthService
 import works.resolve.pathfinder.ai.providers.AuthPrompt
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
 
 /**
- * LLM-provider credential ownership: the API-key form save/remove and the
- * credential-derived provider/model surfaces. Runs in [scope]; user-facing
- * failures surface through [onError] as static, secret-free strings.
- * [ProviderLoginController] owns interactive login; [isLoginBusy] keeps a
- * key save from racing one.
+ * LLM-provider credential operations and the credential-derived provider/model surfaces.
+ * User-facing failures surface through [onError] as static, secret-free strings.
  */
 internal class ProviderCredentialsController(
     private val scope: CoroutineScope,
     private val catalog: ProviderCatalog,
     private val authService: ProviderAuthService,
-    /** True while an interactive login is in flight (the login controller's busy flag); a key save must not race it. */
-    private val isLoginBusy: () -> Boolean,
+    private val getDeviceId: suspend () -> String,
+    private val loginProcessGuard: LoginProcessGuard,
     /** Shared post-login success path in the ViewModel (refreshes, then completes first-run configuration). */
     private val onCredentialStored: suspend () -> Unit,
     private val onAvailabilityChanged: () -> Unit,
     private val onError: (message: UiString, cause: Throwable?) -> Unit
 ) {
+    private var loginBusy = false
+
     /** Live credential-derived provider and model surfaces. */
     data class State(
         val providerOptions: List<ProviderOption> = emptyList(),
@@ -56,6 +58,31 @@ internal class ProviderCredentialsController(
     var availableModels: List<Model> = emptyList()
         private set
 
+    /** The destination owns the interaction; refreshing saved credentials belongs to the chat. */
+    suspend fun login(providerId: String, method: AuthMethodInfo, interaction: AuthInteraction) {
+        if (loginBusy) {
+            onError(UiString(R.string.error_auth_in_progress), null)
+            return
+        }
+        loginProcessGuard.setActive(true)
+        loginBusy = true
+        try {
+            val deviceId = getDeviceId()
+            val options = LoginOptions(getDeviceId = { deviceId })
+            authService.login(providerId, method.type, interaction, options)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // OAuth failures can contain provider-supplied descriptions.
+            onError(UiString(R.string.error_auth_login), null)
+            return
+        } finally {
+            loginBusy = false
+            loginProcessGuard.setActive(false)
+        }
+        scope.launch { onCredentialStored() }
+    }
+
     /**
      * Saves a fresh credential for [providerId]: every prompt's input is its
      * value and a complete save replaces the stored credential wholesale —
@@ -72,7 +99,7 @@ internal class ProviderCredentialsController(
                 return@launch
             }
             // A key save must not race an in-flight account login.
-            if (isLoginBusy()) {
+            if (loginBusy) {
                 onError(UiString(R.string.error_auth_in_progress), null)
                 return@launch
             }
