@@ -8,7 +8,6 @@ import org.junit.Test
 import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.StreamOptions
 import works.resolve.pathfinder.ai.ThinkingLevel
-import works.resolve.pathfinder.ai.api.AzureOpenAiResponsesOptions
 import works.resolve.pathfinder.ai.api.OpenAiCompletionsOptions
 import works.resolve.pathfinder.ai.api.OpenAiResponsesOptions
 import works.resolve.pathfinder.ai.auth.AuthResolutionOverrides
@@ -105,20 +104,6 @@ class SecretRedactionTest {
                 "onPayload=false, onResponse=false, samplingParams=null, telemetry=false)",
             OpenAiResponsesOptions(
                 apiKey = secret,
-                env = mapOf("PI_ENV_A" to secret),
-                headers = mapOf("Authorization" to "Bearer $secret")
-            ).toString()
-        )
-
-        assertEquals(
-            "AzureOpenAiResponsesOptions(apiKey=null, sessionId=null, temperature=null, " +
-                "maxTokens=null, reasoningEffort=null, reasoningSummary=null, toolChoice=null, " +
-                "azureApiVersion=v1, azureResourceName=null, azureBaseUrl=null, " +
-                "azureDeploymentName=null, timeoutMs=null, maxRetries=0, maxRetryDelayMs=60000, " +
-                "env=[PI_ENV_A], headers=[Authorization], onPayload=false, onResponse=false, " +
-                "samplingParams=null, telemetry=false)",
-            AzureOpenAiResponsesOptions(
-                azureApiVersion = "v1",
                 env = mapOf("PI_ENV_A" to secret),
                 headers = mapOf("Authorization" to "Bearer $secret")
             ).toString()

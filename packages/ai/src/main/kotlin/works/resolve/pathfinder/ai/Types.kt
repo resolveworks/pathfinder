@@ -809,8 +809,7 @@ data class OpenAiResponsesCompat(
     /** Controls the `prompt_cache_key` request field. Default: auto. */
     val promptCacheKeyMode: PromptCacheKeyMode = PromptCacheKeyMode.AUTO,
     val supportsLongCacheRetention: Boolean = true,
-    /** null means unset; each adapter applies its own default (codex and
-     * azure true, openai-responses false), as pi does per-API. */
+    /** Null leaves the adapter default: true for Codex, false for OpenAI Responses. */
     val supportsStrictMode: Boolean? = null,
     val supportsOpenAIGrammarTools: Boolean = false,
     val supportsAdditionalTools: Boolean = false,

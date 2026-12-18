@@ -22,7 +22,6 @@ internal val DEFAULT_MODEL_PER_PROVIDER: List<Pair<String, String>> = listOf(
     "ant-ling" to "Ling-3.1-flash",
     "anthropic" to "claude-opus-5-5",
     "openai" to "gpt-6.2-sol",
-    "azure" to "gpt-6.2-sol",
     "openai-codex" to "gpt-6.2-sol",
     "nvidia" to "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "deepseek" to "deepseek-v4-pro",

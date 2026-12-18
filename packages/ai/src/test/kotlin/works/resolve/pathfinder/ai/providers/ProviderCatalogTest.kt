@@ -766,16 +766,9 @@ class ProviderCatalogTest {
 
     @Test
     fun `responses supportsStrictMode stays unset when the asset omits it`() {
-        // The asset carries no supportsStrictMode for codex or azure models;
-        // the parse seam keeps that unset so each adapter applies its own
-        // default (both true), unlike openai-responses (false).
         val catalog = realAsset()
         assertNull(
             catalog.getProvider("openai-codex")!!.models.first().responsesCompat?.supportsStrictMode
-        )
-        assertNull(
-            catalog.getProvider("azure")!!.models.first()
-                .responsesCompat?.supportsStrictMode
         )
         assertNull(
             catalog.getProvider("opencode")!!.models.first {
@@ -818,13 +811,14 @@ class ProviderCatalogTest {
     @Test
     fun `real asset contains the full generated provider set`() {
         val catalog = realAsset()
-        assertEquals(38, catalog.providers.size)
+        assertEquals(37, catalog.providers.size)
         // Model counts drift with every upstream pi refresh; assert structure
         // and known entries instead of pinning totals.
         assertTrue(catalog.providers.all { it.models.isNotEmpty() })
         assertTrue(catalog.providers.sumOf { it.models.size } > 1100)
         assertNull(catalog.getProvider("not-a-provider"))
         assertNull(catalog.getProvider("amazon-bedrock"))
+        assertNull(catalog.getProvider("azure"))
         assertNull(catalog.getProvider("google-vertex"))
         assertNull(catalog.getProvider("google-ai-ultra"))
         assertNull(catalog.getModel("zai", "not-a-model"))

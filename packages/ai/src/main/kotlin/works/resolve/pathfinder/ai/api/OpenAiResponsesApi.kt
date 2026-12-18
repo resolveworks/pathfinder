@@ -673,8 +673,8 @@ internal fun mapResponsesToolChoice(choice: ToolChoice): String = when (choice) 
 
 internal val responsesJson: Json = lenientJson
 
-// The SDK owns the SSE boundary for OpenAI and Azure, not for Codex.
-internal fun Flow<SseEvent>.processOpenAiResponsesSse(
+// The SDK owns the SSE boundary for OpenAI, not for Codex.
+private fun Flow<SseEvent>.processOpenAiResponsesSse(
     state: OpenAiResponsesShared.ResponsesStreamState
 ): Flow<AssistantMessageEvent> = transformWhile { event ->
     if (event.data == "[DONE]") return@transformWhile false

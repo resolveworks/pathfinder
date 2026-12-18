@@ -430,48 +430,6 @@ class RequestHooksTest {
         }
 
     @Test
-    fun `azure onPayload and onResponse fire and samplingParams override named fields`() = runTest {
-        val transport = FakeTransport()
-        transport.enqueueResponse(
-            sse(
-                """{"type":"response.completed","response":{"id":"r1","status":"completed",
-                    "usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}""",
-                "[DONE]"
-            )
-        )
-        val model = Model(
-            id = "gpt-4o-mini",
-            name = "GPT-4o mini",
-            api = "azure-openai-responses",
-            provider = "azure",
-            baseUrl = "https://my-resource.openai.azure.com/openai/v1",
-            contextWindow = 128_000,
-            maxTokens = 16_384,
-            responsesCompat = OpenAiResponsesCompat()
-        )
-        val seen = mutableListOf<JsonObject>()
-        val responses = mutableListOf<ProviderResponse>()
-        AzureOpenAiResponsesApi(transport, retry).streamSimple(
-            model,
-            normalizeContext(Context(messages = listOf(UserMessage.ofText("hi")))),
-            SimpleStreamOptions(
-                apiKey = "k",
-                temperature = 0.5,
-                onPayload = { payload, _ ->
-                    seen.add(payload)
-                    null
-                },
-                onResponse = { r, _ -> responses.add(r) },
-                samplingParams = mapOf("temperature" to JsonPrimitive(0.9))
-            )
-        ).toList()
-        assertEquals(200, responses.single().status)
-        val body = bodyOf(transport)
-        assertEquals(body, seen.single())
-        assertEquals(0.9, body["temperature"]?.jsonPrimitive?.doubleOrNull)
-    }
-
-    @Test
     fun `codex onPayload fires, onResponse fires for non-2xx, samplingParams are ignored`() =
         runTest {
             val transport = FakeTransport()

@@ -246,17 +246,6 @@ class ErrorBodyTest {
     }
 
     @Test
-    fun `azure openai responses golden format`() {
-        assertEquals(
-            """Azure OpenAI API error (401): {"error":{"message":"bad key"}}""",
-            formatResponsesProviderError(
-                httpError(401, """{"error":{"message":"bad key"}}"""),
-                "Azure OpenAI API error"
-            )
-        )
-    }
-
-    @Test
     fun `codex golden format has no prefix`() {
         assertEquals(
             """503: {"error":{"message":"quota exceeded"}}""",

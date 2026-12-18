@@ -28,7 +28,6 @@ import works.resolve.pathfinder.ai.SessionAffinityFormat
 import works.resolve.pathfinder.ai.ThinkingFormat
 import works.resolve.pathfinder.ai.ThinkingLevelMap
 import works.resolve.pathfinder.ai.ThinkingTokenBudgetField
-import works.resolve.pathfinder.ai.api.AzureOpenAiCompletionsChatApi
 import works.resolve.pathfinder.ai.api.ChatApiRegistry
 import works.resolve.pathfinder.ai.api.OpenAICodexWebSocketSessions
 import works.resolve.pathfinder.ai.auth.Credential
@@ -166,16 +165,10 @@ class CatalogProvider(
                 webSocketTransport,
                 webSocketSessions
             )?.let { api ->
-                val wrapped = when {
-                    id == "azure" && apiId == ChatApiRegistry.OPENAI_COMPLETIONS ->
-                        AzureOpenAiCompletionsChatApi(api)
-
-                    id == "cloudflare-ai-gateway" || id == "cloudflare-workers-ai" ->
-                        cloudflareStreams(api)
-
+                apiId to when (id) {
+                    "cloudflare-ai-gateway", "cloudflare-workers-ai" -> cloudflareStreams(api)
                     else -> api
                 }
-                apiId to wrapped
             }
         }.toMap(),
         filterModels = filterModels
@@ -386,9 +379,8 @@ private data class ModelDto(
     private companion object {
         /** Only Responses-family APIs carry [OpenAiResponsesCompat]. */
         val RESPONSES_FAMILY_APIS = setOf(
-            "openai-responses",
-            "openai-codex-responses",
-            "azure-openai-responses"
+            ChatApiRegistry.OPENAI_RESPONSES,
+            ChatApiRegistry.OPENAI_CODEX_RESPONSES
         )
     }
 }
@@ -517,10 +509,6 @@ private data class CompatDto(
             vllmPriority = vllmPriority
         )
 
-    /** Per-field defaults mirror pi's adapter getCompat functions; fields
-     * whose defaults differ per API stay null and the adapters default
-     * them ([supportsStrictMode]: codex/azure true, openai-responses
-     * false). */
     fun toResponsesDomain(where: String) = OpenAiResponsesCompat(
         supportsDeveloperRole = supportsDeveloperRole ?: true,
         supportsMidConvoSystemMessages = supportsMidConvoSystemMessages ?: false,

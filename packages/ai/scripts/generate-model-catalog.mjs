@@ -46,7 +46,7 @@ const OAUTH_METADATA = {
 };
 
 /** Static pi providers deliberately excluded from the pathfinder catalog. */
-const EXCLUDED_PROVIDERS = new Set(["amazon-bedrock", "google-ai-ultra", "google-vertex", "meta", "radius"]);
+const EXCLUDED_PROVIDERS = new Set(["amazon-bedrock", "azure", "google-ai-ultra", "google-vertex", "meta", "radius"]);
 
 const OAUTH_ONLY_NAME = { "openai-codex": "OpenAI Codex" };
 
@@ -55,11 +55,6 @@ const PROVIDER_IDENTITY = {
 	// ANTHROPIC_OAUTH_TOKEN paths are deliberately reduced.
 	anthropic: { name: "Anthropic", label: "Anthropic API key", envKey: "ANTHROPIC_API_KEY" },
 	"ant-ling": { name: "Ant Ling", label: "Ant Ling API key", envKey: "ANT_LING_API_KEY" },
-	azure: {
-		name: "Azure",
-		label: "Azure OpenAI API key",
-		envKey: "AZURE_OPENAI_API_KEY",
-	},
 	baseten: { name: "Baseten", label: "Baseten API key", envKey: "BASETEN_API_KEY" },
 	cerebras: { name: "Cerebras", label: "Cerebras API key", envKey: "CEREBRAS_API_KEY" },
 	"cloudflare-ai-gateway": {

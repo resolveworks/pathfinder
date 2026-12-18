@@ -719,9 +719,9 @@ class ResolveModelScopeTest {
 
     @Test
     fun `every provider is added for a pattern matching one id on several providers`() {
-        val azure = zai.copy(id = "gpt-4o", provider = "azure")
+        val copilot = zai.copy(id = "gpt-4o", provider = "github-copilot")
         val openai = zai.copy(id = "gpt-4o", provider = "openai")
-        val catalog = available + azure + openai
+        val catalog = available + copilot + openai
 
         for ((pattern, level) in listOf(
             "gpt-4o:high" to ModelThinkingLevel.HIGH,
@@ -731,7 +731,7 @@ class ResolveModelScopeTest {
 
             assertEquals(2, result.scopedModels.size)
             assertEquals(
-                setOf("azure/gpt-4o", "openai/gpt-4o"),
+                setOf("github-copilot/gpt-4o", "openai/gpt-4o"),
                 result.scopedModels.map { "${it.model.provider}/${it.model.id}" }.toSet()
             )
             assertEquals(listOf(level, level), result.scopedModels.map { it.thinkingLevel })
@@ -739,7 +739,7 @@ class ResolveModelScopeTest {
                 listOf(
                     diagnostic(
                         ModelScopeDiagnosticCode.AMBIGUOUS,
-                        "Pattern \"$pattern\" matches several providers: azure, openai. " +
+                        "Pattern \"$pattern\" matches several providers: github-copilot, openai. " +
                             "Use provider/id to choose one.",
                         pattern
                     )

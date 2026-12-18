@@ -860,7 +860,7 @@ class OpenAiResponsesSharedTest {
     }
 
     @Test
-    fun `azure backfills missing and empty encrypted content only from nonempty terminal content`() {
+    fun `backfills missing and empty encrypted content only from nonempty terminal content`() {
         val encrypted = JsonPrimitive("ENC")
         val empty = JsonPrimitive("")
         val fixtures = listOf(
@@ -871,7 +871,7 @@ class OpenAiResponsesSharedTest {
             Triple(null, JsonNull, null)
         )
         for ((stored, terminal, expected) in fixtures) {
-            val s = state(model(provider = "azure-openai", api = "azure-openai-responses"))
+            val s = state()
             val item = buildJsonObject {
                 put("type", "reasoning")
                 put("id", "rs_1")
@@ -1733,10 +1733,7 @@ class OpenAiResponsesSharedTest {
     }
 
     @Test
-    fun `azure keeps encrypted_content from output_item_done over the terminal response`() {
-        // pi b8b873b98 azure-openai-responses-reasoning-replay: "preserves
-        // existing encrypted_content from output_item.done" — the terminal
-        // response never overwrites a value the done event already carried.
+    fun `keeps encrypted_content from output_item_done over the terminal response`() {
         val s = state()
         s.onEvent(
             event(

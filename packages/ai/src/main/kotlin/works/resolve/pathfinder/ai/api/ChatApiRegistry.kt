@@ -19,7 +19,6 @@ object ChatApiRegistry {
     const val MISTRAL_CONVERSATIONS = "mistral-conversations"
     const val OPENAI_RESPONSES = "openai-responses"
     const val OPENAI_CODEX_RESPONSES = "openai-codex-responses"
-    const val AZURE_OPENAI_RESPONSES = "azure-openai-responses"
 
     val SUPPORTED_API_IDS: Set<String> = setOf(
         OPENAI_COMPLETIONS,
@@ -27,8 +26,7 @@ object ChatApiRegistry {
         GOOGLE_GENERATIVE_AI,
         MISTRAL_CONVERSATIONS,
         OPENAI_RESPONSES,
-        OPENAI_CODEX_RESPONSES,
-        AZURE_OPENAI_RESPONSES
+        OPENAI_CODEX_RESPONSES
     )
 
     fun isSupported(apiId: String): Boolean = apiId in SUPPORTED_API_IDS
@@ -58,8 +56,6 @@ object ChatApiRegistry {
             webSocketSessions = webSocketSessions
                 ?: error("openai-codex-responses requires the shared WebSocket session pool")
         )
-
-        AZURE_OPENAI_RESPONSES -> AzureOpenAiResponsesApi(transport, retry)
 
         else -> null
     }

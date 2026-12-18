@@ -24,8 +24,7 @@ class ChatApiRegistryTest {
                 ChatApiRegistry.GOOGLE_GENERATIVE_AI,
                 ChatApiRegistry.MISTRAL_CONVERSATIONS,
                 ChatApiRegistry.OPENAI_RESPONSES,
-                ChatApiRegistry.OPENAI_CODEX_RESPONSES,
-                ChatApiRegistry.AZURE_OPENAI_RESPONSES
+                ChatApiRegistry.OPENAI_CODEX_RESPONSES
             ),
             ChatApiRegistry.SUPPORTED_API_IDS
         )
@@ -34,7 +33,7 @@ class ChatApiRegistryTest {
         assertTrue(ChatApiRegistry.isSupported("mistral-conversations"))
         assertTrue(ChatApiRegistry.isSupported("openai-responses"))
         assertTrue(ChatApiRegistry.isSupported("openai-codex-responses"))
-        assertTrue(ChatApiRegistry.isSupported("azure-openai-responses"))
+        assertFalse(ChatApiRegistry.isSupported("azure-openai-responses"))
         assertFalse(ChatApiRegistry.isSupported("google-vertex"))
         assertFalse(ChatApiRegistry.isSupported("bedrock"))
     }
@@ -63,9 +62,7 @@ class ChatApiRegistryTest {
                 webSocketSessions = OpenAICodexWebSocketSessions()
             )
         )
-        assertIs<AzureOpenAiResponsesApi>(
-            ChatApiRegistry.create("azure-openai-responses", transport, retry)
-        )
+        assertNull(ChatApiRegistry.create("azure-openai-responses", transport, retry))
         assertNull(ChatApiRegistry.create("google-vertex", transport, retry))
     }
 }

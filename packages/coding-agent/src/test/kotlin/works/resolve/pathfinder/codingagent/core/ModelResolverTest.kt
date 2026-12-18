@@ -2,7 +2,6 @@ package works.resolve.pathfinder.codingagent.core
 
 import java.io.File
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import works.resolve.pathfinder.ai.Model
@@ -393,7 +392,6 @@ class DefaultModelSelectionTest {
 
     @Test
     fun `provider defaults track current catalog models`() {
-        assertEquals("gpt-6.2-sol", defaults["azure"])
         assertEquals("gpt-6.1-sol", defaults["github-copilot"])
         assertEquals("nvidia/nemotron-3.5-super-vl-120b-a12b", defaults["nvidia"])
         assertEquals("accounts/fireworks/models/kimi-k3", defaults["fireworks"])
@@ -442,12 +440,12 @@ class DefaultModelSelectionTest {
             File("../ai/src/main/assets/models-catalog.json").readText()
         )
 
+        assertEquals(catalog.providers.map { it.id }.toSet(), defaults.keys)
         for (provider in catalog.providers) {
-            val defaultId = defaults[provider.id]
-            assertNotNull("${provider.id} has no default model", defaultId)
+            val defaultId = defaults.getValue(provider.id)
             assertTrue(
                 "${provider.id} default $defaultId should exist in its generated catalog",
-                provider.model(defaultId!!) != null
+                provider.model(defaultId) != null
             )
         }
     }

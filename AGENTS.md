@@ -9,8 +9,7 @@ the Android application stays thin.
 - Pi is the behavioral source of truth for the runtime. Preserve its concepts,
   data shapes, event ordering, provider behavior, session semantics, and error
   handling; do not silently reinterpret or improve them.
-- Keep the port selective. Unsupported behavior is the default, and full
-  provider parity is not a goal.
+- Keep the port selective. Unsupported behavior is the default.
 - Android is the source of truth for the application layer. Use current Android,
   Jetpack Compose, and Material 3 patterns rather than copying pi's terminal UI.
 - Prefer upstream ownership. Don't duplicate pi's or a library's state,
@@ -24,13 +23,24 @@ the Android application stays thin.
 - Target the latest GrapheneOS, Android platform, and toolchain. Resolve
   compatibility issues by moving forward rather than downgrading.
 
+## Provider scope: the 20/80 rule
+
+Select providers aggressively, then port the selected providers faithfully.
+Weigh the additional models or account access a provider offers on a phone
+against the code we must maintain across pi releases. Prefer providers that
+reuse existing chat APIs and auth flows. A new wire protocol or complex auth
+flow requires an explicit decision.
+
+Azure, Amazon Bedrock, and Google Vertex AI are deliberately excluded. Their
+cloud-specific deployment, protocol, or credential handling adds too little
+value over direct providers to justify the maintenance. Do not reintroduce
+these providers during a pi sync without an explicit scope decision.
+
 ## Port only
 
 - The `packages/ai` chat runtime needed by APIs registered in
   `ChatApiRegistry`: messages, models, streaming, tool calls, reasoning, usage,
-  errors, auth, and shared provider behavior. A provider using an existing API
-  may be added cheaply; a new wire protocol or complex auth flow requires an
-  explicit decision.
+  errors, auth, and shared provider behavior.
 - The classic `packages/agent` Agent and agent loop.
 - The classic `packages/coding-agent` `AgentSession` behavior used by the app:
   retry, compaction, conversation trees, JSONL persistence, and recovery, plus

@@ -1012,8 +1012,7 @@ object OpenAiResponsesShared {
             val item = event.obj("item") ?: return emptyList()
             val outputIndex = event.int("output_index")
             applyMessagePhaseStopReason(item)
-            // Azure and others may send output_item.done without a preceding
-            // output_item.added for the same output_index.
+            // output_item.done can arrive without a preceding output_item.added.
             var events: List<AssistantMessageEvent> = emptyList()
             val slot = slots[outputIndex] ?: run {
                 events = createSlot(outputIndex, item)
@@ -1105,9 +1104,8 @@ object OpenAiResponsesShared {
         }
 
         /**
-         * Azure can omit reasoning.encrypted_content from output_item.done and
-         * provide it only in the terminal response's output; backfill the
-         * persisted signature so store:false replay stays stateless.
+         * Encrypted reasoning can arrive only in the terminal response. Keep it
+         * in the persisted signature for stateless replay with store:false.
          */
         private fun backfillReasoningSignatures(responseOutput: JsonArray?) {
             for (element in responseOutput ?: return) {

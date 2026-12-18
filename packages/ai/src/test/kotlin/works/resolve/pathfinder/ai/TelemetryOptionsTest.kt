@@ -9,14 +9,12 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import works.resolve.pathfinder.ai.api.AnthropicMessagesOptions
-import works.resolve.pathfinder.ai.api.AzureOpenAiResponsesOptions
 import works.resolve.pathfinder.ai.api.GoogleGenerativeAiApi
 import works.resolve.pathfinder.ai.api.MistralOptions
 import works.resolve.pathfinder.ai.api.OpenAICodexResponsesOptions
 import works.resolve.pathfinder.ai.api.OpenAiCompletionsApi
 import works.resolve.pathfinder.ai.api.OpenAiCompletionsOptions
 import works.resolve.pathfinder.ai.api.OpenAiResponsesOptions
-import works.resolve.pathfinder.ai.api.buildAzureOpenAiResponsesOptions
 import works.resolve.pathfinder.ai.api.buildBaseOptions
 import works.resolve.pathfinder.ai.api.buildGoogleOptions
 import works.resolve.pathfinder.ai.api.buildMistralOptions
@@ -61,7 +59,6 @@ class TelemetryOptionsTest {
         assertNull(SimpleStreamOptions().telemetry)
         assertNull(OpenAiCompletionsOptions().telemetry)
         assertNull(OpenAiResponsesOptions().telemetry)
-        assertNull(AzureOpenAiResponsesOptions().telemetry)
         assertNull(OpenAICodexResponsesOptions().telemetry)
         assertNull(AnthropicMessagesOptions().telemetry)
         assertNull(GoogleGenerativeAiApi.GoogleOptions().telemetry)
@@ -76,10 +73,6 @@ class TelemetryOptionsTest {
         assertSame(
             telemetry,
             buildOpenAiResponsesOptions(model, context, options, null).telemetry
-        )
-        assertSame(
-            telemetry,
-            buildAzureOpenAiResponsesOptions(model, context, options, null).telemetry
         )
         assertSame(
             telemetry,
@@ -102,7 +95,6 @@ class TelemetryOptionsTest {
         val provider = listOf(
             OpenAiCompletionsOptions(telemetry = telemetry).toString(),
             OpenAiResponsesOptions(telemetry = telemetry).toString(),
-            AzureOpenAiResponsesOptions(telemetry = telemetry).toString(),
             OpenAICodexResponsesOptions(telemetry = telemetry).toString(),
             AnthropicMessagesOptions(telemetry = telemetry).toString(),
             GoogleGenerativeAiApi.GoogleOptions(telemetry = telemetry).toString(),
