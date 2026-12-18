@@ -779,6 +779,30 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
         }
 
     @Test
+    fun credentialChangesDoNotConsultUnrelatedProvidersOrSearch() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            h.credentials.creds["github-copilot"] = copilotCredential(stringArray("gpt-4.1"))
+            val vm = h.newViewModel()
+            vm.awaitState { it.status == ChatStatus.Ready }
+            h.credentials.beforeRead = { id ->
+                if (id != "zai") throw IOException("unrelated credential unavailable")
+            }
+            vm.saveProviderCredential("zai", "k", emptyMap())
+            val saved = vm.awaitState { it.modelOptions.any { m -> m.providerId == "zai" } }
+            assertNull(saved.error)
+            vm.removeProviderCredential("zai")
+            val removed = vm.awaitState { it.modelOptions.none { m -> m.providerId == "zai" } }
+            assertNull(removed.error)
+            vm.openLogin().uiState.first { it == null }
+            val loggedIn = vm.uiState.value
+            val row = loggedIn.providerOptions.single { it.id == "zai" }
+            assertEquals(AuthType.OAUTH, row.authType)
+            assertEquals(listOf("gpt-4.1"), vm.copilotModelOptions())
+            assertNull(loggedIn.error)
+        }
+
+    @Test
     fun failedStatusCheckAfterSaveAllowsRetryWithoutReplacingTheKey() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
@@ -796,6 +820,82 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
             vm.refreshProviderStatus()
             vm.awaitState { it.status == ChatStatus.Ready }
         }
+
+    @Test
+    fun olderFullRefreshCannotOverwriteTargetedChanges() = runTest(mainDispatcherRule.scheduler) {
+        val h = harness()
+        h.credentials.creds["openai"] = ApiKeyCredential("key")
+        val vm = h.newViewModel()
+        vm.awaitState { it.status == ChatStatus.Ready }
+        val blocked = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        h.credentials.beforeRead = { id ->
+            if (id == "openai") {
+                blocked.complete(Unit)
+                release.await()
+            }
+        }
+        vm.refreshProviderStatus()
+        blocked.await()
+        vm.saveProviderCredential("zai", "k", emptyMap())
+        vm.awaitState { it.modelOptions.any { m -> m.providerId == "zai" } }
+        h.credentials.creds.remove("openai")
+        release.complete(Unit)
+        val refreshed = vm.awaitState { it.modelOptions.none { m -> m.providerId == "openai" } }
+        assertTrue(refreshed.providerOptions.single { it.id == "zai" }.configured)
+        assertTrue(refreshed.modelOptions.any { it.providerId == "zai" })
+    }
+
+    @Test
+    fun removalWaitsForSameProviderLoginButOtherProvidersCanChange() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            h.credentials.creds["github-copilot"] = ApiKeyCredential("key")
+            val vm = h.newViewModel()
+            vm.awaitState { it.status == ChatStatus.Ready }
+            h.oauthZai.loginFn = { interaction ->
+                interaction.prompt(AuthInteractionPrompt.Text("Account"))
+                OAuthCredential("access", "refresh", Long.MAX_VALUE)
+            }
+            val login = vm.openLogin()
+            login.uiState.first { it?.pendingPrompt != null }
+            vm.removeProviderCredential("zai")
+            vm.saveProviderCredential("openai", "key", emptyMap())
+            vm.awaitState { it.providerOptions.single { p -> p.id == "openai" }.configured }
+            login.submitPrompt("work")
+            login.uiState.first { it == null }
+            mainDispatcherRule.scheduler.runCurrent()
+            assertFalse("zai" in h.credentials.creds)
+            assertFalse(vm.uiState.value.providerOptions.single { it.id == "zai" }.configured)
+            assertNull(vm.uiState.value.error)
+        }
+
+    @Test
+    fun leavingLoginAfterCommitStillPublishesTheAccount() = runTest(mainDispatcherRule.scheduler) {
+        val h = harness()
+        h.credentials.creds["openai"] = ApiKeyCredential("key")
+        val vm = h.newViewModel()
+        vm.awaitState { it.status == ChatStatus.Ready }
+        val checking = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        h.credentials.beforeRead = { id ->
+            if (id == "zai" && h.credentials.creds[id] is OAuthCredential) {
+                checking.complete(Unit)
+                release.await()
+            }
+        }
+        val entry = ViewModelStore()
+        val login = vm.openLogin(entry)
+        checking.await()
+        assertNotNull(login.uiState.value)
+        entry.clear()
+        release.complete(Unit)
+        login.uiState.first { it == null }
+        val row = vm.uiState.value.providerOptions.single { it.id == "zai" }
+        assertEquals(AuthType.OAUTH, row.authType)
+        assertTrue(row.configured)
+        assertNull(vm.uiState.value.error)
+    }
 
     @Test
     fun accountLogin_cancelOrFailure_mutatesNothing_andFlowRestartsCleanly() =
