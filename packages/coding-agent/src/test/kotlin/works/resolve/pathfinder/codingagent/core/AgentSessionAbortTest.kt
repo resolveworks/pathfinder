@@ -175,7 +175,7 @@ class AgentSessionAbortTest {
         val session = AgentSession(
             agent = Agent(model = model, streamFn = StreamFn { _, _, _ -> flow { } }),
             manager = manager,
-            models = summaryModels(faux.api),
+            modelRuntime = ModelRuntime(summaryModels(faux.api)),
             settingsManager = SettingsManager.inMemory(smallHistoryCompaction())
         )
 
@@ -235,7 +235,7 @@ class AgentSessionAbortTest {
         val session = AgentSession(
             agent = agent,
             manager = manager,
-            models = summaryModels(faux.api),
+            modelRuntime = ModelRuntime(summaryModels(faux.api)),
             settingsManager = SettingsManager.inMemory(smallHistoryCompaction())
         )
 
@@ -340,7 +340,7 @@ class AgentSessionAbortTest {
             val session = AgentSession(
                 agent = agent,
                 manager = manager,
-                models = summaryModels(faux.api),
+                modelRuntime = ModelRuntime(summaryModels(faux.api)),
                 clock = clock,
                 settingsManager = SettingsManager.inMemory(smallHistoryCompaction()),
                 loopDispatcher = StandardTestDispatcher(testScheduler, "loop")
@@ -458,7 +458,7 @@ class AgentSessionAbortTest {
                 streamFn = modelsStreamFn(faux.models)
             ),
             manager = manager,
-            models = faux.models,
+            modelRuntime = ModelRuntime(faux.models),
             tools = listOf(largeTool, slowTool),
             settingsManager = SettingsManager.inMemory(
                 Settings(

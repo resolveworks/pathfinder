@@ -84,11 +84,9 @@ class AgentSessionDisposeTest {
             ),
             manager = manager,
             settingsManager = SettingsManager.inMemory(),
-            models = Models(emptyList()),
-            hasConfiguredAuth = {
+            modelRuntime = preflightRuntime(model) {
                 authEntered.complete(Unit)
                 releaseAuth.await()
-                true
             },
             loopDispatcher = dispatcher
         )
@@ -349,8 +347,7 @@ class AgentSessionDisposeTest {
                 settingsManager = SettingsManager.inMemory(
                     Settings(compaction = CompactionSettings(enabled = false))
                 ),
-                models = models,
-                hasConfiguredAuth = models::hasConfiguredAuth,
+                modelRuntime = ModelRuntime(models).apply { refresh() },
                 streamFn = modelsStreamFn(models),
                 streamOptions = SimpleStreamOptions(
                     sessionId = manager.getSessionId(),

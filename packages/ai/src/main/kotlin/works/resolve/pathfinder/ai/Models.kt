@@ -211,24 +211,6 @@ class Models(
         return checkProviderAuth(provider, credential)
     }
 
-    /**
-     * Whether [checkAuth] finds usable auth without refreshing OAuth. This
-     * approximates pi's cached configured-provider snapshot by checking on
-     * demand, so it touches the credential store and the provider's check on
-     * every call. A store or check failure reports unconfigured.
-     */
-    suspend fun hasConfiguredAuth(providerId: String): Boolean = try {
-        checkAuth(providerId) != null
-    } catch (error: CancellationException) {
-        throw error
-    } catch (_: Exception) {
-        false
-    }
-
-    /** pi ModelRuntime.isUsingOAuth, derived from the stored/resolved credential type. */
-    suspend fun isUsingOAuth(providerId: String): Boolean =
-        checkAuth(providerId)?.type == AuthType.OAUTH
-
     /** pi's `getAvailable`: configured providers' models after their credential filter. */
     suspend fun getAvailable(providerId: String? = null): List<Model> {
         val providers = if (providerId == null) getProviders() else listOfNotNull(byId[providerId])
@@ -238,13 +220,13 @@ class Models(
     /** Keep the stored type, auth check and account-specific filter on the same credential. */
     internal suspend fun getProviderAvailability(provider: Provider): ProviderAvailability {
         val credential = readCredential(provider.id)
-        val configured = checkProviderAuth(provider, credential) != null
-        val available = if (configured) {
+        val auth = checkProviderAuth(provider, credential)
+        val available = if (auth != null) {
             provider.filterModels?.invoke(provider.models, credential) ?: provider.models
         } else {
             emptyList()
         }
-        return ProviderAvailability(credential?.type, configured, available)
+        return ProviderAvailability(credential?.type, auth?.type, available)
     }
 
     /** Await in-flight credential writes, including a detached OAuth refresh. */

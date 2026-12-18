@@ -468,7 +468,7 @@ class AgentSessionQueueTest {
                     )
                 )
             ),
-            models = faux.models
+            modelRuntime = ModelRuntime(faux.models)
         )
 
         session.prompt("seed")

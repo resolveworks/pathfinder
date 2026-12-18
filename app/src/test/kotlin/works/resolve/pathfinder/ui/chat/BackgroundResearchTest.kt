@@ -115,6 +115,10 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
         val repository = h.newRepository()
         val vm = h.newViewModel(conversations = repository)
         vm.awaitState { it.status == ChatStatus.Ready }
+        // A configured snapshot bypasses preflight. Remove the credential to exercise
+        // the live check used when the provider is no longer configured.
+        vm.removeProviderCredential("zai")
+        vm.awaitState { it.providerOptions.none { p -> p.id == "zai" && p.configured } }
         val auth = CompletableDeferred<Unit>()
         h.credentials.beforeRead = { auth.await() }
         vm.onDraftChange("Question")
@@ -145,7 +149,7 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
             h.scriptedStreams.add(
                 h.gatedStream("reply", CompletableDeferred()).onStart {
                     refresh.await()
-                    h.switchModels.getAuth("zai")
+                    h.modelRuntime.models.getAuth("zai")
                 }
             )
             val repository = h.newRepository()
@@ -155,7 +159,7 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
             vm.send()
             val token = vm.awaitState { it.isStreaming }.runs.values.single().token
             val protection = launch(start = CoroutineStart.UNDISPATCHED) {
-                repository.awaitResearchCompletion(h.authService, repository.runs.value) {}
+                repository.awaitResearchCompletion(h.modelRuntime, repository.runs.value) {}
             }
             clearViewModel(vm)
             mainDispatcherRule.scheduler.runCurrent()
@@ -185,10 +189,10 @@ internal class BackgroundResearchTest : ChatHarnessTest() {
                 writing.complete(Unit)
                 commit.await()
             }
-            launch { h.switchModels.getAuth("zai") }
+            launch { h.modelRuntime.models.getAuth("zai") }
             writing.await()
             val protection = launch(start = CoroutineStart.UNDISPATCHED) {
-                repository.awaitResearchCompletion(h.authService, emptyMap()) {}
+                repository.awaitResearchCompletion(h.modelRuntime, emptyMap()) {}
             }
             vm.onDraftChange("New question")
             vm.send()

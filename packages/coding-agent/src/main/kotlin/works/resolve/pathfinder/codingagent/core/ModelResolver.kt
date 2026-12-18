@@ -58,14 +58,6 @@ internal val DEFAULT_MODEL_PER_PROVIDER: List<Pair<String, String>> = listOf(
     "xiaomi-token-plan-sgp" to "mimo-v2.6-pro"
 )
 
-/**
- * pi's getAvailableSnapshot analog: pi's configured-provider availability
- * restricted to APIs with a ported implementation, since the agent cannot
- * stream the rest.
- */
-internal suspend fun Models.getAvailableSnapshot(): List<Model> = getAvailable()
-    .filter { ChatApiRegistry.isSupported(it.api) }
-
 data class InitialModelResult(val model: Model?, val thinkingLevel: ModelThinkingLevel)
 
 /**
@@ -75,15 +67,14 @@ data class InitialModelResult(val model: Model?, val thinkingLevel: ModelThinkin
  * authenticated, else the per-provider preferred model in table order, else
  * the first available model.
  */
-internal suspend fun findInitialModel(
+internal fun findInitialModel(
     scopedModels: List<ScopedModel>,
     isContinuing: Boolean,
     defaultProvider: String?,
     defaultModelId: String?,
     defaultThinkingLevel: ModelThinkingLevel?,
     modelThinkingLevels: Map<String, ModelThinkingLevel>,
-    models: Models,
-    hasConfiguredAuth: suspend (String) -> Boolean
+    modelRuntime: ModelRuntime
 ): InitialModelResult {
     if (scopedModels.isNotEmpty() && !isContinuing) {
         val scoped = scopedModels.first()
@@ -97,8 +88,8 @@ internal suspend fun findInitialModel(
     }
 
     if (defaultProvider != null && defaultModelId != null) {
-        val found = models.getModel(defaultProvider, defaultModelId)
-        if (found != null && hasConfiguredAuth(found.provider)) {
+        val found = modelRuntime.models.getModel(defaultProvider, defaultModelId)
+        if (found != null && modelRuntime.hasConfiguredAuth(found.provider)) {
             val perModel = modelThinkingLevels["$defaultProvider/$defaultModelId"]
             return InitialModelResult(
                 model = found,
@@ -107,7 +98,9 @@ internal suspend fun findInitialModel(
         }
     }
 
-    val availableModels = models.getAvailableSnapshot()
+    val availableModels = modelRuntime.getAvailableSnapshot().filter {
+        ChatApiRegistry.isSupported(it.api)
+    }
     if (availableModels.isNotEmpty()) {
         for ((providerId, modelId) in DEFAULT_MODEL_PER_PROVIDER) {
             val match = availableModels.firstOrNull {

@@ -121,13 +121,7 @@ class AgentSession(
     customPrompt: String? = null,
     /** Text appended as the addendum section (pi's appendSystemPrompt). */
     appendSystemPrompt: String = "",
-    /** Provider stack for compaction summarization; null disables automatic compaction. */
-    private val models: Models? = null,
-    /**
-     * pi's ModelRuntime.hasConfiguredAuth seam: cheap credential presence,
-     * checked before resolving auth (which can refresh OAuth tokens).
-     */
-    private val hasConfiguredAuth: suspend (providerId: String) -> Boolean = { false },
+    private val modelRuntime: ModelRuntime? = null,
     /** Injectable backoff sleep so tests never wait. */
     private val sleep: suspend (Long) -> Unit = { delay(it) },
     /** Wall clock for minting message timestamps. */
@@ -136,6 +130,8 @@ class AgentSession(
     private val loopDispatcher: CoroutineDispatcher = Dispatchers.Default,
     toolImageDecoder: ToolImageDecoder? = null
 ) {
+    private val models = modelRuntime?.models
+
     /** Read-only session tree view (upstream's ReadonlySessionManager Pick type; unlike upstream, the mutable manager stays private). */
     val sessionManager: ReadonlySessionManager get() = manager
 
@@ -648,9 +644,13 @@ class AgentSession(
 
     private suspend fun validateModelAndAuth() {
         // The model is non-null by construction. Sessions without a provider stack have no auth seam.
-        val stack = models ?: return
-        if (hasConfiguredAuth(model.provider) || stack.checkAuth(model.provider) != null) return
-        val message = if (stack.isUsingOAuth(model.provider)) {
+        val runtime = modelRuntime ?: return
+        if (runtime.hasConfiguredAuth(model.provider) ||
+            runtime.models.checkAuth(model.provider) != null
+        ) {
+            return
+        }
+        val message = if (runtime.isUsingOAuth(model.provider)) {
             "Authentication failed for \"${model.provider}\". " +
                 "Credentials may have expired or network is unavailable."
         } else {

@@ -92,15 +92,11 @@ class CreateAgentSessionTest {
         manager: SessionManager,
         settings: Settings = Settings(),
         models: Models = Models(listOf(provider(model.provider, listOf(model, otherModel)))),
-        streamFn: StreamFn = idleStream,
-        hasConfiguredAuth: suspend (
-            String
-        ) -> Boolean = { providerId -> models.checkAuth(providerId) != null }
+        streamFn: StreamFn = idleStream
     ): CreateAgentSessionResult = createAgentSession(
         manager = manager,
         settingsManager = SettingsManager.inMemory(settings),
-        models = models,
-        hasConfiguredAuth = hasConfiguredAuth,
+        modelRuntime = ModelRuntime(models).apply { refresh() },
         streamFn = streamFn
     )
 
@@ -274,11 +270,13 @@ class CreateAgentSessionTest {
             )
         )
 
-        val result = create(
-            manager,
-            settings = Settings(defaultProvider = model.provider, defaultModel = model.id),
-            models = models,
-            hasConfiguredAuth = { providerId -> providerId == model.provider }
+        val runtime = ModelRuntime(models).apply { refresh() }
+        resolverCalls = 0
+        val result = createAgentSession(
+            manager = manager,
+            settingsManager = SettingsManager.inMemory(),
+            modelRuntime = runtime,
+            streamFn = idleStream
         )
 
         // The saved model restores; the restore check is the cheap
@@ -445,10 +443,7 @@ class FindInitialModelTest {
         defaultProvider: String? = null,
         defaultModelId: String? = null,
         defaultThinkingLevel: ModelThinkingLevel? = null,
-        modelThinkingLevels: Map<String, ModelThinkingLevel> = emptyMap(),
-        hasConfiguredAuth: suspend (String) -> Boolean = { providerId ->
-            models.checkAuth(providerId) != null
-        }
+        modelThinkingLevels: Map<String, ModelThinkingLevel> = emptyMap()
     ): InitialModelResult = findInitialModel(
         scopedModels = scopedModels,
         isContinuing = isContinuing,
@@ -456,8 +451,7 @@ class FindInitialModelTest {
         defaultModelId = defaultModelId,
         defaultThinkingLevel = defaultThinkingLevel,
         modelThinkingLevels = modelThinkingLevels,
-        models = models,
-        hasConfiguredAuth = hasConfiguredAuth
+        modelRuntime = ModelRuntime(models).apply { refresh() }
     )
 
     /** pi: "findInitialModel ignores an unauthenticated saved default". */

@@ -38,7 +38,7 @@ class AgentSessionModelScopeTest {
             ),
             settingsManager = settingsManager,
             scopedModels = listOf(ScopedModel(sonnet)),
-            models = provider.models
+            modelRuntime = ModelRuntime(provider.models)
         )
 
         session.setModel(opus, persist = true)
@@ -69,7 +69,7 @@ class AgentSessionModelScopeTest {
             ),
             settingsManager = settingsManager,
             scopedModels = emptyList(),
-            models = provider.models
+            modelRuntime = ModelRuntime(provider.models)
         )
 
         session.setModel(opus, persist = true)
@@ -95,7 +95,7 @@ class AgentSessionModelScopeTest {
             ),
             settingsManager = settingsManager,
             scopedModels = listOf(ScopedModel(sonnet)),
-            models = provider.models
+            modelRuntime = ModelRuntime(provider.models)
         )
 
         session.setModel(opus, persist = false)

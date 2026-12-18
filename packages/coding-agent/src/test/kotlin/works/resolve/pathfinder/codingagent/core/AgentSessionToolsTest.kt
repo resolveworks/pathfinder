@@ -93,7 +93,7 @@ class AgentSessionToolsTest {
             ioDispatcher = Dispatchers.Unconfined
         ),
         settingsManager = SettingsManager.inMemory(),
-        models = Models(listOf(provider())),
+        modelRuntime = ModelRuntime(Models(listOf(provider()))),
         tools = tools
     )
 
@@ -232,7 +232,7 @@ class AgentSessionToolsTest {
             },
             manager = manager,
             settingsManager = SettingsManager.inMemory(),
-            models = Models(listOf(provider())),
+            modelRuntime = ModelRuntime(Models(listOf(provider()))),
             tools = listOf(webSearch, webFetch)
         )
 
@@ -272,7 +272,7 @@ class AgentSessionToolsTest {
             },
             manager = manager,
             settingsManager = SettingsManager.inMemory(),
-            models = Models(listOf(provider())),
+            modelRuntime = ModelRuntime(Models(listOf(provider()))),
             tools = listOf(webSearch, webFetch)
         )
 
@@ -318,7 +318,7 @@ class AgentSessionToolsTest {
             },
             manager = manager,
             settingsManager = SettingsManager.inMemory(),
-            models = Models(listOf(provider())),
+            modelRuntime = ModelRuntime(Models(listOf(provider()))),
             tools = listOf(webSearch, webFetch)
         )
         assertEquals(listOf("web_fetch"), s.getActiveToolNames())

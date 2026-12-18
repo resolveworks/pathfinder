@@ -29,8 +29,6 @@ import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
 import works.resolve.pathfinder.ai.ChatApi
 import works.resolve.pathfinder.ai.Model
-import works.resolve.pathfinder.ai.Models
-import works.resolve.pathfinder.ai.Provider
 import works.resolve.pathfinder.ai.SimpleStreamOptions
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.TextContent
@@ -38,7 +36,6 @@ import works.resolve.pathfinder.ai.TranscriptContext
 import works.resolve.pathfinder.ai.Usage
 import works.resolve.pathfinder.ai.UserMessage
 import works.resolve.pathfinder.ai.testing.FakeClock
-import works.resolve.pathfinder.ai.testing.fixedApiKeyAuth
 
 class AgentNavigationTest {
 
@@ -51,19 +48,6 @@ class AgentNavigationTest {
     )
 
     private val clock = FakeClock()
-
-    private fun models(apis: Map<String, ChatApi> = emptyMap()): Models = Models(
-        listOf(
-            Provider(
-                model.provider,
-                model.provider,
-                model.baseUrl,
-                auth = fixedApiKeyAuth("faux-key"),
-                models = listOf(model),
-                apis = apis
-            )
-        )
-    )
 
     private suspend fun newManager(beforeEntryId: () -> Unit = {}): SessionManager {
         var sessions = 0
@@ -134,9 +118,10 @@ class AgentNavigationTest {
                 manager
             ),
             manager = manager,
-            models = models(mapOf(model.api to api)),
-            settingsManager = SettingsManager.inMemory(),
-            hasConfiguredAuth = { error("Navigation must not check provider auth") }
+            modelRuntime = preflightRuntime(model, mapOf(model.api to api)) {
+                error("Navigation must not check provider auth")
+            },
+            settingsManager = SettingsManager.inMemory()
         )
 
         val result = session.navigateTree(branchA)
@@ -257,14 +242,12 @@ class AgentNavigationTest {
         val session = AgentSession(
             agent = restoredAgent(StreamFn { _, _, _ -> okStream() }, manager),
             manager = manager,
-            models = models(),
             settingsManager = SettingsManager.inMemory(
                 Settings(retry = RetrySettings(enabled = false))
             ),
-            hasConfiguredAuth = {
+            modelRuntime = preflightRuntime(model) {
                 preflightEntered.complete(Unit)
                 releasePreflight.await()
-                true
             }
         )
 

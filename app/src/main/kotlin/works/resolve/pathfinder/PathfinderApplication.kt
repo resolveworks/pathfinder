@@ -16,7 +16,6 @@ import works.resolve.pathfinder.ai.api.OpenAICodexWebSocketSessions
 import works.resolve.pathfinder.ai.auth.CatalogAuthRegistry
 import works.resolve.pathfinder.ai.auth.CredentialStore
 import works.resolve.pathfinder.ai.auth.ProductionCatalogAuthRegistry
-import works.resolve.pathfinder.ai.auth.ProviderAuthService
 import works.resolve.pathfinder.ai.auth.oauth.AppForegroundGate
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
 import works.resolve.pathfinder.ai.transport.OkHttpTransport
@@ -104,11 +103,6 @@ class PathfinderApplication : Application() {
         ProductionCatalogAuthRegistry(appForegroundGate)
     }
 
-    /** App-facing facade over the runtime models stack's auth operations. */
-    val authService: ProviderAuthService by lazy {
-        ProviderAuthService(agentFactory.models)
-    }
-
     /**
      * Conversations outlive the Activity, not the process.
      */
@@ -192,7 +186,7 @@ class PathfinderApplication : Application() {
                 settingsStore = settingsRepository,
                 settingsManager = settingsManager,
                 catalog = modelCatalog,
-                authService = authService,
+                modelRuntime = agentFactory.modelRuntime,
                 conversations = conversations,
                 shareCacheDir = File(cacheDir, EXPORTS_DIRECTORY),
                 searchProviderService = searchProviderService,

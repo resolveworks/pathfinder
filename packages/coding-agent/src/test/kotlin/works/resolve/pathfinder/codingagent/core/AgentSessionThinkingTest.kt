@@ -103,7 +103,7 @@ class AgentSessionThinkingTest {
         agent = Agent(model = model, streamFn = StreamFn(streamFn)),
         manager = sessionManager ?: newManager(),
         settingsManager = settingsManager ?: SettingsManager.inMemory(),
-        models = Models(listOf(provider(model)))
+        modelRuntime = ModelRuntime(Models(listOf(provider(model))))
     )
 
     private suspend fun newManager(): SessionManager = SessionManager.create(

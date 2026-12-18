@@ -49,7 +49,6 @@ import works.resolve.pathfinder.agent.StreamFn
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
 import works.resolve.pathfinder.ai.Model
-import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.ProviderResponse
 import works.resolve.pathfinder.ai.StopReason
 import works.resolve.pathfinder.ai.TextContent
@@ -57,7 +56,6 @@ import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.api.OpenAICodexWebSocketSessions
 import works.resolve.pathfinder.ai.auth.ApiKeyCredential
 import works.resolve.pathfinder.ai.auth.AuthInteraction
-import works.resolve.pathfinder.ai.auth.CatalogProviderAuth
 import works.resolve.pathfinder.ai.auth.Credential
 import works.resolve.pathfinder.ai.auth.CredentialInfo
 import works.resolve.pathfinder.ai.auth.CredentialStore
@@ -66,7 +64,6 @@ import works.resolve.pathfinder.ai.auth.MapCatalogAuthRegistry
 import works.resolve.pathfinder.ai.auth.ModelAuth
 import works.resolve.pathfinder.ai.auth.OAuthAuth
 import works.resolve.pathfinder.ai.auth.OAuthCredential
-import works.resolve.pathfinder.ai.auth.ProviderAuthService
 import works.resolve.pathfinder.ai.auth.oauth.AppForegroundGate
 import works.resolve.pathfinder.ai.headersToRecord
 import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
@@ -293,24 +290,6 @@ internal class ChatHarness(
         }
     }
 
-    /**
-     * Live-switch model stack built through the real production path
-     * ([CatalogProvider.toRuntimeProvider] + catalog auth), so setModel's
-     * checkAuth resolves stored credentials exactly like production.
-     */
-    val switchModels = Models(
-        providers = works.resolve.pathfinder.ai.testing.TestCatalogs.CATALOG.providers
-            .map { entry ->
-                entry.toRuntimeProvider(
-                    transport = transport,
-                    auth = CatalogProviderAuth(entry, authRegistry)
-                )
-            },
-        credentials = credentials
-    )
-
-    val authService = ProviderAuthService(switchModels)
-
     private val nativeFactory = NativeAgentFactory(
         credentials = credentials,
         catalog = works.resolve.pathfinder.ai.testing.TestCatalogs.CATALOG,
@@ -319,6 +298,8 @@ internal class ChatHarness(
         settingsManager = settingsManager,
         authRegistry = authRegistry
     )
+
+    val modelRuntime = nativeFactory.modelRuntime
 
     val modelResolver: (String, String) -> Model = { providerId, modelId ->
         if (modelId in rejectedModelIds) {
@@ -335,14 +316,8 @@ internal class ChatHarness(
         createAgentSession(
             manager = sessionManager,
             settingsManager = settingsManager,
-            // The live-switch stack: checkAuth resolves stored credentials
-            // exactly like production, and capabilities (reasoning,
-            // thinkingLevelMap) come from the generated catalog — never a
-            // parallel hand-written Model.
-            models = switchModels,
+            modelRuntime = modelRuntime,
             customPrompt = appSettings.customPrompt,
-            // pi's restore presence check, wired like production.
-            hasConfiguredAuth = { providerId -> switchModels.hasConfiguredAuth(providerId) },
             // Keep the prompt loop inside runTest's virtual clock: the
             // production default (Dispatchers.Default) is invisible to it.
             loopDispatcher = testDispatcher,
@@ -379,7 +354,7 @@ internal class ChatHarness(
         settingsStore = settings,
         settingsManager = settingsManager,
         catalog = works.resolve.pathfinder.ai.testing.TestCatalogs.CATALOG,
-        authService = authService,
+        modelRuntime = modelRuntime,
         conversations = conversations,
         shareCacheDir = shareCacheDir,
         sessionIoDispatcher = sessionIoDispatcher,

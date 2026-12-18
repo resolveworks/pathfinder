@@ -38,6 +38,11 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
         return vm
     }
 
+    private suspend fun ChatViewModel.removeKey() {
+        removeProviderCredential("zai")
+        awaitState { it.modelOptions.isEmpty() }
+    }
+
     private fun ChatViewModel.submit(text: String) {
         onDraftChange(text)
         send()
@@ -258,6 +263,7 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             val vm = h.configuredChat()
+            vm.removeKey()
             h.credentials.failWrites = true
             vm.submit("First")
             val rejected = vm.awaitState { it.error != null }
@@ -266,6 +272,8 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
             assertTrue(rejected.messages.isEmpty())
 
             h.credentials.failWrites = false
+            // Auth appeared since the last snapshot: preflight must check the store.
+            h.credentials.creds["zai"] = ApiKeyCredential("restored")
             vm.submit("Retry")
             val retry = vm.awaitState { it.isStreaming }
             assertNull(retry.error)
@@ -278,10 +286,9 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             val vm = h.configuredChat()
-            h.credentials.failWrites = true
+            vm.removeKey()
             vm.submit("Question")
             val failure = vm.awaitState { it.error != null }.error
-            h.credentials.failWrites = false
             vm.switchSession("missing")
             vm.awaitState { it.error?.res == R.string.error_session_missing }
             vm.dismissError()
@@ -292,17 +299,26 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
         }
 
     @Test
-    fun failedAuthDuringSessionCreationKeepsTheCurrentChat() =
+    fun newChatsUseThePickerSnapshotWithoutRereadingCredentials() =
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
+            h.settingsManager.setEnabledModels(listOf("github-copilot/gpt-4.1"))
             val vm = h.configuredChat()
-            val id = vm.uiState.value.activeSessionId
-            h.credentials.failWrites = true
-            vm.newSession()
-            val failed = vm.awaitState { it.error != null }
-            assertEquals(R.string.error_provider_status, failed.error?.res)
-            assertEquals(id, failed.activeSessionId)
-            assertEquals(id, h.settings.currentSettings().activeSessionId)
+            h.credentials.beforeRead = { provider ->
+                if (provider != "github-copilot") error("Unexpected read for $provider")
+            }
+            vm.saveProviderCredential("github-copilot", "key", emptyMap())
+            vm.awaitState { it.scopedModelKeys == setOf("github-copilot/gpt-4.1") }
+            val scoped = vm.createChat()
+            assertEquals("github-copilot", vm.uiState.value.selectedModel?.providerId)
+            vm.removeProviderCredential("github-copilot")
+            vm.awaitState { it.modelOptions.none { m -> m.providerId == "github-copilot" } }
+            h.credentials.beforeRead = { error("Unexpected read for $it") }
+            val fallback = vm.createChat()
+            assertNotEquals(scoped, fallback)
+            assertEquals("zai", vm.uiState.value.selectedModel?.providerId)
+            assertEquals(fallback, h.settings.currentSettings().activeSessionId)
+            assertNull(vm.uiState.value.error)
         }
 
     @Test
@@ -310,7 +326,7 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             val vm = h.configuredChat()
-            h.credentials.failWrites = true
+            vm.removeKey()
             vm.submit("First")
             val first = vm.awaitState { it.error != null && it.runs.isNotEmpty() }
             vm.submit("Retry")
@@ -325,12 +341,13 @@ internal class ConcurrentConversationsTest : ChatHarnessTest() {
         runTest(mainDispatcherRule.scheduler) {
             val h = harness()
             val vm = h.configuredChat()
-            h.credentials.failWrites = true
+            vm.removeKey()
             vm.submit("A")
             val first = vm.awaitState { it.error != null }
-            h.credentials.failWrites = false
+            vm.saveProviderCredential("zai", "key", emptyMap())
+            vm.awaitState { it.modelOptions.isNotEmpty() }
             val b = vm.createChat()
-            h.credentials.failWrites = true
+            vm.removeKey()
             vm.submit("B")
             vm.awaitState { it.error == first.error && it.runs[b]?.running == false }
             vm.dismissError(first)

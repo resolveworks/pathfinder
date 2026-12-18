@@ -30,6 +30,7 @@ import works.resolve.pathfinder.ai.Tool
 import works.resolve.pathfinder.ai.ToolCall
 import works.resolve.pathfinder.ai.ToolResultMessage
 import works.resolve.pathfinder.ai.testing.FauxProvider
+import works.resolve.pathfinder.codingagent.core.ModelRuntime
 import works.resolve.pathfinder.codingagent.core.SessionManager
 import works.resolve.pathfinder.codingagent.core.Settings
 import works.resolve.pathfinder.codingagent.core.SettingsManager
@@ -86,8 +87,7 @@ class ToolResultImagesTest {
                 settingsManager = SettingsManager.inMemory(
                     Settings(defaultProvider = faux.model.provider, defaultModel = faux.model.id)
                 ),
-                models = faux.models,
-                hasConfiguredAuth = { true },
+                modelRuntime = ModelRuntime(faux.models).apply { refresh() },
                 streamFn = modelsStreamFn(faux.models),
                 tools = listOf(tool),
                 toolImageDecoder = codec

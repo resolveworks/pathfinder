@@ -22,7 +22,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.slf4j.LoggerFactory
-import works.resolve.pathfinder.ai.auth.ProviderAuthService
+import works.resolve.pathfinder.codingagent.core.ModelRuntime
 import works.resolve.pathfinder.data.conversations.ConversationRepository
 import works.resolve.pathfinder.data.conversations.ConversationRun
 
@@ -86,7 +86,11 @@ class ResearchService : Service() {
         observer?.cancel()
         updateChildren(active)
         observer = scope.launch {
-            conversations.awaitResearchCompletion(app.authService, active, ::onRunsChanged)
+            conversations.awaitResearchCompletion(
+                app.agentFactory.modelRuntime,
+                active,
+                ::onRunsChanged
+            )
             finish()
         }
         return START_NOT_STICKY
@@ -194,7 +198,7 @@ class ResearchService : Service() {
 
 /** A cancelled prompt can leave a rotated refresh token waiting to be saved. */
 internal suspend fun ConversationRepository.awaitResearchCompletion(
-    auth: ProviderAuthService,
+    modelRuntime: ModelRuntime,
     initial: Map<String, ConversationRun>,
     onChange: (Map<String, ConversationRun>) -> Unit
 ) {
@@ -206,7 +210,7 @@ internal suspend fun ConversationRepository.awaitResearchCompletion(
                 onChange(active)
                 false
             } else {
-                auth.settleCredentialWrites()
+                modelRuntime.settleCredentialWrites()
                 runs.value.values.none { it.running }
             }
         }

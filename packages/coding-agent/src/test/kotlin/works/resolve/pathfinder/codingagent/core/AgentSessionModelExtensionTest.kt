@@ -19,7 +19,7 @@ class AgentSessionModelExtensionTest {
             ioDispatcher = Dispatchers.Unconfined
         ),
         settingsManager = SettingsManager.inMemory(),
-        models = faux.models
+        modelRuntime = ModelRuntime(faux.models)
     )
 
     @Test

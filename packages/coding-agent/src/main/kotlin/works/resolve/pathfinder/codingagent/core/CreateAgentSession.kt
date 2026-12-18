@@ -63,12 +63,7 @@ data class CreateAgentSessionResult(
 suspend fun createAgentSession(
     manager: SessionManager,
     settingsManager: SettingsManager,
-    models: Models,
-    /**
-     * Session restoration checks configured auth without resolving request
-     * credentials, which could refresh OAuth tokens.
-     */
-    hasConfiguredAuth: suspend (providerId: String) -> Boolean,
+    modelRuntime: ModelRuntime,
     streamFn: StreamFn,
     tools: List<AgentTool> = emptyList(),
     /** Custom persona replacing the built-in preamble. */
@@ -82,13 +77,14 @@ suspend fun createAgentSession(
     modelScope: ResolveModelScopeResult? = null,
     toolImageDecoder: ToolImageDecoder? = null
 ): CreateAgentSessionResult {
+    val models = modelRuntime.models
     val existingSession = manager.buildSessionProjection()
     val hasExistingSession = existingSession.messages.isNotEmpty()
     val hasThinkingEntry = manager.getBranch().any { it is ThinkingLevelEntry }
 
     val scope = modelScope ?: settingsManager.getEnabledModels()
         ?.takeIf { it.isNotEmpty() }
-        ?.let { resolveModelScope(it, models.getAvailableSnapshot()) }
+        ?.let { resolveModelScope(it, modelRuntime.getAvailableSnapshot()) }
         ?: ResolveModelScopeResult(emptyList(), emptyList())
     val scopedModels = scope.scopedModels
 
@@ -99,7 +95,7 @@ suspend fun createAgentSession(
     if (hasExistingSession && existingSession.model != null) {
         val restored =
             models.getModel(existingSession.model.provider, existingSession.model.modelId)
-        if (restored != null && hasConfiguredAuth(restored.provider)) {
+        if (restored != null && modelRuntime.hasConfiguredAuth(restored.provider)) {
             model = restored
         }
         if (model == null) {
@@ -132,8 +128,7 @@ suspend fun createAgentSession(
             defaultModelId = settingsManager.getDefaultModel(),
             defaultThinkingLevel = settingsManager.getDefaultThinkingLevel(),
             modelThinkingLevels = settingsManager.getAllModelThinkingLevels(),
-            models = models,
-            hasConfiguredAuth = hasConfiguredAuth
+            modelRuntime = modelRuntime
         )
         model = result.model
         // findInitialModel's thinking level is ignored here, as in pi's
@@ -202,8 +197,7 @@ suspend fun createAgentSession(
         tools = tools,
         customPrompt = customPrompt,
         appendSystemPrompt = appendSystemPrompt,
-        models = models,
-        hasConfiguredAuth = hasConfiguredAuth,
+        modelRuntime = modelRuntime,
         loopDispatcher = loopDispatcher,
         toolImageDecoder = toolImageDecoder
     )

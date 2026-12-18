@@ -27,6 +27,8 @@ import works.resolve.pathfinder.agent.AgentToolResult
 import works.resolve.pathfinder.agent.StreamFn
 import works.resolve.pathfinder.ai.AssistantMessage
 import works.resolve.pathfinder.ai.AssistantMessageEvent
+import works.resolve.pathfinder.ai.ChatApi
+import works.resolve.pathfinder.ai.Model
 import works.resolve.pathfinder.ai.ModelThinkingLevel
 import works.resolve.pathfinder.ai.Models
 import works.resolve.pathfinder.ai.Provider
@@ -48,6 +50,22 @@ import works.resolve.pathfinder.ai.testing.testProviderAuth
 import works.resolve.pathfinder.ai.utils.contentText
 import works.resolve.pathfinder.ai.utils.getCurrentSystemPrompt
 import works.resolve.pathfinder.ai.utils.getCurrentTools
+
+internal fun preflightRuntime(
+    model: Model,
+    apis: Map<String, ChatApi> = emptyMap(),
+    check: suspend () -> Unit
+): ModelRuntime {
+    val auth = testProviderAuth(
+        apiKey = testApiKeyAuth { _, _ ->
+            check()
+            AuthResult(ModelAuth(apiKey = "test"))
+        }
+    )
+    val provider =
+        Provider(model.provider, model.name, model.baseUrl, auth, listOf(model), apis)
+    return ModelRuntime(Models(listOf(provider)))
+}
 
 class AgentSessionPromptTest {
 
@@ -127,7 +145,7 @@ class AgentSessionPromptTest {
             agent = agent,
             manager = manager,
             settingsManager = SettingsManager.inMemory(),
-            models = faux.models,
+            modelRuntime = ModelRuntime(faux.models),
             loopDispatcher = dispatcher
         )
 
@@ -235,7 +253,7 @@ class AgentSessionPromptTest {
                 ioDispatcher = Dispatchers.Unconfined
             ),
             settingsManager = SettingsManager.inMemory(),
-            models = faux.models
+            modelRuntime = ModelRuntime(faux.models)
         )
 
         val error = runCatching { session.prompt("hi") }.exceptionOrNull()
@@ -273,7 +291,7 @@ class AgentSessionPromptTest {
                 ioDispatcher = Dispatchers.Unconfined
             ),
             settingsManager = SettingsManager.inMemory(),
-            models = models
+            modelRuntime = ModelRuntime(models)
         )
 
         val error = runCatching { session.prompt("hi") }.exceptionOrNull()
@@ -282,7 +300,9 @@ class AgentSessionPromptTest {
 
     @Test
     fun `configured auth presence short-circuits resolution`() = runTest {
-        val faux = FauxProvider(configuredAuth = false).apply { setResponses(fauxAssistant()) }
+        val faux = FauxProvider().apply { setResponses(fauxAssistant()) }
+        var checks = 0
+        val runtime = preflightRuntime(faux.model) { checks++ }.apply { refresh() }
         val session = AgentSession(
             agent = Agent(faux.model, streamFn = modelsStreamFn(faux.models)),
             manager = SessionManager.create(
@@ -290,12 +310,12 @@ class AgentSessionPromptTest {
                 ioDispatcher = Dispatchers.Unconfined
             ),
             settingsManager = SettingsManager.inMemory(),
-            models = faux.models,
-            hasConfiguredAuth = { true }
+            modelRuntime = runtime
         )
 
         session.prompt("hi")
 
+        assertEquals(1, checks)
         assertEquals(3, session.state.value.messages.size)
     }
 
@@ -315,7 +335,7 @@ class AgentSessionPromptTest {
                 ioDispatcher = Dispatchers.Unconfined
             ),
             settingsManager = SettingsManager.inMemory(),
-            models = faux.models
+            modelRuntime = ModelRuntime(faux.models)
         )
 
         session.prompt("hi")
@@ -340,7 +360,7 @@ class AgentSessionPromptTest {
                     ioDispatcher = Dispatchers.Unconfined
                 ),
                 settingsManager = SettingsManager.inMemory(),
-                models = faux.models
+                modelRuntime = ModelRuntime(faux.models)
             )
 
             val fast = CopyOnWriteArrayList<AgentEvent>()
@@ -394,11 +414,9 @@ class AgentSessionPromptTest {
                         ioDispatcher = Dispatchers.Unconfined
                     ),
                     settingsManager = SettingsManager.inMemory(),
-                    models = faux.models,
-                    hasConfiguredAuth = {
+                    modelRuntime = preflightRuntime(faux.model) {
                         if (++authChecks == 2) bothCheckingAuth.complete(Unit)
                         releaseAuth.await()
-                        true
                     },
                     loopDispatcher = StandardTestDispatcher(testScheduler)
                 )

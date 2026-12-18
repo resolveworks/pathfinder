@@ -134,8 +134,7 @@ class AgentSessionReplayTest {
         suspend fun createSession(manager: SessionManager) = createAgentSession(
             manager = manager,
             settingsManager = settings,
-            models = models,
-            hasConfiguredAuth = { it == model.provider },
+            modelRuntime = ModelRuntime(models).apply { refresh() },
             streamFn = modelsStreamFn(models),
             tools = listOf(tool),
             loopDispatcher = dispatcher

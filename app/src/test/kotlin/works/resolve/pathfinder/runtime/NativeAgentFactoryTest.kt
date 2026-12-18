@@ -139,19 +139,19 @@ class NativeAgentFactoryTest {
 
     private val catalog: ProviderCatalog = TestCatalogs.CATALOG
 
-    private fun factory(
+    private suspend fun factory(
         store: FakeCredentialStore,
         transport: RecordingTransport,
         settings: Settings = Settings(),
         promptConfig: suspend () -> PromptConfig = { PromptConfig() }
-    ): AgentFactory = NativeAgentFactory(
+    ): NativeAgentFactory = NativeAgentFactory(
         credentials = store,
         catalog = catalog,
         transport = transport,
         webSocketSessions = codexWebSocketSessions,
-        settingsManager = runBlocking { SettingsManager.inMemory(settings) },
+        settingsManager = SettingsManager.inMemory(settings),
         promptConfig = promptConfig
-    )
+    ).apply { modelRuntime.refresh() }
 
     private fun settings(providerId: String = "zai", modelId: String = "glm-4.7") =
         Settings(defaultProvider = providerId, defaultModel = modelId)
@@ -240,7 +240,7 @@ class NativeAgentFactoryTest {
             webSocketSessions = codexWebSocketSessions,
             settingsManager = SettingsManager.inMemory(settings()),
             tools = mutableListOf(tool)
-        ).create(session()).session
+        ).apply { modelRuntime.refresh() }.create(session()).session
         assertEquals(1, withTools.state.value.tools.size)
 
         val default = factory(
@@ -280,7 +280,7 @@ class NativeAgentFactoryTest {
                 webSocketSessions = codexWebSocketSessions,
                 settingsManager = runBlocking { SettingsManager.inMemory(settings()) },
                 tools = configured
-            ).create(session()).session
+            ).apply { modelRuntime.refresh() }.create(session()).session
 
             assertEquals(listOf("web_search"), agent.getActiveToolNames())
 
@@ -328,6 +328,21 @@ class NativeAgentFactoryTest {
             assertEquals("glm-4.7", body["model"]!!.jsonPrimitive.content)
         }
     }
+
+    @Test
+    fun `a configured snapshot does not authorize requests after the key disappears`() =
+        runBlocking {
+            val store = FakeCredentialStore(ApiKeyCredential("key"))
+            val transport = RecordingTransport()
+            val native = factory(store, transport, settings())
+            store.credential.value = null
+            val agent = native.create(session()).session
+            agent.prompt("ping")
+            val reply = assertIs<AssistantMessage>(agent.state.value.messages.last())
+            assertEquals(works.resolve.pathfinder.ai.StopReason.ERROR, reply.stopReason)
+            assertTrue("Provider is not configured: zai" in reply.errorMessage.orEmpty())
+            assertTrue(transport.requests.isEmpty())
+        }
 
     @Test
     fun `credential env and bearer header override reach the request`() {
@@ -475,6 +490,7 @@ class NativeAgentFactoryTest {
                 settings(firstModel.provider, firstModel.id).copy(compaction = compactOff)
             )
         )
+        factory.modelRuntime.refresh()
         val agent = factory.create(session()).session
         try {
             assertEquals(firstModel.baseUrl, agent.model.baseUrl)
@@ -541,7 +557,7 @@ class NativeAgentFactoryTest {
             ),
             authRegistry = ProductionCatalogAuthRegistry(gate) { http },
             tools = listOf(tool)
-        ).create(session()).session
+        ).apply { modelRuntime.refresh() }.create(session()).session
         try {
             withTimeout(5_000) { agent.prompt("search") }
             assertFalse(gate.foreground.value)
@@ -610,7 +626,7 @@ class NativeAgentFactoryTest {
                     )
                 },
                 authRegistry = ProductionCatalogAuthRegistry()
-            ).create(session()).session
+            ).apply { modelRuntime.refresh() }.create(session()).session
 
             agent.prompt("ping")
 
@@ -666,6 +682,7 @@ class NativeAgentFactoryTest {
                 webSocketSessions = codexWebSocketSessions,
                 settingsManager = SettingsManager.inMemory(settings())
             )
+            native.modelRuntime.refresh()
             val agent = native.create(session()).session
 
             agent.prompt("ping") // initial provider: zai/glm-4.7
@@ -720,6 +737,7 @@ class NativeAgentFactoryTest {
                     webSocketSessions = codexWebSocketSessions,
                     settingsManager = SettingsManager.inMemory(settings())
                 )
+            native.modelRuntime.refresh()
             val agent = native.create(session()).session
             store.credential.value = null
 
@@ -791,7 +809,7 @@ class NativeAgentFactoryTest {
                             )
                         )
                     }
-                ).create(session())
+                ).apply { modelRuntime.refresh() }.create(session())
             }.exceptionOrNull()
             assertTrue(error is IllegalStateException)
             assertEquals("No models available.", error!!.message)

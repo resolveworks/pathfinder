@@ -86,7 +86,6 @@ import works.resolve.pathfinder.ai.auth.ModelAuth
 import works.resolve.pathfinder.ai.auth.NoopAuthContext
 import works.resolve.pathfinder.ai.auth.OAuthAuth
 import works.resolve.pathfinder.ai.auth.OAuthCredential
-import works.resolve.pathfinder.ai.auth.ProviderAuthService
 import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
 import works.resolve.pathfinder.ai.transport.TransportRequest
 import works.resolve.pathfinder.ai.transport.TransportResponse
@@ -569,6 +568,8 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
             assertFalse(unavailable.configured)
             assertTrue(unavailable.canRemove)
             assertEquals(AuthType.OAUTH, unavailable.authType)
+            assertTrue(h.modelRuntime.isUsingOAuth("zai"))
+            assertFalse(h.modelRuntime.isUsingOAuth(unavailable.id))
             assertTrue(state.modelOptions.all { it.providerId == "zai" })
             assertTrue(state.modelOptions.isNotEmpty())
             assertFalse(state.toString().contains("access-token-9"))

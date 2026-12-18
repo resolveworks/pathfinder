@@ -39,7 +39,6 @@ import works.resolve.pathfinder.ai.ThinkingContent
 import works.resolve.pathfinder.ai.auth.AuthMethodInfo
 import works.resolve.pathfinder.ai.auth.ModelsError
 import works.resolve.pathfinder.ai.auth.ModelsErrorCode
-import works.resolve.pathfinder.ai.auth.ProviderAuthService
 import works.resolve.pathfinder.ai.auth.oauth.AppForegroundGate
 import works.resolve.pathfinder.ai.getSupportedThinkingLevels
 import works.resolve.pathfinder.ai.providers.AuthPrompt
@@ -47,6 +46,7 @@ import works.resolve.pathfinder.ai.providers.ProviderCatalog
 import works.resolve.pathfinder.ai.utils.trimJsWhitespace
 import works.resolve.pathfinder.codingagent.core.AgentSession
 import works.resolve.pathfinder.codingagent.core.CreateAgentSessionResult
+import works.resolve.pathfinder.codingagent.core.ModelRuntime
 import works.resolve.pathfinder.codingagent.core.NoModelsAvailableException
 import works.resolve.pathfinder.codingagent.core.ReadonlySessionManager
 import works.resolve.pathfinder.codingagent.core.SessionBusyException
@@ -74,7 +74,7 @@ class ChatViewModel(
     /** Shared process-wide settings manager: the only writer of runtime settings fields. */
     private val settingsManager: SettingsManager,
     private val catalog: ProviderCatalog,
-    authService: ProviderAuthService,
+    modelRuntime: ModelRuntime,
     private val conversations: ConversationRepository,
     /** Disposable cache where pi-style exports are staged before sharing. */
     private val shareCacheDir: File,
@@ -117,7 +117,7 @@ class ChatViewModel(
     internal val providerCredentials = ProviderCredentialsController(
         viewModelScope,
         catalog,
-        authService,
+        modelRuntime,
         settingsStore::deviceId,
         loginProcessGuard,
         ::onProviderAvailabilityChanged,
@@ -131,7 +131,7 @@ class ChatViewModel(
         modelResolver,
         { agent },
         { providerCredentials.state.value.modelOptions },
-        providerCredentials::availableModels,
+        modelRuntime::getAvailableSnapshot,
         ::reprojectTreeRows,
         ::setError,
         ::setWarning

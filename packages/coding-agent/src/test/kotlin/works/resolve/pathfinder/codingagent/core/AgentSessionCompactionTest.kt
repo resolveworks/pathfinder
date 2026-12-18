@@ -96,7 +96,7 @@ class AgentSessionCompactionTest {
                         )
                     )
                 ),
-                models = faux.models,
+                modelRuntime = ModelRuntime(faux.models),
                 tools = listOf(largeTool)
             )
             var resumedRequest = emptyList<Message>()
@@ -175,7 +175,7 @@ class AgentSessionCompactionTest {
                     )
                 )
             ),
-            models = faux.models
+            modelRuntime = ModelRuntime(faux.models)
         )
 
         session.prompt("What is 2+2? Reply with just the number.")
@@ -219,7 +219,7 @@ class AgentSessionCompactionTest {
                     )
                 )
             ),
-            models = faux.models
+            modelRuntime = ModelRuntime(faux.models)
         )
 
         session.prompt("What is 2+2? Reply with just the number.")
@@ -256,7 +256,7 @@ class AgentSessionCompactionTest {
                     )
                 )
             ),
-            models = faux.models
+            modelRuntime = ModelRuntime(faux.models)
         )
 
         val events = mutableListOf<AgentEvent>()

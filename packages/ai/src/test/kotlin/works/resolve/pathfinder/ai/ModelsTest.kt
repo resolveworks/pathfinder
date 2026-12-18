@@ -197,7 +197,6 @@ class ModelsTest {
             "Credential store read failed for prov: store unavailable",
             error.message
         )
-        assertFalse(registry.hasConfiguredAuth("prov"))
     }
 
     @Test
@@ -243,7 +242,6 @@ class ModelsTest {
         )
 
         assertNull(registry.checkAuth("prov"))
-        assertFalse(registry.hasConfiguredAuth("prov"))
         assertEquals(ApiKeyCredential("sk"), store.read("prov"))
     }
 
@@ -284,8 +282,6 @@ class ModelsTest {
         )
 
         assertEquals(AuthCheck("OAuth", AuthType.OAUTH), registry.checkAuth("prov"))
-        assertTrue(registry.hasConfiguredAuth("prov"))
-        assertTrue(registry.isUsingOAuth("prov"))
         assertEquals(0, oauth.refreshCalls)
     }
 

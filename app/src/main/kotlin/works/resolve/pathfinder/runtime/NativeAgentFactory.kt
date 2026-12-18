@@ -22,6 +22,7 @@ import works.resolve.pathfinder.ai.transport.WebSocketStreamingTransport
 import works.resolve.pathfinder.ai.utils.ProviderRetry
 import works.resolve.pathfinder.codingagent.core.AgentSession
 import works.resolve.pathfinder.codingagent.core.CreateAgentSessionResult
+import works.resolve.pathfinder.codingagent.core.ModelRuntime
 import works.resolve.pathfinder.codingagent.core.PromptConfig
 import works.resolve.pathfinder.codingagent.core.ResolveModelScopeResult
 import works.resolve.pathfinder.codingagent.core.SessionManager
@@ -79,14 +80,7 @@ class NativeAgentFactory(
     private val promptConfig: suspend () -> PromptConfig = { PromptConfig() }
 ) : AgentFactory {
 
-    /**
-     * Process-wide models stack: register every catalog provider, not just
-     * the initial one, so live model switching (AgentSession.setModel) works
-     * across providers — the next prompt resolves auth and the API from the
-     * same stack. The app-facing ProviderAuthService wraps this same stack,
-     * so UI status and runtime resolution share one credential store.
-     */
-    val models: Models = Models(
+    private val models = Models(
         providers = catalog.providers.map { entry ->
             entry.toRuntimeProvider(
                 transport = transport,
@@ -100,14 +94,15 @@ class NativeAgentFactory(
         authContext = authContext
     )
 
+    val modelRuntime = ModelRuntime(models)
+
     override suspend fun create(sessionManager: SessionManager): CreateAgentSessionResult {
         val prompt = promptConfig()
         val result =
             createAgentSession(
                 manager = sessionManager,
                 settingsManager = settingsManager,
-                models = models,
-                hasConfiguredAuth = models::hasConfiguredAuth,
+                modelRuntime = modelRuntime,
                 streamFn = StreamFn { requestedModel, context, options ->
                     // Request encoding and stream decoding run off Main; agent/session
                     // state and tool execution stay on the loop's dispatcher. A small
@@ -134,10 +129,9 @@ class NativeAgentFactory(
         return result
     }
 
-    internal suspend fun resolvePickerScope(): ResolveModelScopeResult? =
-        settingsManager.getEnabledModels()
-            ?.takeIf { it.isNotEmpty() }
-            ?.let { resolvePickerModelScope(it, catalog, models.getAvailable()) }
+    internal fun resolvePickerScope(): ResolveModelScopeResult? = settingsManager.getEnabledModels()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { resolvePickerModelScope(it, catalog, modelRuntime.getAvailableSnapshot()) }
 
     /**
      * Validates catalog membership and API support before live switching via

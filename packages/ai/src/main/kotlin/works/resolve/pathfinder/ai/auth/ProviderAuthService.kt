@@ -12,9 +12,11 @@ data class AuthMethodInfo(val type: AuthType, val label: String, val isSubscript
 /** A stored credential may be unusable; a configured account may expose no models. */
 class ProviderAvailability(
     val storedType: CredentialType?,
-    val configured: Boolean,
+    val authType: AuthType?,
     val availableModels: List<Model>
-)
+) {
+    val configured: Boolean get() = authType != null
+}
 
 /** App-facing projection of the auth methods and credentials used by [Models]. */
 class ProviderAuthService(private val models: Models) {

@@ -163,7 +163,7 @@ class AgentCompactionTest {
             settingsManager = SettingsManager.inMemory(
                 Settings(retry = retrySettings, compaction = compactionSettings)
             ),
-            models = models,
+            modelRuntime = models?.let(::ModelRuntime),
             sleep = sleep
         )
     }
@@ -208,7 +208,7 @@ class AgentCompactionTest {
                 compaction = compactionSettings
             )
         ),
-        models = models
+        modelRuntime = ModelRuntime(models)
     )
 
     @Test
@@ -309,7 +309,7 @@ class AgentCompactionTest {
             settingsManager = SettingsManager.inMemory(
                 Settings(retry = RetrySettings(enabled = false))
             ),
-            models = models
+            modelRuntime = ModelRuntime(models)
         )
 
         val events = collectEvents(agent)
@@ -650,7 +650,7 @@ class AgentCompactionTest {
                     )
                 )
             ),
-            models = models
+            modelRuntime = ModelRuntime(models)
         )
 
         session.prompt("continue")
@@ -774,7 +774,7 @@ class AgentCompactionTest {
                     )
                 )
             ),
-            models = models
+            modelRuntime = ModelRuntime(models)
         )
 
         val events = collectEvents(session)
@@ -828,7 +828,7 @@ class AgentCompactionTest {
             settingsManager = SettingsManager.inMemory(
                 Settings(retry = RetrySettings(enabled = false))
             ),
-            models = models
+            modelRuntime = ModelRuntime(models)
         )
         resumed.prompt("next")
         val reloadedRequest = resumedStreams.seenContexts.single()
@@ -976,7 +976,7 @@ class AgentCompactionTest {
             settingsManager = SettingsManager.inMemory(
                 Settings(retry = RetrySettings(enabled = false))
             ),
-            models = models
+            modelRuntime = ModelRuntime(models)
         )
 
         val events = mutableListOf<AgentEvent>()
