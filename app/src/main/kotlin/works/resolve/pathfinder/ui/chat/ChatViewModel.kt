@@ -120,7 +120,6 @@ class ChatViewModel(
         authService,
         settingsStore::deviceId,
         loginProcessGuard,
-        ::onCredentialStored,
         ::onProviderAvailabilityChanged,
         ::setError
     )
@@ -322,17 +321,8 @@ class ChatViewModel(
     fun removeProviderCredential(providerId: String) =
         providerCredentials.removeCredential(providerId)
 
-    /** Re-reads credentials and recomputes the derived provider/model surfaces. */
     fun refreshProviderStatus() {
-        viewModelScope.launch {
-            try {
-                refreshCredentialSurfaces()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                setError(UiString(R.string.error_credential_save), e)
-            }
-        }
+        viewModelScope.launch { providerCredentials.refresh() }
     }
 
     /**
@@ -541,12 +531,11 @@ class ChatViewModel(
         try {
             val appSettings = settingsStore.currentSettings()
             val runtime = settingsManager.getSettings()
-            refreshCredentialSurfaces()
+            searchProviders.refresh()
+            providerCredentials.refresh()
 
             // Removing the last credential must not hide an already running conversation.
-            if (conversations.current == null &&
-                providerCredentials.state.value.modelOptions.isEmpty()
-            ) {
+            if (conversations.current == null && !providerCredentials.state.value.canStartChat) {
                 _uiState.update {
                     it.copy(
                         status = ChatStatus.NeedsConfiguration,
@@ -590,6 +579,25 @@ class ChatViewModel(
         } catch (e: IOException) {
             setError(UiString(R.string.error_init), e)
             _uiState.update { it.copy(status = ChatStatus.Failed) }
+        }
+    }
+
+    private fun onProviderAvailabilityChanged() {
+        modelSettings.projectSettings()
+        if (_uiState.value.status != ChatStatus.NeedsConfiguration ||
+            !providerCredentials.state.value.canStartChat
+        ) {
+            return
+        }
+
+        // A retry or deletion can restore access just as a new sign-in can.
+        _uiState.update { it.copy(status = ChatStatus.Loading) }
+        viewModelScope.launch {
+            val resumed = adopt(R.string.error_session_create) {
+                conversations.resume(settingsStore.currentSettings().activeSessionId)
+            }
+            val status = if (resumed == null) ChatStatus.NeedsConfiguration else ChatStatus.Ready
+            _uiState.update { it.copy(status = status) }
         }
     }
 
@@ -816,31 +824,6 @@ class ChatViewModel(
         _uiState.update { it.copy(treeRows = treeRows(it.treeFilter)) }
     }
 
-    /**
-     * Shared post-login success path: refreshes every credential-derived
-     * surface — the provider flipping to configured is what closes the
-     * credential form — and, while still unconfigured, completes
-     * configuration with the resolved initial model and enters the chat
-     * directly.
-     */
-    private suspend fun onCredentialStored() {
-        refreshCredentialSurfaces()
-        if (_uiState.value.status == ChatStatus.NeedsConfiguration &&
-            providerCredentials.state.value.modelOptions.isNotEmpty()
-        ) {
-            adopt(R.string.error_session_create) {
-                conversations.resume(settingsStore.currentSettings().activeSessionId)
-            } ?: return
-            _uiState.update {
-                it.copy(
-                    status = ChatStatus.Ready,
-                    startKey = ChatNavKey,
-                    navigationEpoch = it.navigationEpoch + 1
-                )
-            }
-        }
-    }
-
     // ---- app foreground tracking (Android platform glue for OAuth gating) ----
 
     /** Whether the app's activity is currently resumed. */
@@ -851,22 +834,6 @@ class ChatViewModel(
 
     /** Forwarded from MainActivity.onPause. */
     fun onAppBackgrounded() = appForegroundGate.onAppBackgrounded()
-
-    /**
-     * Search status first: a provider read failure must not leave it
-     * stale, and it must be fresh before any agent creation follows.
-     * Search credentials never contribute to the LLM first-run
-     * configuration — `search_`-namespaced keys are not catalog
-     * provider credentials.
-     */
-    private suspend fun refreshCredentialSurfaces() {
-        searchProviders.refresh()
-        providerCredentials.refresh()
-    }
-
-    private fun onProviderAvailabilityChanged() {
-        modelSettings.projectSettings()
-    }
 
     // ---- helpers ----
 

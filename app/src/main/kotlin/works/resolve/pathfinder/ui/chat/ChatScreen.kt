@@ -315,7 +315,11 @@ fun ChatScreen(
         if (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
     }
     val chatRoot = backStack.lastOrNull() == ChatNavKey && uiState.status == ChatStatus.Ready
-    val openProviders: () -> Unit = { backStack.add(ProvidersNavKey) }
+    val openProviders: () -> Unit = {
+        // Reconcile on entry, not when returning from editing a single provider.
+        onRefreshProviderStatus()
+        backStack.add(ProvidersNavKey)
+    }
 
     // Dismissal returns to the current chat. A drawer action can target a different
     // session, which may finish loading before or after the drawer closes.
@@ -490,7 +494,6 @@ fun ChatScreen(
             ) {
                 ProvidersContent(
                     providerOptions = uiState.providerOptions,
-                    onRefresh = onRefreshProviderStatus,
                     onOpenProvider = { backStack.add(ProviderAuthNavKey(it)) }
                 )
             }
@@ -537,6 +540,7 @@ fun ChatScreen(
                 ProviderAuthScreen(
                     provider = option,
                     methods = authMethods(key.providerId),
+                    onRetry = onRefreshProviderStatus,
                     modelOptions = uiState.modelOptions,
                     scopedModelKeys = uiState.scopedModelKeys,
                     onToggleModelScope = onToggleModelScope,
@@ -557,9 +561,11 @@ fun ChatScreen(
                 onBack = popBackStack,
                 onRemove = onRemoveProviderCredential
             ) { option ->
-                // Keep typed input until the save succeeds, including on retry.
-                LaunchedEffect(option.configured) {
-                    if (option.configured && backStack.lastOrNull() == key) {
+                // A failed write keeps the form. A failed read after a committed
+                // write goes back to the provider's recovery actions.
+                val finished = option.configured || option.statusUnavailable
+                LaunchedEffect(finished) {
+                    if (finished && backStack.lastOrNull() == key) {
                         popBackStack()
                     }
                 }

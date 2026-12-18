@@ -69,10 +69,8 @@ import works.resolve.pathfinder.ui.openInCustomTab
 @Composable
 internal fun ProvidersContent(
     providerOptions: List<ProviderOption>,
-    onRefresh: () -> Unit,
     onOpenProvider: (providerId: String) -> Unit
 ) {
-    LaunchedEffect(Unit) { onRefresh() }
     ProviderListContent(
         providerOptions = providerOptions,
         searchHint = stringResource(R.string.provider_search_hint),
@@ -137,6 +135,11 @@ private fun ProviderListContent(
         } else {
             LazyColumn {
                 items(filtered, key = ProviderOption::id) { option ->
+                    val status = when {
+                        option.statusUnavailable -> R.string.provider_status_unavailable
+                        option.configured -> R.string.provider_status_configured
+                        else -> R.string.provider_status_unconfigured
+                    }
                     ListItem(
                         headlineContent = { Text(option.name) },
                         supportingContent = { Text(option.id) },
@@ -154,13 +157,7 @@ private fun ProviderListContent(
                         trailingContent = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = stringResource(
-                                        if (option.configured) {
-                                            R.string.provider_status_configured
-                                        } else {
-                                            R.string.provider_status_unconfigured
-                                        }
-                                    ),
+                                    text = stringResource(status),
                                     color = if (option.configured) {
                                         MaterialTheme.colorScheme.secondary
                                     } else {
@@ -249,6 +246,7 @@ internal fun ProviderAuthContent(
 internal fun ProviderAuthScreen(
     provider: ProviderOption,
     methods: List<AuthMethodInfo>,
+    onRetry: () -> Unit,
     onOpenApiKeyForm: () -> Unit,
     onBeginLogin: (method: AuthMethodInfo) -> Unit,
     modelOptions: List<ModelOption> = emptyList(),
@@ -257,6 +255,18 @@ internal fun ProviderAuthScreen(
     onToggleModelScope: (providerId: String, modelId: String, checked: Boolean) -> Unit =
         { _, _, _ -> }
 ) {
+    if (provider.statusUnavailable) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(stringResource(R.string.provider_status_recovery))
+            Button(onClick = onRetry) { Text(stringResource(R.string.action_retry)) }
+        }
+        return
+    }
+
     if (provider.configured) {
         StoredProviderContent(
             provider = provider,

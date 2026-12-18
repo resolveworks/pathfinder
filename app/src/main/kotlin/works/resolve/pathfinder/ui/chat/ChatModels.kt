@@ -127,8 +127,9 @@ data class ProviderOption(
     val configured: Boolean,
     /** Stored model credential, even when incomplete or missing its OAuth handler. */
     val authType: AuthType? = null,
-    /** Search settings (including the SearXNG URL) have no model credential type. */
-    val canRemove: Boolean = authType != null
+    /** Unknown is not signed out: allow explicit deletion without decoding the credential. */
+    val statusUnavailable: Boolean = false,
+    val canRemove: Boolean = authType != null || statusUnavailable
 )
 
 /** Display labels only: runtime models can carry request headers that must not enter UI state. */
@@ -180,7 +181,7 @@ data class ChatUiState(
     val startKey: NavKey = ChatNavKey,
     /** Monotonic reset signal: any change tells the UI to rebuild the stack to [startKey]. */
     val navigationEpoch: Long = 0,
-    /** All catalog providers with live auth status, name-sorted. */
+    /** All catalog providers with live auth status, unreadable sign-ins first. */
     val providerOptions: List<ProviderOption> = emptyList(),
     /** All catalog search providers with live auth status, name-sorted. */
     val searchProviderOptions: List<ProviderOption> = emptyList(),

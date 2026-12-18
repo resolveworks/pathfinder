@@ -2,6 +2,7 @@ package works.resolve.pathfinder.data.credentials
 
 import java.io.File
 import java.io.IOException
+import java.security.KeyStoreException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -141,6 +142,26 @@ class EncryptedCredentialStoreTest {
         assertNull(store.read("openai"))
         assertTrue(!File(dir, "openai.bin").exists())
         store.delete("openai")
+    }
+
+    @Test
+    fun `forgetting an unreadable credential does not require the key or valid data`() = runTest {
+        val dir = createTempDirectory()
+        writeRaw(dir, "zai", "{bad}")
+        val store = newStore(dir)
+        assertFailsWith<CredentialFormatException> { store.read("zai") }
+        store.delete("zai")
+        assertNull(store.read("zai"))
+
+        store.modify("openai") { ApiKeyCredential("key") }
+        val unavailable = EncryptedCredentialStore(
+            dir,
+            encrypt = { error("keystore failure") },
+            decrypt = { throw KeyStoreException() }
+        )
+        assertFailsWith<KeyStoreException> { unavailable.read("openai") }
+        unavailable.delete("openai")
+        assertNull(store.read("openai"))
     }
 
     @Test

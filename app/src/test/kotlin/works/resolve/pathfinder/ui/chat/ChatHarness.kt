@@ -109,13 +109,13 @@ internal val testModel = Model(
 internal class FakeCredentialStore : CredentialStore {
     val creds = mutableMapOf<String, Credential>()
     var failWrites = false
-    var beforeRead: (suspend () -> Unit)? = null
+    var beforeRead: (suspend (String) -> Unit)? = null
     var beforeCommit: (suspend () -> Unit)? = null
     private fun check() {
         if (failWrites) throw java.io.IOException("credential store failed")
     }
     override suspend fun read(providerId: String): Credential? {
-        beforeRead?.invoke()
+        beforeRead?.invoke(providerId)
         check()
         return creds[providerId]
     }

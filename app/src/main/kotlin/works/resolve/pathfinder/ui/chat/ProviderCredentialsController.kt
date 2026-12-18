@@ -5,7 +5,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import works.resolve.pathfinder.LoginProcessGuard
 import works.resolve.pathfinder.R
@@ -32,8 +31,6 @@ internal class ProviderCredentialsController(
     private val authService: ProviderAuthService,
     private val getDeviceId: suspend () -> String,
     private val loginProcessGuard: LoginProcessGuard,
-    /** Shared post-login success path in the ViewModel (refreshes, then completes first-run configuration). */
-    private val onCredentialStored: suspend () -> Unit,
     private val onAvailabilityChanged: () -> Unit,
     private val onError: (message: UiString, cause: Throwable?) -> Unit
 ) {
@@ -43,7 +40,12 @@ internal class ProviderCredentialsController(
     data class State(
         val providerOptions: List<ProviderOption> = emptyList(),
         val modelOptions: List<ModelOption> = emptyList()
-    )
+    ) {
+        // Session restoration may choose a different provider when auth is missing.
+        // Don't make that choice on the basis of a failed credential read.
+        val canStartChat: Boolean
+            get() = modelOptions.isNotEmpty() && providerOptions.none { it.statusUnavailable }
+    }
 
     private val _state = MutableStateFlow(State())
 
@@ -80,7 +82,7 @@ internal class ProviderCredentialsController(
             loginBusy = false
             loginProcessGuard.setActive(false)
         }
-        scope.launch { onCredentialStored() }
+        scope.launch { refresh() }
     }
 
     /**
@@ -132,7 +134,7 @@ internal class ProviderCredentialsController(
                 onError(UiString(R.string.error_credential_save), e)
                 return@launch
             }
-            onCredentialStored()
+            refresh()
         }
     }
 
@@ -149,50 +151,37 @@ internal class ProviderCredentialsController(
         }
     }
 
-    /**
-     * Recomputes every credential-derived surface (provider rows, model
-     * options). [ChatUiState.selectedModel] is not derived here: it follows
-     * the bound agent's state, the same source the next prompt uses.
-     */
     suspend fun refresh() {
         val available = mutableListOf<Model>()
-        val providerOptions = try {
-            catalog.providers.map { provider ->
-                val status = authService.availability(provider.id)
-                available += status.availableModels
-                ProviderOption(
-                    id = provider.id,
-                    name = provider.name,
-                    configured = status.configured,
-                    authType = when (status.storedType) {
-                        CredentialType.API_KEY -> AuthType.API_KEY
-                        CredentialType.OAUTH -> AuthType.OAUTH
-                        null -> null
-                    }
-                )
+        val modelOptions = mutableListOf<ModelOption>()
+        val providerOptions = catalog.providers.map { provider ->
+            val status = try {
+                authService.availability(provider.id)
+            } catch (e: ModelsError) {
+                onError(UiString(R.string.error_provider_status), e)
+                null
             }
-        } catch (e: ModelsError) {
-            onError(UiString(R.string.error_provider_status), e)
-            return
-        }
-        availableModels = available
-        val providerNames = catalog.providers.associate { it.id to it.name }
-        val modelOptions = available
-            .map { model ->
-                ModelOption(
-                    providerId = model.provider,
-                    providerName = providerNames.getValue(model.provider),
-                    modelId = model.id,
-                    name = model.name
-                )
+            for (model in status?.availableModels.orEmpty()) {
+                available += model
+                modelOptions += ModelOption(provider.id, provider.name, model.id, model.name)
             }
-            .sortedWith(compareBy({ it.providerName }, { it.name }))
-        _state.update {
-            it.copy(
-                providerOptions = providerOptions.sortedBy { it.name },
-                modelOptions = modelOptions
+            ProviderOption(
+                id = provider.id,
+                name = provider.name,
+                configured = status?.configured == true,
+                statusUnavailable = status == null,
+                authType = when (status?.storedType) {
+                    CredentialType.API_KEY -> AuthType.API_KEY
+                    CredentialType.OAUTH -> AuthType.OAUTH
+                    null -> null
+                }
             )
         }
+        availableModels = available
+        _state.value = State(
+            providerOptions.sortedWith(compareBy({ !it.statusUnavailable }, { it.name })),
+            modelOptions.sortedWith(compareBy({ it.providerName }, { it.name }))
+        )
         onAvailabilityChanged()
     }
 

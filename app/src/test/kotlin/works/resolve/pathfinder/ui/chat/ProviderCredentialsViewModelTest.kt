@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import java.io.File
+import java.io.IOException
+import java.security.KeyStoreException
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
@@ -97,6 +99,7 @@ import works.resolve.pathfinder.codingagent.core.SessionErrorCode
 import works.resolve.pathfinder.codingagent.core.SessionInfo
 import works.resolve.pathfinder.codingagent.core.SessionManager
 import works.resolve.pathfinder.codingagent.core.ThinkingLevelEntry
+import works.resolve.pathfinder.data.credentials.CredentialFormatException
 import works.resolve.pathfinder.data.settings.SettingsRepository
 import works.resolve.pathfinder.runtime.AgentFactory
 import works.resolve.pathfinder.runtime.NativeAgentFactory
@@ -718,6 +721,80 @@ internal class ProviderCredentialsViewModelTest : ChatHarnessTest() {
             assertEquals(R.string.error_provider_status, state.error?.res)
 
             vm.closeForTest()
+        }
+
+    @Test
+    fun retryAfterKeystoreFailureResumesWithoutAnotherLogin() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+            h.credentials.beforeRead = { id ->
+                if (id == "zai") throw KeyStoreException("sensitive detail")
+            }
+            val vm = h.newViewModel()
+            val failed = vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
+            val row = failed.providerOptions.single { it.id == "zai" }
+            assertTrue(row.statusUnavailable)
+            assertTrue(row.canRemove)
+            assertFalse(row.configured)
+            assertFalse(failed.toString().contains("sensitive detail"))
+            assertTrue(failed.providerOptions.any { !it.configured && !it.statusUnavailable })
+            vm.dismissError()
+
+            h.credentials.beforeRead = null
+            vm.refreshProviderStatus()
+            val ready = vm.awaitState { it.status == ChatStatus.Ready }
+            assertEquals(ChatNavKey, ready.startKey)
+            assertEquals("zai", ready.selectedModel?.providerId)
+            assertTrue(ready.providerOptions.single { it.id == "zai" }.configured)
+            assertNull(ready.error)
+            assertEquals("stored-key", h.storedApiKey("zai"))
+        }
+
+    @Test
+    fun unreadableCredentialCanBeForgottenWithoutLosingOtherAccounts() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            h.credentials.creds["zai"] = ApiKeyCredential("stored-key")
+            h.credentials.creds["openai"] = ApiKeyCredential("broken")
+            h.credentials.beforeRead = { id ->
+                if (id == "openai" && id in h.credentials.creds) {
+                    throw CredentialFormatException("malformed")
+                }
+            }
+            val vm = h.newViewModel()
+            val failed = vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
+            assertEquals(R.string.error_provider_status, failed.error?.res)
+            assertTrue(failed.providerOptions.single { it.id == "openai" }.canRemove)
+            assertTrue(failed.modelOptions.any { it.providerId == "zai" })
+            assertTrue(failed.modelOptions.none { it.providerId == "openai" })
+            assertTrue("openai" in h.credentials.creds)
+            vm.dismissError()
+
+            vm.removeProviderCredential("openai")
+            val ready = vm.awaitState { it.status == ChatStatus.Ready }
+            assertFalse(ready.providerOptions.single { it.id == "openai" }.canRemove)
+            assertEquals(setOf("zai"), h.credentials.creds.keys)
+            assertEquals("zai", ready.selectedModel?.providerId)
+        }
+
+    @Test
+    fun failedStatusCheckAfterSaveAllowsRetryWithoutReplacingTheKey() =
+        runTest(mainDispatcherRule.scheduler) {
+            val h = harness()
+            val vm = h.newViewModel()
+            vm.awaitState { it.status == ChatStatus.NeedsConfiguration }
+            h.credentials.beforeRead = { throw IOException("unavailable") }
+            vm.saveProviderCredential("zai", "saved", emptyMap())
+            val failed = vm.awaitState { it.providerOptions.any { p -> p.statusUnavailable } }
+            assertEquals(R.string.error_provider_status, failed.error?.res)
+            assertEquals("saved", h.storedApiKey("zai"))
+            vm.dismissError()
+
+            h.credentials.beforeRead = null
+            h.credentials.beforeCommit = { error("must not save again") }
+            vm.refreshProviderStatus()
+            vm.awaitState { it.status == ChatStatus.Ready }
         }
 
     @Test

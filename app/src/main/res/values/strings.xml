@@ -39,6 +39,9 @@
     <string name="error_search_status">Could not read the search provider status</string>
     <string name="provider_search_hint">Search providers</string>
     <string name="no_matching_providers">No matching providers</string>
+    <string name="provider_status_unavailable">unavailable</string>
+    <string name="provider_status_recovery">Could not read the saved sign-in. Try again, or forget this provider to remove its credential from this device.</string>
+    <string name="action_retry">Try again</string>
     <string name="provider_status_configured">configured</string>
     <string name="provider_status_unconfigured">unconfigured</string>
     <string name="action_remove_provider">Forget provider</string>
