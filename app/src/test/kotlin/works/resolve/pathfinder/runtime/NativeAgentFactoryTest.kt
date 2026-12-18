@@ -441,55 +441,58 @@ class NativeAgentFactoryTest {
     }
 
     @Test
-    fun `effective base URL defaults from the model, not the provider`() {
-        runBlocking {
-            // pi invariant: the request base URL defaults from model.baseUrl.
-            val modelBaseUrlModel = Model(
-                id = "m",
-                name = "M",
-                api = "openai-completions",
-                provider = "multi",
-                baseUrl = "https://model.test/v1"
-            )
-            val catalog = ProviderCatalog(
-                listOf(
-                    CatalogProvider(
-                        id = "multi",
-                        name = "Multi",
-                        baseUrl = "https://provider.test/v1",
-                        auth = works.resolve.pathfinder.ai.providers.ProviderAuth(
-                            prompts = listOf(
-                                works.resolve.pathfinder.ai.providers.AuthPrompt(
-                                    "MULTI_API_KEY",
-                                    "API key"
-                                )
-                            )
-                        ),
-                        models = listOf(modelBaseUrlModel)
-                    )
+    fun `startup and live switching preserve model base URLs`() = runBlocking {
+        val firstModel = Model(
+            id = "first",
+            name = "First",
+            api = "openai-completions",
+            provider = "multi",
+            baseUrl = "https://model.test/v1/"
+        )
+        val secondModel = firstModel.copy(
+            id = "second",
+            name = "Second",
+            baseUrl = "https://model.test/v2/"
+        )
+        val entry = CatalogProvider(
+            id = "multi",
+            name = "Multi",
+            baseUrl = "https://provider.test/v1",
+            auth = works.resolve.pathfinder.ai.providers.ProviderAuth(
+                prompts = listOf(
+                    works.resolve.pathfinder.ai.providers.AuthPrompt("MULTI_API_KEY", "API key")
                 )
+            ),
+            models = listOf(firstModel, secondModel)
+        )
+        val transport = RecordingTransport()
+        val factory = NativeAgentFactory(
+            FakeCredentialStore(ApiKeyCredential("k")),
+            ProviderCatalog(listOf(entry)),
+            transport,
+            webSocketSessions = codexWebSocketSessions,
+            settingsManager = SettingsManager.inMemory(
+                settings(firstModel.provider, firstModel.id).copy(compaction = compactOff)
             )
-            val transport = RecordingTransport()
-            val agent = NativeAgentFactory(
-                FakeCredentialStore(ApiKeyCredential("k")),
-                catalog,
-                transport,
-                webSocketSessions = codexWebSocketSessions,
-                settingsManager = runBlocking {
-                    SettingsManager.inMemory(
-                        Settings(
-                            defaultProvider = "multi",
-                            defaultModel = "m",
-                            compaction = compactOff
-                        )
-                    )
-                }
-            )
-                .create(session()).session
-
+        )
+        val agent = factory.create(session()).session
+        try {
+            assertEquals(firstModel.baseUrl, agent.model.baseUrl)
             agent.prompt("ping")
 
-            assertEquals("https://model.test/v1/chat/completions", transport.requests.single().url)
+            agent.setModel(factory.resolveModel(secondModel.provider, secondModel.id))
+            assertEquals(secondModel.baseUrl, agent.model.baseUrl)
+            agent.prompt("pong")
+
+            assertEquals(
+                listOf(
+                    "https://model.test/v1/chat/completions",
+                    "https://model.test/v2/chat/completions"
+                ),
+                transport.requests.map { it.url }
+            )
+        } finally {
+            agent.dispose()
         }
     }
 
@@ -619,22 +622,35 @@ class NativeAgentFactoryTest {
     }
 
     @Test
-    fun `resolveModel validates and normalizes a catalog model for switching`() {
-        val factory =
-            NativeAgentFactory(
-                FakeCredentialStore(ApiKeyCredential("k")),
-                catalog,
-                RecordingTransport(),
-                webSocketSessions = codexWebSocketSessions,
-                settingsManager = runBlocking { SettingsManager.inMemory() }
-            )
-        val resolved = factory.resolveModel("github-copilot", "gpt-4.1")
-        assertEquals("gpt-4.1", resolved.id)
-        assertEquals("github-copilot", resolved.provider)
-        assertEquals("https://api.individual.githubcopilot.com", resolved.baseUrl)
-
-        assertFailsWith<IllegalArgumentException> { factory.resolveModel("nope", "gpt-4.1") }
-        assertFailsWith<IllegalArgumentException> { factory.resolveModel("zai", "gpt-4.1") }
+    fun `resolveModel rejects unknown providers and models and unsupported APIs`() = runBlocking {
+        val model = Model("m", "M", "unsupported-api", "provider", "https://example.test")
+        val entry =
+            CatalogProvider(model.provider, "Provider", model.baseUrl, models = listOf(model))
+        val factory = NativeAgentFactory(
+            FakeCredentialStore(),
+            ProviderCatalog(listOf(entry)),
+            RecordingTransport(),
+            webSocketSessions = codexWebSocketSessions,
+            settingsManager = SettingsManager.inMemory()
+        )
+        assertEquals(
+            "Unsupported provider: unknown",
+            assertFailsWith<IllegalArgumentException> {
+                factory.resolveModel("unknown", "m")
+            }.message
+        )
+        assertEquals(
+            "Unknown model 'unknown' for provider 'provider'",
+            assertFailsWith<IllegalArgumentException> {
+                factory.resolveModel("provider", "unknown")
+            }.message
+        )
+        assertEquals(
+            "Unsupported API 'unsupported-api' for provider 'provider' (model 'm')",
+            assertFailsWith<IllegalArgumentException> {
+                factory.resolveModel("provider", "m")
+            }.message
+        )
     }
 
     @Test

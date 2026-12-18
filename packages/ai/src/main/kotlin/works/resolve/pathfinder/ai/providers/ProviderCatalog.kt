@@ -220,19 +220,6 @@ class ProviderCatalog(val providers: List<CatalogProvider>) {
     }
 }
 
-/**
- * Deliberate divergence from pi, which never normalizes base URLs (only
- * pi-messages.ts strips trailing slashes at join time): Pathfinder normalizes
- * once here, and NativeAgentFactory applies it before requests are built.
- */
-fun normalizeBaseUrl(url: String): String {
-    val effective = url.trim().trimEnd('/')
-    if (effective.isEmpty()) {
-        throw IllegalArgumentException("baseUrl must not be blank")
-    }
-    return effective
-}
-
 @Serializable
 private data class CatalogDto(
     val piRevision: String? = null,

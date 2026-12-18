@@ -17,7 +17,6 @@ import works.resolve.pathfinder.ai.auth.CatalogProviderAuth
 import works.resolve.pathfinder.ai.auth.CredentialStore
 import works.resolve.pathfinder.ai.auth.NoopAuthContext
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
-import works.resolve.pathfinder.ai.providers.normalizeBaseUrl
 import works.resolve.pathfinder.ai.transport.HttpStreamingTransport
 import works.resolve.pathfinder.ai.transport.WebSocketStreamingTransport
 import works.resolve.pathfinder.ai.utils.ProviderRetry
@@ -141,9 +140,8 @@ class NativeAgentFactory(
             ?.let { resolvePickerModelScope(it, catalog, models.getAvailable()) }
 
     /**
-     * Resolves a catalog provider/model pair to the effective request model,
-     * validating provider, model, and API support and stamping the normalized base URL. The seam for live
-     * switching: callers pass the result to [AgentSession.setModel].
+     * Validates catalog membership and API support before live switching via
+     * [AgentSession.setModel].
      */
     fun resolveModel(providerId: String, modelId: String): Model {
         val entry = catalog.getProvider(providerId)
@@ -153,7 +151,7 @@ class NativeAgentFactory(
         require(ChatApiRegistry.isSupported(model.api)) {
             "Unsupported API '${model.api}' for provider '$providerId' (model '$modelId')"
         }
-        return model.copy(baseUrl = normalizeBaseUrl(model.baseUrl))
+        return model
     }
 }
 

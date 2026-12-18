@@ -110,11 +110,7 @@ class OpenAiCodexOAuthRuntimeTest {
 
             val events = runBlocking {
                 models.stream(
-                    model.copy(
-                        baseUrl = works.resolve.pathfinder.ai.providers.normalizeBaseUrl(
-                            server.url("/backend-api").toString()
-                        )
-                    ),
+                    model.copy(baseUrl = server.url("/backend-api/").toString()),
                     Context(messages = listOf(UserMessage.ofText("hi")))
                 ).toList()
             }

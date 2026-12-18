@@ -58,9 +58,7 @@ class CatalogProviderIntegrationTest {
 
             val events = runBlocking {
                 models.stream(
-                    TestCatalogs.GLM_4_7.copy(
-                        baseUrl = normalizeBaseUrl(server.url("/v4").toString())
-                    ),
+                    TestCatalogs.GLM_4_7.copy(baseUrl = server.url("/v4/").toString()),
                     Context(messages = listOf(UserMessage.ofText("hi")))
                 ).toList()
             }
