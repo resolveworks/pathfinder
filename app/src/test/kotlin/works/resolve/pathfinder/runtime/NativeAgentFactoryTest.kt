@@ -573,10 +573,6 @@ class NativeAgentFactoryTest {
                         baseUrl = "https://openrouter.test/api/v1",
                         auth = works.resolve.pathfinder.ai.providers.ProviderAuth(
                             label = "OpenRouter API key",
-                            oauth = works.resolve.pathfinder.ai.providers.ProviderOAuth(
-                                name = "OpenRouter OAuth",
-                                loginLabel = "Sign in with OpenRouter"
-                            ),
                             prompts = listOf(
                                 works.resolve.pathfinder.ai.providers.AuthPrompt(
                                     "OPENROUTER_API_KEY",

@@ -64,7 +64,7 @@ interface CatalogAuthRegistry {
     fun oauthAuth(provider: CatalogProvider): OAuthAuth?
 
     companion object {
-        /** No OAuth flows registered: every catalog provider is API-key-only. */
+        /** No OAuth flows registered. */
         val EMPTY: CatalogAuthRegistry = object : CatalogAuthRegistry {
             override fun oauthAuth(provider: CatalogProvider): OAuthAuth? = null
         }

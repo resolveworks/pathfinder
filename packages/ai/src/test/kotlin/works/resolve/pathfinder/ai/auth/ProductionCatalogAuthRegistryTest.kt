@@ -2,7 +2,6 @@ package works.resolve.pathfinder.ai.auth
 
 import java.io.File
 import kotlin.test.Test
-import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -11,22 +10,19 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import works.resolve.pathfinder.ai.Models
-import works.resolve.pathfinder.ai.auth.CatalogProviderAuth
-import works.resolve.pathfinder.ai.auth.oauth.AnthropicOAuthAuth
+import works.resolve.pathfinder.ai.Provider
 import works.resolve.pathfinder.ai.auth.oauth.AppForegroundGate
 import works.resolve.pathfinder.ai.auth.oauth.GitHubCopilotOAuthAuth
-import works.resolve.pathfinder.ai.auth.oauth.KimiCodingOAuthAuth
 import works.resolve.pathfinder.ai.auth.oauth.OAuthHttpClient
 import works.resolve.pathfinder.ai.auth.oauth.OAuthHttpRequest
 import works.resolve.pathfinder.ai.auth.oauth.OAuthHttpResponse
-import works.resolve.pathfinder.ai.auth.oauth.OpenAiChatGPTOAuth
-import works.resolve.pathfinder.ai.auth.oauth.OpenAiCodexOAuthAuth
-import works.resolve.pathfinder.ai.auth.oauth.OpenRouterOAuthAuth
-import works.resolve.pathfinder.ai.auth.oauth.XaiOAuthAuth
-import works.resolve.pathfinder.ai.providers.CatalogProvider
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
 
 class ProductionCatalogAuthRegistryTest {
+
+    private val catalog = ProviderCatalog.parse(
+        File("src/main/assets/models-catalog.json").readText()
+    )
 
     @Test
     fun `interactive login still waits for foreground before contacting the provider`() =
@@ -43,93 +39,65 @@ class ProductionCatalogAuthRegistryTest {
                 override suspend fun notify(event: AuthEvent) = error("unexpected event")
             }
             val login = launch(start = CoroutineStart.UNDISPATCHED) {
-                registry.oauthAuth(provider("kimi-coding"))!!.login(interaction)
+                registry.oauthAuth(catalog.getProvider("kimi-coding")!!)!!.login(interaction)
             }
             assertTrue(login.isActive)
             login.cancelAndJoin()
         }
 
     @Test
-    fun `production registry exposes only the implemented OAuth flows`() {
-        assertIs<AnthropicOAuthAuth>(
-            ProductionCatalogAuthRegistry().oauthAuth(provider("anthropic"))
-        )
-        assertIs<OpenRouterOAuthAuth>(
-            ProductionCatalogAuthRegistry().oauthAuth(provider("openrouter"))
-        )
-        assertIs<KimiCodingOAuthAuth>(
-            ProductionCatalogAuthRegistry().oauthAuth(provider("kimi-coding"))
-        )
-        assertIs<XaiOAuthAuth>(ProductionCatalogAuthRegistry().oauthAuth(provider("xai")))
-        assertIs<OpenAiCodexOAuthAuth>(
-            ProductionCatalogAuthRegistry().oauthAuth(provider("openai-codex"))
-        )
-        assertIs<OpenAiChatGPTOAuth>(
-            ProductionCatalogAuthRegistry().oauthAuth(provider("openai"))
-        )
-
-        val copilot = assertIs<GitHubCopilotOAuthAuth>(
-            ProductionCatalogAuthRegistry().oauthAuth(
-                provider("github-copilot", listOf(model("gpt-4.1"), model("claude-sonnet-5")))
+    fun `shipped providers offer the registered login methods`() {
+        val registry = ProductionCatalogAuthRegistry()
+        val service = ProviderAuthService(
+            Models(
+                catalog.providers.map { entry ->
+                    Provider(
+                        id = entry.id,
+                        name = entry.name,
+                        baseUrl = entry.baseUrl,
+                        auth = CatalogProviderAuth(entry, registry),
+                        models = entry.models,
+                        apis = emptyMap()
+                    )
+                }
             )
         )
-        assertEquals(setOf("gpt-4.1", "claude-sonnet-5"), copilot.knownModelIdsForTest())
+        val expectedOAuth = mapOf(
+            "anthropic" to AuthMethodInfo(AuthType.OAUTH, "Anthropic (Claude Pro/Max)", true),
+            "github-copilot" to AuthMethodInfo(AuthType.OAUTH, "GitHub Copilot", true),
+            "kimi-coding" to AuthMethodInfo(AuthType.OAUTH, "Sign in with Kimi Code", true),
+            "openai" to AuthMethodInfo(AuthType.OAUTH, "Sign in with ChatGPT", true),
+            "openai-codex" to AuthMethodInfo(AuthType.OAUTH, "OpenAI (ChatGPT Plus/Pro)", true),
+            "openrouter" to AuthMethodInfo(AuthType.OAUTH, "Sign in with OpenRouter", false),
+            "xai" to AuthMethodInfo(AuthType.OAUTH, "Sign in with SuperGrok or X Premium", true)
+        )
+        val methodsByProvider = catalog.providers.associate { it.id to service.authMethods(it.id) }
+        assertEquals(
+            expectedOAuth.keys,
+            methodsByProvider.filterValues { methods ->
+                methods.any { it.type == AuthType.OAUTH }
+            }.keys
+        )
+        for (entry in catalog.providers) {
+            val apiKey = if (entry.id == "openai-codex") {
+                null
+            } else {
+                AuthMethodInfo(AuthType.API_KEY, checkNotNull(entry.auth.label), false)
+            }
+            assertEquals(
+                listOfNotNull(apiKey, expectedOAuth[entry.id]),
+                methodsByProvider.getValue(entry.id),
+                entry.id
+            )
+        }
     }
 
     @Test
-    fun `generated catalog copilot entry projects API key and OAuth login methods`() {
-        val catalog = ProviderCatalog.parse(File("src/main/assets/models-catalog.json").readText())
-        val copilot =
-            assertIs<GitHubCopilotOAuthAuth>(
-                ProductionCatalogAuthRegistry().oauthAuth(catalog.getProvider("github-copilot")!!)
-            )
-        assertEquals(
-            catalog.getProvider("github-copilot")!!.models.map { it.id }.toSet(),
-            copilot.knownModelIdsForTest()
+    fun `Copilot OAuth receives all shipped model ids for policy enablement`() {
+        val entry = catalog.getProvider("github-copilot")!!
+        val copilot = assertIs<GitHubCopilotOAuthAuth>(
+            ProductionCatalogAuthRegistry().oauthAuth(entry)
         )
-
-        val copilotEntry = catalog.getProvider("github-copilot")!!
-        val service =
-            ProviderAuthService(
-                Models(
-                    listOf(
-                        works.resolve.pathfinder.ai.Provider(
-                            id = copilotEntry.id,
-                            name = copilotEntry.name,
-                            baseUrl = copilotEntry.baseUrl,
-                            auth = CatalogProviderAuth(
-                                copilotEntry,
-                                ProductionCatalogAuthRegistry()
-                            ),
-                            models = copilotEntry.models,
-                            apis = emptyMap()
-                        )
-                    )
-                )
-            )
-        val methods = service.authMethods("github-copilot")
-        assertEquals(2, methods.size)
-        assertContains(methods.map { it.type }, AuthType.API_KEY)
-        val oauthMethod = methods.single { it.type == AuthType.OAUTH }
-        assertEquals("GitHub Copilot", oauthMethod.label)
-        assertEquals(true, oauthMethod.isSubscription)
+        assertEquals(entry.models.map { it.id }.toSet(), copilot.knownModelIdsForTest())
     }
-
-    private fun model(id: String) = works.resolve.pathfinder.ai.Model(
-        id = id,
-        name = id,
-        api = "openai-completions",
-        provider = "github-copilot",
-        baseUrl = "https://example.invalid"
-    )
-
-    private fun provider(
-        id: String,
-        models: List<works.resolve.pathfinder.ai.Model> = emptyList()
-    ) = CatalogProvider(
-        id = id,
-        name = id,
-        baseUrl = "https://example.invalid",
-        models = models
-    )
 }

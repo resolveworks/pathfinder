@@ -20,7 +20,6 @@ import works.resolve.pathfinder.ai.providers.AuthPrompt as CatalogPrompt
 import works.resolve.pathfinder.ai.providers.CatalogProvider
 import works.resolve.pathfinder.ai.providers.ProviderAuth as CatalogProviderAuthMetadata
 import works.resolve.pathfinder.ai.providers.ProviderCatalog
-import works.resolve.pathfinder.ai.providers.ProviderOAuth
 
 class ProviderAuthServiceTest {
 
@@ -102,7 +101,7 @@ class ProviderAuthServiceTest {
         )
     }
 
-    private fun catalog(apiKey: Boolean = true, oauth: Boolean = false): ProviderCatalog {
+    private fun catalog(apiKey: Boolean = true): ProviderCatalog {
         val prompts = if (apiKey) {
             listOf(
                 CatalogPrompt("ACME_API_KEY", "Enter Acme API key", secret = true),
@@ -117,15 +116,6 @@ class ProviderAuthServiceTest {
             baseUrl = "https://api.acme.test",
             auth = CatalogProviderAuthMetadata(
                 label = "Acme API key",
-                oauth = if (oauth) {
-                    ProviderOAuth(
-                        "Acme (subscription)",
-                        loginLabel = "Sign in with Acme",
-                        isSubscription = true
-                    )
-                } else {
-                    null
-                },
                 prompts = prompts
             ),
             models = listOf(
@@ -175,81 +165,14 @@ class ProviderAuthServiceTest {
 
     @Test
     fun `lists api key method for api-key-only provider`() {
-        val methods = service(catalog(oauth = false)).authMethods("acme")
+        val methods = service(catalog()).authMethods("acme")
         assertEquals(listOf(AuthMethodInfo(AuthType.API_KEY, "Acme API key", false)), methods)
-    }
-
-    @Test
-    fun `production OpenRouter offers API key and account methods`() {
-        val provider = CatalogProvider(
-            id = "openrouter",
-            name = "OpenRouter",
-            baseUrl = "https://openrouter.ai/api/v1",
-            auth = CatalogProviderAuthMetadata(
-                label = "OpenRouter API key",
-                oauth = ProviderOAuth("OpenRouter OAuth", loginLabel = "Sign in with OpenRouter"),
-                prompts = listOf(CatalogPrompt("OPENROUTER_API_KEY", "Enter OpenRouter API key"))
-            ),
-            models = listOf(
-                Model(
-                    id = "test-model",
-                    name = "Test Model",
-                    api = "openai-completions",
-                    provider = "openrouter",
-                    baseUrl = "https://openrouter.ai/api/v1"
-                )
-            )
-        )
-        val methods = ProviderAuthService(
-            models(
-                ProviderCatalog(listOf(provider)),
-                registry = ProductionCatalogAuthRegistry()
-            )
-        ).authMethods("openrouter")
-
-        assertEquals(
-            listOf(
-                AuthMethodInfo(AuthType.API_KEY, "OpenRouter API key", false),
-                AuthMethodInfo(AuthType.OAUTH, "Sign in with OpenRouter", false)
-            ),
-            methods
-        )
-    }
-
-    @Test
-    fun `production Anthropic offers API key and Claude Pro Max account methods`() {
-        val provider = CatalogProvider(
-            id = "anthropic",
-            name = "Anthropic",
-            baseUrl = "https://api.anthropic.com",
-            auth = CatalogProviderAuthMetadata(
-                label = "Anthropic API key",
-                oauth = ProviderOAuth("Anthropic (Claude Pro/Max)", isSubscription = true),
-                prompts = listOf(CatalogPrompt("ANTHROPIC_API_KEY", "Enter Anthropic API key"))
-            ),
-            models = emptyList()
-        )
-        val methods = ProviderAuthService(
-            models(
-                ProviderCatalog(listOf(provider)),
-                registry = ProductionCatalogAuthRegistry()
-            )
-        ).authMethods("anthropic")
-
-        assertEquals(
-            listOf(
-                AuthMethodInfo(AuthType.API_KEY, "Anthropic API key", false),
-                // No loginLabel on the flow: falls back to its name (pi's default).
-                AuthMethodInfo(AuthType.OAUTH, "Anthropic (Claude Pro/Max)", true)
-            ),
-            methods
-        )
     }
 
     @Test
     fun `lists oauth method for oauth-only provider`() {
         val methods = service(
-            catalog(apiKey = false, oauth = true),
+            catalog(apiKey = false),
             oauth = FakeOAuthAuth(isSubscription = true)
         ).authMethods("acme")
         assertEquals(listOf(AuthMethodInfo(AuthType.OAUTH, "Acme (subscription)", true)), methods)
@@ -258,7 +181,7 @@ class ProviderAuthServiceTest {
     @Test
     fun `lists both methods with oauth loginLabel preferred`() {
         val methods = service(
-            catalog(apiKey = true, oauth = true),
+            catalog(),
             oauth = FakeOAuthAuth(
                 name = "Acme (subscription)",
                 loginLabel = "Sign in with Acme",
@@ -361,7 +284,7 @@ class ProviderAuthServiceTest {
     fun `oauth login persists the returned credential without touching prompts`() = runTest {
         val store = InMemoryCredentialStore()
         val interaction = FakeInteraction(mutableListOf())
-        service(catalog(apiKey = false, oauth = true), store, FakeOAuthAuth())
+        service(catalog(apiKey = false), store, FakeOAuthAuth())
             .login("acme", AuthType.OAUTH, interaction)
         assertEquals(oauthCredential(), store.read("acme"))
         assertTrue(interaction.prompts.isEmpty())
@@ -370,7 +293,7 @@ class ProviderAuthServiceTest {
     @Test
     fun `switching account to key replaces the credential type`() = runTest {
         val store = InMemoryCredentialStore()
-        val service = service(catalog(apiKey = true, oauth = true), store, FakeOAuthAuth())
+        val service = service(catalog(), store, FakeOAuthAuth())
         service.login("acme", AuthType.OAUTH, FakeInteraction(mutableListOf()))
         assertEquals(CredentialType.OAUTH, service.availability("acme").storedType)
         service.login("acme", AuthType.API_KEY, FakeInteraction(mutableListOf("sk-new", "acct")))
@@ -381,7 +304,7 @@ class ProviderAuthServiceTest {
 
     @Test
     fun `unsupported method throws auth error`() = runTest {
-        val service = service(catalog(apiKey = false, oauth = false))
+        val service = service(catalog(apiKey = false))
         try {
             service.login("acme", AuthType.OAUTH, FakeInteraction(mutableListOf()))
             fail("expected ModelsError")
@@ -390,7 +313,7 @@ class ProviderAuthServiceTest {
             assertEquals("Acme does not support oauth login", error.message)
         }
         // API key on an OAuth-only catalog entry: no prompts -> no handler.
-        val oauthOnly = service(catalog(apiKey = false, oauth = true), oauth = FakeOAuthAuth())
+        val oauthOnly = service(catalog(apiKey = false), oauth = FakeOAuthAuth())
         try {
             oauthOnly.login("acme", AuthType.API_KEY, FakeInteraction(mutableListOf("sk")))
             fail("expected ModelsError")
@@ -408,7 +331,7 @@ class ProviderAuthServiceTest {
             onLogin = { throw CancellationException("user cancelled") }
         )
         try {
-            service(catalog(apiKey = false, oauth = true), store, cancellingOAuth)
+            service(catalog(apiKey = false), store, cancellingOAuth)
                 .login("acme", AuthType.OAUTH, FakeInteraction(mutableListOf()))
             fail("expected CancellationException")
         } catch (_: CancellationException) {
@@ -422,7 +345,7 @@ class ProviderAuthServiceTest {
     @Test
     fun `cancelling login queued behind a refresh preserves the refreshed credential`() = runTest {
         val store = InMemoryCredentialStore()
-        val auth = service(catalog(oauth = true), store, FakeOAuthAuth())
+        val auth = service(catalog(), store, FakeOAuthAuth())
         val refreshed = oauthCredential().copy(refresh = "rotated")
         val release = CompletableDeferred<Unit>()
         launch(start = CoroutineStart.UNDISPATCHED) {
@@ -463,7 +386,7 @@ class ProviderAuthServiceTest {
         store.modify("acme") { ApiKeyCredential(key = "old") }
         val failingOAuth = FakeOAuthAuth(onLogin = { throw IllegalStateException("network down") })
         try {
-            service(catalog(apiKey = false, oauth = true), store, failingOAuth)
+            service(catalog(apiKey = false), store, failingOAuth)
                 .login("acme", AuthType.OAUTH, FakeInteraction(mutableListOf()))
             fail("expected IllegalStateException")
         } catch (error: IllegalStateException) {
@@ -525,7 +448,7 @@ class ProviderAuthServiceTest {
         val store = InMemoryCredentialStore()
         store.modify("acme") { OAuthCredential(access = "expired", refresh = "r", expires = 0) }
         val oauth = FakeOAuthAuth()
-        val service = service(catalog(apiKey = false, oauth = true), store, oauth)
+        val service = service(catalog(apiKey = false), store, oauth)
 
         val status = service.availability("acme")
         assertEquals(CredentialType.OAUTH, status.storedType)
@@ -558,13 +481,13 @@ class ProviderAuthServiceTest {
         store.modify("acme") {
             OAuthCredential(access = "a", refresh = "r", expires = Long.MAX_VALUE)
         }
-        val noFlow = service(catalog(apiKey = false, oauth = true), store)
+        val noFlow = service(catalog(apiKey = false), store)
         val unsupported = noFlow.availability("acme")
         assertFalse(unsupported.configured)
         assertEquals(CredentialType.OAUTH, unsupported.storedType)
         assertTrue(
             service(
-                catalog(apiKey = false, oauth = true),
+                catalog(apiKey = false),
                 store,
                 FakeOAuthAuth()
             ).availability("acme").configured
@@ -608,9 +531,6 @@ class ProviderAuthServiceTest {
             id = "github-copilot",
             name = "GitHub Copilot",
             baseUrl = "https://api.individual.githubcopilot.com",
-            auth = CatalogProviderAuthMetadata(
-                oauth = ProviderOAuth("GitHub Copilot", isSubscription = true)
-            ),
             models = listOf(
                 Model(
                     "gpt-4.5",
@@ -640,7 +560,7 @@ class ProviderAuthServiceTest {
 
     @Test
     fun `no credential values leak through status methods or toString`() = runTest {
-        val service = service(catalog(apiKey = true, oauth = true), oauth = FakeOAuthAuth())
+        val service = service(catalog(), oauth = FakeOAuthAuth())
         service.login("acme", AuthType.OAUTH, FakeInteraction(mutableListOf()))
         val status = service.availability("acme")
         val methods = service.authMethods("acme")

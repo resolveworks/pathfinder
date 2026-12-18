@@ -865,16 +865,12 @@ class ProviderCatalogTest {
     }
 
     @Test
-    fun `real asset auth metadata covers new providers`() {
+    fun `real asset preserves API key prompts`() {
         val catalog = realAsset()
-        // OAuth-only provider: no API-key prompts, OAuth metadata instead.
+        // Codex is OAuth-only, so the catalog has no API-key prompts for it.
         val codex = catalog.getProvider("openai-codex")!!
         assertTrue(codex.models.isNotEmpty())
         assertEquals(emptyList<AuthPrompt>(), codex.auth.prompts)
-        assertEquals(
-            ProviderOAuth(name = "OpenAI (ChatGPT Plus/Pro)", isSubscription = true),
-            codex.auth.oauth
-        )
         assertEquals(
             "ANTHROPIC_API_KEY",
             catalog.getProvider("anthropic")!!.auth.prompts.single().envKey
@@ -886,36 +882,6 @@ class ProviderCatalogTest {
             gateway.map { it.envKey }
         )
         assertFalse(gateway[1].secret)
-    }
-
-    @Test
-    fun `real asset keeps OAuth capability metadata for the six OAuth providers`() {
-        val catalog = realAsset()
-        val expected = mapOf(
-            "anthropic" to ProviderOAuth("Anthropic (Claude Pro/Max)", isSubscription = true),
-            "github-copilot" to ProviderOAuth("GitHub Copilot", isSubscription = true),
-            "kimi-coding" to ProviderOAuth(
-                "Kimi Code (subscription)",
-                loginLabel = "Sign in with Kimi Code",
-                isSubscription = true
-            ),
-            "openai-codex" to ProviderOAuth("OpenAI (ChatGPT Plus/Pro)", isSubscription = true),
-            "openrouter" to
-                ProviderOAuth("OpenRouter OAuth", loginLabel = "Sign in with OpenRouter"),
-            "xai" to ProviderOAuth(
-                "xAI (Grok/X subscription)",
-                loginLabel = "Sign in with SuperGrok or X Premium",
-                isSubscription = true
-            )
-        )
-        for (provider in catalog.providers) {
-            assertEquals(expected[provider.id], provider.auth.oauth)
-        }
-        // OAuth-capable providers other than openai-codex keep their API-key
-        // prompt shape alongside the OAuth metadata.
-        for (id in expected.keys - "openai-codex") {
-            assertTrue(catalog.getProvider(id)!!.auth.prompts.isNotEmpty())
-        }
     }
 
     @Test

@@ -46,20 +46,7 @@ import works.resolve.pathfinder.ai.utils.string
 
 data class AuthPrompt(val envKey: String, val message: String, val secret: Boolean = true)
 
-/** OAuth capability metadata only; flow wiring lives in
- * [works.resolve.pathfinder.ai.auth.CatalogAuthRegistry]. A null
- * [loginLabel] means the OAuth provider's [name]. */
-data class ProviderOAuth(
-    val name: String,
-    val loginLabel: String? = null,
-    val isSubscription: Boolean = false
-)
-
-data class ProviderAuth(
-    val label: String? = null,
-    val oauth: ProviderOAuth? = null,
-    val prompts: List<AuthPrompt> = emptyList()
-)
+data class ProviderAuth(val label: String? = null, val prompts: List<AuthPrompt> = emptyList())
 
 /**
  * A provider as described by the generated models-catalog asset. Pure data;
@@ -272,25 +259,11 @@ private data class ProviderDto(
 }
 
 @Serializable
-private data class AuthDto(
-    val label: String? = null,
-    val oauth: OAuthDto? = null,
-    val prompts: List<PromptDto> = emptyList()
-) {
+private data class AuthDto(val label: String? = null, val prompts: List<PromptDto> = emptyList()) {
     fun toDomain() = ProviderAuth(
         label = label,
-        oauth = oauth?.toDomain(),
         prompts = prompts.map { it.toDomain() }
     )
-}
-
-@Serializable
-private data class OAuthDto(
-    val name: String,
-    val loginLabel: String? = null,
-    val isSubscription: Boolean = false
-) {
-    fun toDomain() = ProviderOAuth(name, loginLabel, isSubscription)
 }
 
 @Serializable

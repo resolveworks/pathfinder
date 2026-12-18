@@ -136,36 +136,6 @@ class OpenAiCodexOAuthRuntimeTest {
         }
     }
 
-    @Test
-    fun `openai-codex projects a single subscription oauth method`() {
-        val catalog = ProviderCatalog.parse(
-            File("src/main/assets/models-catalog.json").readText()
-        )
-        val provider = catalog.getProvider("openai-codex")!!
-        val authService = works.resolve.pathfinder.ai.auth.ProviderAuthService(
-            Models(
-                listOf(
-                    works.resolve.pathfinder.ai.Provider(
-                        id = provider.id,
-                        name = provider.name,
-                        baseUrl = provider.baseUrl,
-                        auth = CatalogProviderAuth(
-                            provider,
-                            works.resolve.pathfinder.ai.auth.ProductionCatalogAuthRegistry()
-                        ),
-                        models = provider.models,
-                        apis = emptyMap()
-                    )
-                )
-            )
-        )
-        val methods = authService.authMethods("openai-codex")
-        assertEquals(1, methods.size)
-        assertEquals(works.resolve.pathfinder.ai.auth.AuthType.OAUTH, methods.single().type)
-        assertEquals("OpenAI (ChatGPT Plus/Pro)", methods.single().label)
-        assertTrue(methods.single().isSubscription)
-    }
-
     private fun fakeAccessJwt(accountId: String): String {
         val encoder = java.util.Base64.getUrlEncoder().withoutPadding()
         val header = encoder.encodeToString("""{"alg":"none"}""".toByteArray())

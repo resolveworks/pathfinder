@@ -29,26 +29,8 @@ const CLOUDFLARE_GATEWAY = {
 	secret: false,
 };
 
-/**
- * Declarative OAuth capability for retained providers: display name,
- * login-button label (defaults to the name), paid-subscription flag.
- * Native flows are composed separately in ProductionCatalogAuthRegistry.
- * `oauthOnly: true` (openai-codex) marks providers with no
- * PROVIDER_IDENTITY entry and no API-key auth at all.
- */
-const OAUTH_METADATA = {
-	anthropic: { name: "Anthropic (Claude Pro/Max)", isSubscription: true },
-	"github-copilot": { name: "GitHub Copilot", isSubscription: true },
-	"kimi-coding": { name: "Kimi Code (subscription)", loginLabel: "Sign in with Kimi Code", isSubscription: true },
-	"openai-codex": { name: "OpenAI (ChatGPT Plus/Pro)", isSubscription: true, oauthOnly: true },
-	openrouter: { name: "OpenRouter OAuth", loginLabel: "Sign in with OpenRouter" },
-	xai: { name: "xAI (Grok/X subscription)", loginLabel: "Sign in with SuperGrok or X Premium", isSubscription: true },
-};
-
 /** Static pi providers deliberately excluded from the pathfinder catalog. */
 const EXCLUDED_PROVIDERS = new Set(["amazon-bedrock", "azure", "google-ai-ultra", "google-vertex", "meta", "radius"]);
-
-const OAUTH_ONLY_NAME = { "openai-codex": "OpenAI Codex" };
 
 const PROVIDER_IDENTITY = {
 	// Only the API-key path is emitted: pi's ANTHROPIC_AUTH_TOKEN and
@@ -84,6 +66,8 @@ const PROVIDER_IDENTITY = {
 	"moonshotai-cn": { name: "Moonshot AI CN", label: "Moonshot AI API key", envKey: "MOONSHOT_API_KEY" },
 	nvidia: { name: "NVIDIA", label: "NVIDIA API key", envKey: "NVIDIA_API_KEY" },
 	openai: { name: "OpenAI", label: "OpenAI API key", envKey: "OPENAI_API_KEY" },
+	// Codex has no API-key prompt. OAuth flows are registered at runtime.
+	"openai-codex": { name: "OpenAI Codex", label: "OpenAI Codex", envKey: null },
 	opencode: { name: "OpenCode Zen", label: "OpenCode API key", envKey: "OPENCODE_API_KEY" },
 	"opencode-go": { name: "OpenCode Go", label: "OpenCode API key", envKey: "OPENCODE_API_KEY" },
 	openrouter: { name: "OpenRouter", label: "OpenRouter API key", envKey: "OPENROUTER_API_KEY" },
@@ -124,7 +108,7 @@ function buildCatalog(piModels, { piRevision = null } = {}) {
 		if (EXCLUDED_PROVIDERS.has(providerId)) continue;
 		// Classifier/image-only providers have no chat models to emit.
 		if (Object.keys(models).length === 0) continue;
-		if (!(providerId in PROVIDER_IDENTITY) && !(providerId in OAUTH_METADATA)) {
+		if (!(providerId in PROVIDER_IDENTITY)) {
 			throw new Error(`pi static provider '${providerId}' has no PROVIDER_IDENTITY entry`);
 		}
 	}
@@ -140,23 +124,11 @@ function buildCatalog(piModels, { piRevision = null } = {}) {
 			throw new Error(`EXCLUDED_PROVIDERS entry '${providerId}' no longer exists in pi's generated catalog`);
 		}
 	}
-	for (const [providerId, oauth] of Object.entries(OAUTH_METADATA)) {
-		if (EXCLUDED_PROVIDERS.has(providerId)) {
-			throw new Error(`OAUTH_METADATA entry '${providerId}' is excluded`);
-		}
-		const oauthOnly = oauth.oauthOnly === true;
-		if (oauthOnly === (providerId in PROVIDER_IDENTITY)) {
-			throw new Error(
-				`OAUTH_METADATA entry '${providerId}' must be oauthOnly XOR in PROVIDER_IDENTITY`,
-			);
-		}
-	}
 	for (const [providerId, identity] of Object.entries(PROVIDER_IDENTITY)) {
 		const models = Object.values(piModels[providerId] ?? {});
 		if (models.length === 0) {
 			throw new Error(`PROVIDER_IDENTITY entry '${providerId}' has no models in pi's generated catalog`);
 		}
-		const oauth = OAUTH_METADATA[providerId];
 		const entry = {
 			id: providerId,
 			name: identity.name,
@@ -165,8 +137,7 @@ function buildCatalog(piModels, { piRevision = null } = {}) {
 			baseUrl: models[0].baseUrl,
 			auth: {
 				label: identity.label,
-				...(oauth ? { oauth: { name: oauth.name, loginLabel: oauth.loginLabel, isSubscription: oauth.isSubscription ?? false } } : {}),
-				prompts: [
+				prompts: identity.envKey === null ? [] : [
 					{
 						envKey: identity.envKey,
 						message: identity.promptMessage ?? `Enter ${identity.label}`,
@@ -179,25 +150,6 @@ function buildCatalog(piModels, { piRevision = null } = {}) {
 		};
 		if (identity.bearerHeaderName) entry.bearerHeaderName = identity.bearerHeaderName;
 		providers.push(entry);
-	}
-
-	for (const [providerId, oauth] of Object.entries(OAUTH_METADATA)) {
-		if (oauth.oauthOnly !== true) continue;
-		const models = Object.values(piModels[providerId] ?? {});
-		if (models.length === 0) {
-			throw new Error(`OAUTH_METADATA oauthOnly entry '${providerId}' has no models in pi's generated catalog`);
-		}
-		providers.push({
-			id: providerId,
-			name: OAUTH_ONLY_NAME[providerId],
-			baseUrl: models[0].baseUrl,
-			auth: {
-				label: OAUTH_ONLY_NAME[providerId],
-				oauth: { name: oauth.name, loginLabel: oauth.loginLabel, isSubscription: oauth.isSubscription ?? false },
-				prompts: [],
-			},
-			models,
-		});
 	}
 
 	providers.sort((a, b) => a.id.localeCompare(b.id));

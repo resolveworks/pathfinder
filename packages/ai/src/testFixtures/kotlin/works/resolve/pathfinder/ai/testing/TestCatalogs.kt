@@ -127,7 +127,6 @@ object TestCatalogs {
               "baseUrl": "https://api.individual.githubcopilot.com",
               "auth": {
                 "label": "GitHub Copilot token",
-                "oauth": {"name": "GitHub Copilot", "isSubscription": true},
                 "prompts": [
                   {"envKey": "COPILOT_GITHUB_TOKEN", "message": "Enter GitHub Copilot token", "secret": true}
                 ]
