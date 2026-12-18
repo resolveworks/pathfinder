@@ -8,7 +8,8 @@ the Android application stays thin.
 
 - Pi is the behavioral source of truth for the runtime. Preserve its concepts,
   data shapes, event ordering, provider behavior, session semantics, and error
-  handling; do not silently reinterpret or improve them.
+  handling; do not silently reinterpret or improve them. Accept upstream's
+  limitations and failure modes by default.
 - Keep the port selective. Unsupported behavior is the default.
 - Android is the source of truth for the application layer. Use current Android,
   Jetpack Compose, and Material 3 patterns rather than copying pi's terminal UI.
